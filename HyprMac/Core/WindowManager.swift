@@ -360,6 +360,9 @@ class WindowManager {
         self.workspaceOrchestrator.noteAdmission = { [weak self] result in
             self?.admissionRecovery.note(result)
         }
+        // overview and keybind list open where the cursor is, like every hypr action
+        self.workspaceOverview.screenUnderCursor = { [weak self] in self?.displayManager.screenUnderCursor() }
+        self.keybindOverlay.screenUnderCursor = { [weak self] in self?.displayManager.screenUnderCursor() }
         self.workspaceOverview.onSelectWorkspace = { [weak self] workspace in
             guard let self, self.config.enabled else { return }
             self.handleAction(.switchWorkspace(workspace))
@@ -875,6 +878,10 @@ class WindowManager {
         let bracketColor = state.focusBracketColorHex.flatMap(NSColor.fromHex)
             ?? UserConfigDefaults.focusBracketColor
 
+        // before .colors, so a repaint in the same update uses the new fill
+        if changes.contains(.focusFlash) {
+            focusBorder.flashesOnFocus = state.focusBorderFlash
+        }
         if changes.contains(.colors) {
             let trackedID = focusBorder.trackedWindowID ?? 0
             let trackedColor = stateCache.floatingWindowIDs.contains(trackedID)
@@ -1088,6 +1095,7 @@ class WindowManager {
         scratchpad.tiledRegionInset = config.scratchpadRegionInset
         scratchpad.tileNewMembers = config.scratchpadTileByDefault
         focusBorder.isEnabled = config.showFocusBorder
+        focusBorder.flashesOnFocus = config.focusBorderFlash
         focusBorder.setFloaterMarks(floaterMarks)
         focusBorder.primaryScreenHeight = displayManager.primaryScreenHeight
         focusBorder.fadeDurationSec = config.chromeFadeDurationSec

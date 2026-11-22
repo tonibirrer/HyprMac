@@ -1942,7 +1942,7 @@
 				CODE_SIGN_IDENTITY = "HyprMac Dev Signing";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 110.1;
+				CURRENT_PROJECT_VERSION = 112.1;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = NO;
 				HYPRMAC_SOURCE_REVISION = unknown;
@@ -1952,7 +1952,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.24.2;
+				MARKETING_VERSION = 0.25.1;
 				OTHER_LDFLAGS = (
 					"-F/System/Library/PrivateFrameworks",
 					"-framework",
@@ -2060,7 +2060,7 @@
 				CODE_SIGN_IDENTITY = "HyprMac Dev Signing";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 110;
+				CURRENT_PROJECT_VERSION = 112;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = NO;
 				HYPRMAC_URL_SCHEME = "hyprmac-experiments";
@@ -2069,7 +2069,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.24.2;
+				MARKETING_VERSION = 0.25.1;
 				OTHER_LDFLAGS = (
 					"-F/System/Library/PrivateFrameworks",
 					"-framework",
@@ -2090,7 +2090,7 @@
 				CODE_SIGN_IDENTITY = "HyprMac Dev Signing";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 110.1;
+				CURRENT_PROJECT_VERSION = 112.1;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = NO;
 				HYPRMAC_SOURCE_REVISION = unknown;
@@ -2100,7 +2100,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.24.2;
+				MARKETING_VERSION = 0.25.1;
 				OTHER_LDFLAGS = (
 					"-F/System/Library/PrivateFrameworks",
 					"-framework",
@@ -2122,7 +2122,7 @@
 				CODE_SIGN_IDENTITY = "HyprMac Dev Signing";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 110;
+				CURRENT_PROJECT_VERSION = 112;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = NO;
 				HYPRMAC_URL_SCHEME = "hyprmac-experiments";
@@ -2131,7 +2131,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.24.2;
+				MARKETING_VERSION = 0.25.1;
 				OTHER_LDFLAGS = (
 					"-F/System/Library/PrivateFrameworks",
 					"-framework",
