@@ -669,7 +669,7 @@ class WindowManager {
         }
         actionDispatcher.heldWindowIDs = { [weak self] in
             guard let self else { return [] }
-            return self.accessibility.unreadableWindowIDs.union(self.discovery.heldWindowIDs)
+            return self.heldWindowIDs
         }
         actionDispatcher.openPopup = { [weak self] in self?.mouseTracker.openPopup(maxAge: 0) }
         actionDispatcher.focusWindow = { [weak self] w, reason in
@@ -705,6 +705,11 @@ class WindowManager {
         actionDispatcher.saveLayout = { [weak self] in self?.saveLayoutSnapshot(manual: true) }
         actionDispatcher.restoreLayout = { [weak self] in self?.restoreLayoutSnapshot(manual: true) }
         actionDispatcher.retileAll = { [weak self] in self?.retileAllRequested() }
+        actionDispatcher.exemptFromDrift = { [weak self] id in self?.discovery.exemptFromDrift(id) }
+        actionDispatcher.endDriftExemption = { [weak self] id in self?.discovery.endDriftExemption(id) }
+        actionDispatcher.cancelAdmissionRecovery = { [weak self] id, reason in
+            self?.admissionRecovery.cancel(id, reason: reason)
+        }
         actionDispatcher.followPinnedWindow = { [weak self] windowID, workspace in
             guard let self else { return }
             // a workspace switch like any other: not mid-transition, and the
@@ -3188,7 +3193,8 @@ class WindowManager {
         if let wait = discovery.secondsUntilARetryIsDue { pollingScheduler.schedule(after: wait, trigger: .axRetry) }
         // read before the apply: its focus fallback can front another app
         let returnTarget = userHiddenReturnTarget(changes)
-        let retileResults = actionDispatcher.applyChanges(changes, allWindows: allWindows)
+        let retileResults = actionDispatcher.applyChanges(changes, allWindows: allWindows,
+                                                          cursorPlacement: cursorPlacementGate(fire))
         accessibility.forgetRememberedWindows(except: stateCache.knownWindowIDs.union(stateCache.hiddenWindowIDs))
         if followFullscreenShownOutOfTurn(fullscreenRefresh) { return }
         // the switch walks AX again, so this snapshot's frames are stale for
@@ -3242,6 +3248,14 @@ class WindowManager {
         settleDiscoveryFollowUps(changes, allWindows: allWindows, fire: fire)
     }
 
+    /// Whether this poll may send an app's first window to the cursor's
+    /// monitor: not a reconcile tick, and not while the displays change.
+    private func cursorPlacementGate(_ fire: PollingScheduler.Fire?) -> ActionDispatcher.CursorPlacementGate {
+        if displayTransitionPending { return .displayTransition }
+        if fire?.isReconcileOnly == true { return .reconcilePoll }
+        return .open
+    }
+
     /// The admit-only pass a finished workspace switch's hold allows
     /// (`SwitchHoldAdmission`). Walks the windows and admits only the ones
     /// discovery has never known, through the ordinary assignment and
@@ -3275,7 +3289,8 @@ class WindowManager {
             tilingEngine.primeMinimumSizes(changes.newWindows)
             hyprLog(.notice, .discovery, "admitted \(changes.newWindows.map(\.windowID).sorted()) during workspace"
                     + " transition (\(left)ms left on the hold), \(fire?.summary ?? "direct")")
-            actionDispatcher.applyAdmissions(changes, allWindows: allWindows)
+            actionDispatcher.applyAdmissions(changes, allWindows: allWindows,
+                                             cursorPlacement: cursorPlacementGate(fire))
         }
         settleDiscoveryFollowUps(changes, allWindows: allWindows, fire: fire)
     }
@@ -4288,6 +4303,14 @@ private extension WindowManager {
 }
 
 private extension WindowManager {
+    /// What the last walk could not read, and what the last poll held. A
+    /// walk since that poll (a switch's, a reveal retry's) that read a
+    /// window ends its hold: discovery's set only changes in a poll.
+    var heldWindowIDs: Set<CGWindowID> {
+        accessibility.unreadableWindowIDs
+            .union(discovery.heldWindowIDs.subtracting(accessibility.readWindowIDs))
+    }
+
     /// Give `admissionRecovery` its probes and its two actions.
     ///
     /// Everything it can do is here: run one more tiling pass with only the
@@ -4300,9 +4323,19 @@ private extension WindowManager {
         // the recovery's passes keep the held leaf like the retile does
         tilingEngine.heldWindowIDsSource = { [weak self] in
             guard let self else { return [] }
-            return self.accessibility.unreadableWindowIDs.union(self.discovery.heldWindowIDs)
+            return self.heldWindowIDs
                 .subtracting(self.stateCache.floatingWindowIDs)
                 .subtracting(self.stateCache.hiddenWindowIDs)
+        }
+        // a window sent to the cursor's monitor rolls back to where it opened
+        tilingEngine.newcomerOriginSource = { [weak self] id in
+            self?.actionDispatcher.cursorMoveOrigin(id)
+        }
+        // the tile a new window splits: the one HyprMac last focused
+        tilingEngine.splitTargetSource = { [weak self] in
+            guard let self else { return nil }
+            let id = self.focusBorder.trackedWindowID ?? self.focusController.lastFocusedID
+            return id == 0 ? nil : id
         }
         tilingEngine.pendingRecoverySource = { [weak self] in
             self?.admissionRecovery.pendingWindowIDs ?? []

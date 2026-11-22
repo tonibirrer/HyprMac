@@ -64,6 +64,10 @@ Launch Services so the result is about the app and not the SSH session:
 cat /tmp/hyprmac-ax.log
 ```
 
+`--check-input-monitoring` works the same way and prints the keyboard
+access check behind the physical Caps Lock read. It follows Accessibility;
+see [debugging.md](debugging.md#hypr-ended-early-after-a-control-shortcut-81).
+
 ## Previewing the overlays
 
 `--preview-overlays` shows every transient overlay with sample data in its

@@ -435,6 +435,39 @@ the request gets one attempt with them set aside. Look for what follows:
   before its reveal.
 - `float→tile revalidation: <id> ws<N>` — the toggle's one bypassed
   `forceInsertWindow`.
+- `split focused tile: wid=<id> beside <focused>` (`.debug`, tiling) — a
+  newcomer split the focused tile. `focused tile <focused> passed over:
+  wid=<id> split <tile>` is the same pass sending it elsewhere: the pair did
+  not fit beside the focused tile, or another tile had room above the slot
+  floor and the focused one did not. Neither line appears when the
+  pass had no focused tile in its tree (see "Smart insert" in
+  `docs/tiling-algorithm.md`).
+- `open on cursor monitor: '<title>' (<id>) opened on <screen> → ws<N> on
+  <cursor screen>` (notice, orchestration) — an app's first window sent to the
+  monitor under the pointer. `open on cursor monitor skipped: '<title>' (<id>)
+  on <screen>, cursor on <cursor screen>: <reason>` (`.debug`) is a new or
+  reopened window on another monitor left where it opened. The reason is one
+  of `pinned`, `floating`, `quick look panel`, `app has a window on screen`,
+  `workspace full`, `reconcile poll`, `display transition` or `cursor monitor
+  disabled`. `open on cursor monitor refused: (<id>) ws<N> would not take it,
+  back to ws<M> on <screen>` (notice) is the pointer's monitor refusing it;
+  an `admission retry cancelled` line for the same id follows.
+- `window returned: '<title>' (<id>) — reopened after a close` (notice,
+  discovery) — a window back after a verified close. The app reused the id
+  (Teams does). `slot forgotten: <id> reopened after a close` (`.debug`,
+  tiling) follows when the window had a remembered slot, and the retile
+  places it like a new window instead of logging `slot restored:`.
+- `drift: '<title>' (<id>) ws<A> → ws<B> (now on <screen>) [reopened onto
+  hidden ws]` (notice, discovery) — that reopen came back while ws<A> was
+  hidden, so it moves to ws<B>, the workspace visible where it opened. A
+  floater reads `[reopened onto hidden ws, floating]`. A pinned app's goes to
+  its pin instead (`window rule: … reopened, pinned to ws<N>`).
+- `park repair: '<title>' (<id>) on hidden ws<N> reads visible — re-parking`
+  (notice, lifecycle) — a window on a hidden workspace was back on screen and
+  went to the hide corner again. Right after `window returned` for the same
+  id, with no `drift:` line between, it is a reopen that was not moved off
+  its hidden workspace. Through v0.24.0 that was every floater, so a
+  never-tile app (Spotify) opened into the corner.
 - `no fitting tile slot: wid=<id> ws<N> — staying in place` — the pass could
   not smart-insert that window into the BSP tree for that workspace. Any
   tiling pass can log it, not just a bypassed one. Nothing routes the window
@@ -444,6 +477,10 @@ the request gets one attempt with them set aside. Look for what follows:
   without another sizing attempt.
 - `adjusted layout cannot resolve observed constraints — restoring` — an
   impossible adjusted layout. There is no adjusted write.
+- `adjusted layout skipped: wid=<id> floor=<w>x<h> slot=<w>x<h> — a known
+  minimum rules it out` — the adjusted layout would put `wid` in `slot`,
+  below a floor an earlier pass already learned, even after one more
+  adjustment. It comes just before the line above or the topology recovery.
 - An incompatible returning incumbent produces `noFittingSlot(id)` and keeps
   the whole key unverified without writing. It is excluded from recovery
   fallback IDs.
@@ -471,6 +508,36 @@ read`, `begin read gave a non-boolean` and `end` variants. A healthy run
 logs none of them.
 
 Window ids only; no titles.
+
+### Declared size limits from WindowServer
+
+AppKit tells WindowServer each window's min, max and preferred frame size.
+`DeclaredSizeLimits.read` (`PrivateAPI/SkyLightFunctions.swift`) reads it
+with `SLSWindowQueryWindows`, `SLSWindowQueryResultCopyWindows`,
+`SLSWindowIteratorAdvance` and `SLSWindowIteratorGetConstraints`, all looked
+up with `dlsym` at first use. It is logged only, to measure how far the
+declared floor can be trusted. No fit check, layout or `MinSizeMemory`
+reads it. Three `[notice] [tiling]` lines:
+
+```
+declared limits: wid=<id> bundle=<id> min=<w>x<h> max=<w>x<h> pref=<w>x<h>
+declared vs enforced: wid=<id> bundle=<id> declared=<w>x<h> enforced=<w>x<h> verdict=<…>
+declared floor not enforced: wid=<id> bundle=<id> declared=<w>x<h> actual=<w>x<h>
+```
+
+The first comes once, when a new window is assigned a workspace. It reads
+`none` when the read failed. The second comes each time a refusal records
+an observed minimum. `verdict` compares the declared minimum with the
+refused size on the refused axes: `match` within 1 pt, `declaredLow`,
+`declaredHigh`, `undeclared` (a declared min of 1 or less) or `unreadable`.
+`declaredHigh` wins when two axes disagree. The third comes when an
+accepted layout leaves a window more than 1 pt below its declared minimum,
+once per window and declared value. That is the direction that would make
+the declared value refuse slots the app takes: Fantastical declared 838 pt
+wide and took 541.
+
+Sizes include the title bar. No limit reads as 0x0 or 1x1 for min and
+100000 or `inf` for max. A window that cannot resize reads all zeros.
 
 ## On-demand state dump
 
@@ -731,6 +798,8 @@ transition at `.debug`, so read it in the file log or a live stream. It
 carries a short reason tag (`ensureFocus-tiled`,
 `syncTracker-floating`, `cycleFocus`, etc.). Walk the log
 backwards from the unexpected focus state to find the trigger.
+`new-window` is a tiled newcomer that macOS gave the keyboard taking the
+record after its discovery pass, so the next new window splits it.
 `syncTracker-recovery` is the click hit-test landing on a newcomer in
 admission recovery: it is drawn over the tiles like a floater but it is
 not floating, so it gets its own tag rather than borrowing
@@ -1062,7 +1131,7 @@ poll deferred: workspace transition (1200ms left) (trigger create)
 The full poll still runs when the hold ends. No `admitted … during
 workspace transition` line under a switch hold means the gate stayed shut:
 the hold was also a move's, the scratchpad's, a display change's or a
-wake's, a floater reveal retry was still running, or a button was held.
+wake's, a reveal retry was still running, or a button was held.
 `admit-only pass skipped: tiled [ids] missing from the walk` means a tiled
 window of a visible workspace did not answer the walk, so the pass left
 everything to the poll after the hold.
@@ -1181,6 +1250,36 @@ for a window that was not held and came back within five seconds; with
 both holds in place it should be rare. Every tile pass logs
 `retile: ws<N> holds […] — leaves kept, no frame written` for the members
 it kept out of the pass.
+
+### A window stayed parked after a workspace switch
+
+The switch's walk found its app busy, so the switch could not reveal it.
+The reveal retry asks that app every 100 ms, 15 times. All
+`[notice] [lifecycle]`:
+
+```
+switch: 1 tile(s) held on ws1, their app did not answer: [16020], retrying their app, repair poll requested
+reveal retry: attempt 1 ran 4ms late, pid 812 list read failed in 51ms for [16020]
+reveal retry: tile 16020 readable on attempt 2, retiled 230ms after the switch (ran 3ms late, list read 12ms, walk 80ms, retile 40ms)
+```
+
+A floater logs `switch: N floater(s) to reveal not readable` and
+`reveal retry: <id> readable on attempt N, restored its saved frame`
+instead. Other lines:
+
+- `reveal retry: tile <id> listed on attempt N but the walk did not read
+  it` — the app answered the retry's read, then failed the walk. It is
+  asked again.
+- `reveal retry: [ids] still not readable after 15 attempts (… after the
+  switch), left to the repair poll, poll requested` — the retry gave up.
+  The poll after the transition hold releases a tile
+  (`held windows readable again: […] — retiling`) or restores a floater
+  (`reveal repair:`) once the app answers.
+
+`ran Nms late` large means something else held the main thread after the
+switch. `list read` and `walk` large mean the app's own replies were slow.
+A switch over 250 ms also logs `switch: ws<N> took …ms (walk, retile,
+focus and rest)`.
 
 ### A new window was found late, or got the wrong id
 
@@ -1307,6 +1406,54 @@ grep -E 'AX filter dropped|quick look' ~/Library/Logs/HyprMac/com.zachgray.HyprM
 If the panel shows up as `AX filter dropped` with some other subrole, the
 subrole changed; `WindowAdmissionFilter.quickLookSubrole` is the one value
 to update.
+
+### Hypr ended early after a Control shortcut (#81)
+
+With Caps Lock as the Hypr key, macOS sends an F18 release when Control
+comes up while Caps Lock is still held. `PhysicalKeyMonitor` reads the key
+itself and ignores that release (see "Physical Caps Lock read" in
+[architecture.md](architecture.md)). When the monitor isn't running, Hypr
+ends there and the next arrow is a plain arrow. All `[hotkey]`, `.notice`
+unless noted:
+
+```
+physical key monitor started
+physical key monitor failed to open (0xe00002e2)
+physical key monitor stopped — Hypr key is Tab
+physical key monitor stopped — keyboard access was revoked
+ignoring Hypr release — Caps Lock is still physically held
+Caps Lock physically released — ending Hypr
+keyboard holding Caps Lock was removed — treating it as released
+physical Caps Lock down (held=true)          (.debug, every press)
+physical Caps Lock up (held=false)           (.debug, every press)
+```
+
+An early end shows as `hypr ↑` right after a Control `flagsChanged`, with
+no "ignoring Hypr release" line before it. No "physical key monitor started"
+line since launch means the monitor isn't running: the Hypr key isn't Caps
+Lock, or the keyboard access check said no. The open failure logs once per
+error code; the 5 s health check keeps retrying quietly. The launch line
+`Input Monitoring access=granted|denied|unknown` is `.debug` (`[lifecycle]`).
+
+The keyboard access check is ListenEvent, shown in System Settings as Input
+Monitoring. macOS answers it from Accessibility: HyprMac never asks for it
+and needs no entry in the Input Monitoring list. Confirmed on macOS 27.2.1
+with the Debug app. After `tccutil reset ListenEvent
+com.zachgray.HyprMac.debug` the check still said granted and the monitor
+started. With Accessibility turned off it said denied.
+
+`IOHIDCheckAccess` answers for the calling process, so ask the app, not a
+shell (Debug app only):
+
+```sh
+/usr/bin/open -n -W --stdout /tmp/hyprmac-im.log \
+  '/Applications/HyprMac Debug.app' --args --check-input-monitoring
+cat /tmp/hyprmac-im.log   # granted or denied
+```
+
+To see the monitor follow Accessibility, turn Accessibility off for the app
+and run the check (denied), then turn it back on (granted, and
+"physical key monitor started" within 5 s).
 
 ## Retile churn / full-screen flicker
 

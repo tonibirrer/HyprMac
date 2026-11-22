@@ -154,6 +154,7 @@ live for the entire app lifetime. The process-wide singletons are
 | `WindowManager` | Orchestrator. Wires services, drives lifecycle, owns mouse monitors and observers, the display settle's timer, and the focus chrome refresh. |
 | `HotkeyManager` | Session-level CGEventTap on a dedicated thread. Translates Hypr-key chords into `Action` values, dispatched to main. |
 | `KeyRemapper` | hidutil-driven Caps Lock → F18 remap so the Hypr key produces clean keyDown/keyUp events. Adds and removes only its own `UserKeyMapping` entry (see "Caps Lock remap"). |
+| `PhysicalKeyMonitor` | IOHIDManager read of the physical Caps Lock key, on the tap thread. Lets `HotkeyManager` ignore the F18 release macOS sends on Control up (see "Physical Caps Lock read"). Its keyboard access comes with Accessibility. |
 | `AccessibilityManager` | AX bridge. Enumerates windows, resolves the focused window, picks directional neighbors. |
 | `DisplayManager` | NSScreen tracking and CG ↔ NS coordinate conversion. |
 | `ActionPolicy`, `ScratchpadActionRoute` | Pure gates a pressed action passes before `ActionDispatcher`. `WindowManager.handleAction` runs the effects. |
@@ -344,7 +345,10 @@ or its frame read failed — is reported on
 `AccessibilityManager.unreadableWindowIDs` while the window server still
 shows it. Discovery holds such a window in every store: not gone, not
 hidden, not returned. The tile pass keeps its leaf and writes no frame to
-it, and the poll that reads it again retiles its key once. The walk sets
+it, and the poll that reads it again retiles its key once. A later walk
+that reads the window ends discovery's hold on it too, without waiting for
+that poll (`AccessibilityManager.readWindowIDs`). A switch does not wait
+for the poll at all, see "Reveal retry" below. The walk sets
 a 0.25 s messaging timeout on the elements it reads, so a stalled app
 costs a quarter second and is held rather than judged. An app whose
 window list timed out is not asked again until a backoff is up, half a
@@ -384,6 +388,34 @@ switched out, `computeChanges` treats a missing window as no evidence and
 skips the cycle, and `pollWindowChanges` stops there;
 `WindowManager.systemInterruption` opens and closes that span.
 
+### Reveal retry
+
+A switch reveals the incoming workspace from the walk it took first. An
+app busy at that moment (a browser handling "back to tab" from picture in
+picture, Messages activating from a Dock click) fails that walk, and its
+windows stay in the hide corner: a floater has no handle to restore, and a
+tile is held by the switch's tile pass. The poll that would repair them
+waits out the 1.5 s transition hold and the app's stall backoff, which
+left a tile parked for up to eight seconds.
+
+`WorkspaceOrchestrator.retryReveal` asks just those apps again, every
+100 ms for 15 tries, with a 50 ms timeout
+(`AccessibilityManager.revealRetryWindows`). A tile joins when the engine
+holds it on the incoming workspace (`TilingEngine.heldMembers`) and the
+switch's walk could not read it, so a tile held as off on another Space
+does not. When the app answers, its stall backoff ends
+(`noteWindowListAnswered`). A floater gets its saved frame back. A tile
+gets its frame from the engine: the retry walks again, and if the walk
+reads the tile, releases the engine's hold record and retiles the visible
+workspaces from that walk. The retry runs no drift detection and no park
+repair, since frames read inside the transition hold are not settled. A
+window moved, closed, hidden again or on a workspace another switch hid
+leaves the retry, and a ghost never joins it. The switch asks for a repair
+poll when it starts a retry (`onRevealMissed`), and again when the retry
+gives up. `isSwitchSettled` stays false while a retry is pending. The
+switch's focus pick is unchanged: a held tile does not take focus when it
+comes back.
+
 ## Ownership rules
 
 - **`WindowStateCache`** is the only owner of window-keyed
@@ -397,7 +429,10 @@ skips the cycle, and `pollWindowChanges` stops there;
   tokens (e.g. `PollingScheduler.pendingPoll`) deliberately do not
   live here.
 - **`TilingEngine`** owns the BSP trees. Nothing else mutates
-  `tree.root`.
+  `tree.root`. Outside state reaches it through closures `WindowManager`
+  wires: `heldWindowIDsSource` (the hold), `pendingRecoverySource` (the
+  recovery's pending set) and `splitTargetSource` (the focus record, the
+  tile a new window splits).
 - **`WorkspaceManager`** owns the workspace↔screen mapping. Nothing
   else writes `monitorWorkspace`. Homes are not stored: they are computed
   through `WorkspaceHomeResolver`.
@@ -516,8 +551,8 @@ tags its suppression `source: .workspaceSwitch`; every other caller is
 `.other`, and `SuppressionRegistry.isHeldOnlyByWorkspaceSwitch` is true
 only while no `.other` hold is live. `SwitchHoldAdmission.allows` then also
 needs `WorkspaceOrchestrator.isSwitchSettled` (no `switchWorkspace` call
-under way, so its walk, retile and focus steps are done, and no floater
-reveal retry still pending), no held button or finishing drag, no pending
+under way, so its walk, retile and focus steps are done, and no reveal
+retry still pending), no held button or finishing drag, no pending
 display change and no session interruption. While all of that holds, a
 new-window request runs `admitNewWindowsDuringHold` at its deadline instead
 of waiting:
@@ -548,7 +583,9 @@ is an *active* tap — macOS holds all system keyboard input until the
 hosting run loop services the callback — so it must never share a run
 loop with the synchronous AX work on main. The callback is O(1) chord
 matching (mutable state guarded by a lock) and dispatches every action
-to the main queue. Mouse monitors and `NSWorkspace` notifications
+to the main queue. `PhysicalKeyMonitor`'s IOHIDManager is scheduled on
+the same run loop, so a busy main thread can't delay a Caps Lock release
+either. Mouse monitors and `NSWorkspace` notifications
 still fire on the main run loop. `FocusBorder`, `FocusBrackets`,
 `DimmingOverlay`, `KeybindOverlayController`, `TiledDropPreviewPanel`,
 `CursorManager`, `MouseTrackingManager` and `AXNotificationService` call
@@ -908,6 +945,47 @@ before starting the other.
 Mappings set per keyboard with `hidutil --matching` are not in this list,
 and HyprMac does not read or change them.
 
+## Physical Caps Lock read
+
+With Caps Lock as the Hypr key, letting go of Control while Caps Lock is
+still held makes macOS send an F18 keyUp in the same millisecond (#81). It
+looks exactly like a real release: same event source fields, and the HID
+system state also says F18 is up. No second keyUp comes on the real
+release. The event tap can't tell them apart, so Hypr used to end early and
+the next arrow went through as a plain arrow.
+
+`PhysicalKeyMonitor` reads the key itself. It opens every keyboard through
+`IOHIDManager` without seizing it, with input values matched to Caps Lock
+only (page 7, usage 0x39), so no other key reaches HyprMac. The pure
+`PhysicalKeyHoldState` tracks which keyboards hold it: held on two, one up,
+still held; the holding keyboard unplugged counts as released.
+`HotkeyManager` takes the reader through `PhysicalCapsLockReading`, so tests
+drive it with a fake.
+
+- An F18 keyUp while Caps Lock is physically held is ignored. The physical
+  up then ends Hypr. On a normal press the physical up lands 1–5 ms before
+  the F18 keyUp, so presses end on time.
+- The monitor runs only while Caps Lock is the Hypr key, the tap is
+  running, and `IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)` says
+  granted. `refreshPhysicalKeyMonitor` decides, on start, on a Hypr key
+  change and on each 5 s health-check tick. Anything else means no
+  keyboard is opened and the tap behaves as before.
+- Reading a keyboard needs ListenEvent access, the one System Settings
+  lists as Input Monitoring. macOS grants it to an app that has
+  Accessibility, so HyprMac never asks for it and shows no UI for it.
+  Confirmed on macOS 27.2.1 with the Debug app: after
+  `tccutil reset ListenEvent`, with no Input Monitoring entry at all, the
+  check said granted and `IOHIDManagerOpen` succeeded. Accessibility off
+  made the check say denied; back on, granted again and the monitor
+  started. HyprMac never calls `IOHIDRequestAccess`.
+- If the open fails, it logs once per error code and the tap keeps the
+  old behavior. The health check retries quietly.
+- Missed ups can't leave Hypr stuck for long: a tap interruption, sleep,
+  wake, lock or unlock resets the held state; a keyboard removal releases
+  its hold; revoked access (Accessibility turned off) stops the monitor
+  and ends a press whose F18 release was ignored. If an up is missed
+  anyway, the next Caps Lock press ends it.
+
 ## Permissions
 
 - **Accessibility** (System Settings → Privacy → Accessibility) —
@@ -915,6 +993,9 @@ and HyprMac does not read or change them.
   `AppDelegate.applicationDidFinishLaunching` checks it. Without it, the
   non-modal permissions gate (`App/PermissionsGate.swift`) opens and polls
   once a second, and a grant starts HyprMac with no relaunch.
+  Accessibility also covers the physical Caps Lock read above: macOS
+  treats an app with Accessibility as having Input Monitoring, so there is
+  no second permission to grant.
 - **Caps Lock set to "⇪ Caps Lock"** in System Settings → Keyboard →
   Keyboard Shortcuts… → Modifier Keys — that pane applies in the HID
   event system, before the `hidutil` user mapping and before any
@@ -930,8 +1011,9 @@ and HyprMac does not read or change them.
 
 HyprMac runs without disabling SIP, but is not App Store compatible —
 it uses private SkyLight APIs (`_SLPSSetFrontProcessWithOptions`,
-`SLPSPostEventRecordTo`), a private AX API (`_AXUIElementGetWindow`), and
-runs `hidutil` as a process. The public API replacements do not exist.
+`SLPSPostEventRecordTo`, and the `SLSWindowQuery…` calls behind
+`DeclaredSizeLimits`, which only feed logs), a private AX API
+(`_AXUIElementGetWindow`), and runs `hidutil` as a process. The public API replacements do not exist.
 Only the standalone `tools/space-test.swift` probe calls the CGS Space functions.
 
 ## Known limitations

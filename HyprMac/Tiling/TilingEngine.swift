@@ -455,6 +455,8 @@ class TilingEngine {
     /// generation at which each window last had an `.observed` minimum
     /// recorded. Only the bypass reads it.
     private var observedMinimumGeneration: [CGWindowID: UInt64] = [:]
+    /// the declared minimum each window last logged as not enforced
+    private var declaredFloorReported: [CGWindowID: CGSize] = [:]
     /// windows whose older observed minima one pass is ignoring, each with
     /// the generation to ignore them below. Per window, because two newcomers
     /// retried together were admitted at different generations and one must
@@ -528,6 +530,7 @@ class TilingEngine {
         slotMemory.removeValue(forKey: windowID)
         minSizes.forget(windowID: windowID)
         observedMinimumGeneration.removeValue(forKey: windowID)
+        declaredFloorReported.removeValue(forKey: windowID)
     }
 
     /// Record `ids` as verified incumbents of `workspace`. A window belongs
@@ -1891,10 +1894,25 @@ class TilingEngine {
             let conflicts = first.conflicts.map { (window: $0.window, actual: $0.actual) }
             candidate.adjustForMinSizes(conflicts, in: rect, gap: gapSize, padding: outerPadding,
                                         givingWayOnUserSet: true)
-            let adjusted = writable(candidate.layout(in: rect, gap: gapSize, padding: outerPadding))
+            var adjusted = writable(candidate.layout(in: rect, gap: gapSize, padding: outerPadding))
+            // a floor an earlier pass taught still counts. one more try for
+            // the windows it rules out, then the layout must pass both checks
+            var broken = knownMinimumConflicts(in: adjusted)
+            if !broken.isEmpty {
+                candidate.adjustForMinSizes(broken, in: rect, gap: gapSize, padding: outerPadding,
+                                            givingWayOnUserSet: true)
+                adjusted = writable(candidate.layout(in: rect, gap: gapSize, padding: outerPadding))
+                broken = knownMinimumConflicts(in: adjusted)
+            }
             let frames = Dictionary(uniqueKeysWithValues: adjusted.map { ($0.0.windowID, $0.1) })
+            if let ruling = broken.first {
+                hyprLog(.notice, .tiling, "adjusted layout skipped: wid=\(ruling.window.windowID)"
+                        + " floor=\(Self.sizeText(ruling.actual))"
+                        + " slot=\(Self.sizeText(frames[ruling.window.windowID]?.size ?? .zero))"
+                        + " — a known minimum rules it out")
+            }
             let tolerance = FrameSizingConfiguration().sizeOvershootTolerance
-            let resolves = first.observations.allSatisfy { observation in
+            let resolves = broken.isEmpty && first.observations.allSatisfy { observation in
                 guard let frame = frames[observation.window.windowID] else { return false }
                 return (!observation.widthConflict || observation.actual.width <= frame.width + tolerance)
                     && (!observation.heightConflict || observation.actual.height <= frame.height + tolerance)
@@ -2112,8 +2130,14 @@ class TilingEngine {
     /// request's bypass reads the hint as zero, so neither is held to a
     /// sibling's floor. A seeded guess still goes out as the plain layout.
     private func knownMinimumConflicts(in tree: BSPTree, rect: CGRect) -> [(window: HyprWindow, actual: CGSize)] {
+        knownMinimumConflicts(in: tree.layout(in: rect, gap: gapSize, padding: outerPadding))
+    }
+
+    /// The same rule over layouts already computed: the adjusted pass
+    /// checks its frames with it before writing them.
+    private func knownMinimumConflicts(in layouts: [(HyprWindow, CGRect)]) -> [(window: HyprWindow, actual: CGSize)] {
         let slack = TilingConfig.minSizeConflictSlackPx
-        return tree.layout(in: rect, gap: gapSize, padding: outerPadding).compactMap { window, frame in
+        return layouts.compactMap { window, frame in
             guard let provenance = minSizes.entry(for: window.windowID)?.provenance,
                   provenance != .seeded else { return nil }
             let minimum = minimumSize(for: window)
@@ -2279,6 +2303,7 @@ class TilingEngine {
                                        phase: result.progress.phase,
                                        sharedWithApp: !obs.positionFirst) {
                 observedMinimumGeneration[obs.window.windowID] = generation
+                logDeclaredVersusEnforced(obs)
             }
         }
         for fixed in result.fixedSizes {
@@ -2286,6 +2311,7 @@ class TilingEngine {
                                      target: fixed.target, proven: fixed.proven)
         }
         for (window, size) in result.accepted {
+            logDeclaredFloorNotEnforced(window, actual: size)
             // a window whose app hint this pass set aside has now been
             // measured on its own, so its entry stops being somebody else's
             if minimaBypass?[window.windowID] != nil {
@@ -2294,6 +2320,30 @@ class TilingEngine {
             minSizes.lowerIfAccepted(window, actual: size)
         }
         return result
+    }
+
+    // measurement only: the declared limits never feed the memory or a fit
+    private func logDeclaredVersusEnforced(_ obs: FrameReadbackPoller.Observation) {
+        let declared = DeclaredSizeLimits.read(obs.window.windowID)
+        let verdict = DeclaredSizeLimits.verdict(declared: declared, enforced: obs.actual,
+                                                 widthRefused: obs.widthConflict,
+                                                 heightRefused: obs.heightConflict)
+        hyprLog(.notice, .tiling, "declared vs enforced: wid=\(obs.window.windowID)"
+                + " bundle=\(obs.window.bundleID ?? "none")"
+                + " declared=\(declared.map { DeclaredSizeLimits.text($0.min) } ?? "none")"
+                + " enforced=\(Self.sizeText(obs.actual)) verdict=\(verdict.rawValue)")
+    }
+
+    // a declared floor the app took less than is the one that would refuse
+    // slots it fits. once per window per declared value
+    private func logDeclaredFloorNotEnforced(_ window: HyprWindow, actual: CGSize) {
+        guard let declared = DeclaredSizeLimits.read(window.windowID),
+              declared.min.width > actual.width + 1 || declared.min.height > actual.height + 1,
+              declaredFloorReported[window.windowID] != declared.min else { return }
+        declaredFloorReported[window.windowID] = declared.min
+        hyprLog(.notice, .tiling, "declared floor not enforced: wid=\(window.windowID)"
+                + " bundle=\(window.bundleID ?? "none")"
+                + " declared=\(DeclaredSizeLimits.text(declared.min)) actual=\(Self.sizeText(actual))")
     }
 
     private func overflowingWindows(in layouts: [(HyprWindow, CGRect)]) -> [HyprWindow] {
@@ -2330,16 +2380,29 @@ class TilingEngine {
     /// which minimums the fit check judges (see `fitMinimum`).
     private func smartInsertFitting(_ window: HyprWindow, into tree: BSPTree,
                                     maxDepth: Int, rect: CGRect, on screen: NSScreen?,
-                                    skippingTenants: Set<CGWindowID> = []) -> Bool {
+                                    skippingTenants: Set<CGWindowID> = [],
+                                    splitting target: CGWindowID? = nil) -> Bool {
         layoutEngine.smartInsertFitting(window, into: tree, maxDepth: maxDepth,
                                         rect: rect, skippingTenants: skippingTenants,
+                                        preferringTenant: target,
                                         minimumSize: fitMinimum(on: screen, in: rect))
+    }
+
+    /// The focused tile a membership pass splits first: the source's window,
+    /// only while `tree` already holds it as a leaf. A pass filling an empty
+    /// tree, or one for another workspace or screen, gets nil and inserts as
+    /// it always did.
+    private func splitTarget(in tree: BSPTree) -> CGWindowID? {
+        guard let id = splitTargetSource(),
+              tree.allWindows.contains(where: { $0.windowID == id }) else { return nil }
+        return id
     }
 
     /// A kept length only rules out a slot longer than it. A window opened at
     /// its maximum can still fill a slot at or under that, so it gets the try.
     private func fixedLengthRefuses(_ fixed: FixedSize, _ window: HyprWindow, tree: BSPTree,
-                                    maxDepth: Int, rect: CGRect, on screen: NSScreen?) -> Bool {
+                                    maxDepth: Int, rect: CGRect, on screen: NSScreen?,
+                                    splitting target: CGWindowID?) -> Bool {
         // fork, accordion: the window gets the accordion frame, not a tile
         // slot, so that frame is the length to judge
         if let screen, accordionActive(screen) {
@@ -2349,7 +2412,8 @@ class TilingEngine {
             return length > fixed.length + TilingConfig.frameToleranceXPx
         }
         let probe = tree.deepClone()
-        guard smartInsertFitting(window, into: probe, maxDepth: maxDepth, rect: rect, on: screen),
+        guard smartInsertFitting(window, into: probe, maxDepth: maxDepth, rect: rect, on: screen,
+                                 splitting: target),
               let slot = probe.layout(in: rect, gap: gapSize, padding: outerPadding)
                 .first(where: { $0.0.windowID == window.windowID })?.1 else { return true }
         let length = fixed.axis == .width ? slot.width : slot.height
@@ -2482,6 +2546,10 @@ class TilingEngine {
         var insertedWindows: [HyprWindow] = []
         var refusedWindows: [HyprWindow] = []
         var pending = toInsert
+        // the focused tile, read once the leavers are gone. each newcomer
+        // smart insert places takes it over, as if it had opened and taken
+        // focus, so a batch spirals out from the focused tile
+        var target = splitTarget(in: t)
         while !pending.isEmpty {
             if let index = pending.firstIndex(where: { w in
                 restoreRememberedSlot(for: w, in: t, key: key, rect: rect,
@@ -2496,7 +2564,8 @@ class TilingEngine {
             // a window that keeps its own length fills no slot, and asking
             // again only repeats the resize and rollback the user watched
             if let fixed = minSizes.fixedSize(for: w),
-               fixedLengthRefuses(fixed, w, tree: t, maxDepth: maxDepth(for: screen), rect: rect, on: screen) {
+               fixedLengthRefuses(fixed, w, tree: t, maxDepth: maxDepth(for: screen), rect: rect, on: screen,
+                                  splitting: target) {
                 refusedWindows.append(w)
                 hyprLog(.notice, .tiling, "no fitting tile slot: wid=\(w.windowID) ws\(workspace)"
                         + " keeps its \(fixed.axis.rawValue) at \(String(format: "%g", Double(fixed.length)))"
@@ -2504,12 +2573,23 @@ class TilingEngine {
                 continue
             }
             let insert = {
-                self.smartInsertFitting(w, into: t, maxDepth: self.maxDepth(for: screen), rect: rect, on: screen)
+                self.smartInsertFitting(w, into: t, maxDepth: self.maxDepth(for: screen), rect: rect, on: screen,
+                                        splitting: target)
             }
             // an unrelated newcomer must not inherit another request's bypass.
             let fits = minimaBypass?[w.windowID] == nil ? withoutMinimaBypass(insert) : insert()
             if fits {
                 insertedWindows.append(w)
+                if let focused = target {
+                    let split = Self.sibling(of: w, in: t)
+                    if split == focused {
+                        hyprLog(.debug, .tiling, "split focused tile: wid=\(w.windowID) beside \(focused)")
+                    } else {
+                        hyprLog(.debug, .tiling, "focused tile \(focused) passed over: wid=\(w.windowID)"
+                                + " split \(split.map(String.init) ?? "another tile")")
+                    }
+                    target = w.windowID
+                }
             } else {
                 refusedWindows.append(w)
                 hyprLog(.notice, .tiling, "no fitting tile slot: wid=\(w.windowID) ws\(workspace) — staying in place")
@@ -2651,9 +2731,12 @@ class TilingEngine {
                                    generation: generation, inserted: inserted,
                                    refused: Set(m.refusedWindows.map(\.windowID)).subtracting(incumbents))
         }
+        // a newcomer sent here from another screen rolls back to where it opened
+        let reach = m.insertedWindows.compactMap { newcomerOriginSource($0.windowID) }
+            .reduce(extraReach) { union, rect in union.map { $0.union(rect) } ?? rect }
         let outcome = applyTrackedLayout(t, in: rect, generation: generation, key: key,
                                          inserted: m.insertedWindows.map(\.windowID).filter { !incumbents.contains($0) },
-                                         restorationUsableFrame: extraReach.map { restorationRect(for: rect).union($0) },
+                                         restorationUsableFrame: reach.map { restorationRect(for: rect).union($0) },
                                          topologyRecoveryMaxDepth: admissionTopologyRecovery
                                              && live == nil && incumbents.isEmpty
                                              && m.insertedWindows.count
@@ -3863,6 +3946,17 @@ class TilingEngine {
     /// read again.
     var heldWindowIDsSource: () -> Set<CGWindowID> = { [] }
 
+    /// The window HyprMac last focused, as the tile a new window splits.
+    /// Wired by `WindowManager` to the focus record. nil splits by the
+    /// right-to-left walk alone (see `splitTarget(in:)`).
+    var splitTargetSource: () -> CGWindowID? = { nil }
+
+    /// Where a newcomer HyprMac sent to the cursor's monitor stood when it
+    /// opened, so a refused pass rolls it back to that screen instead of
+    /// leaving it where the candidate put it. Wired by `WindowManager` to
+    /// the discovery pass under way. nil for every other window.
+    var newcomerOriginSource: (CGWindowID) -> CGRect? = { _ in nil }
+
     /// The held members of the pass under way: named by the source and
     /// absent from the list the pass was given. One the list carries is
     /// back, and not held. They keep their leaves, so the other members
@@ -3909,6 +4003,12 @@ class TilingEngine {
             if rest.isEmpty { heldByKey.removeValue(forKey: key) } else { heldByKey[key] = rest }
         }
         return released
+    }
+
+    /// The held members of `workspace`'s trees: kept in their leaves, no
+    /// frame written yet. A switch retries their apps until one answers.
+    func heldMembers(onWorkspace workspace: Int) -> Set<CGWindowID> {
+        heldByKey.filter { $0.key.workspace == workspace }.values.reduce(into: []) { $0.formUnion($1) }
     }
 
     private func forgetHeld(_ windowID: CGWindowID) {
@@ -3961,6 +4061,14 @@ class TilingEngine {
                                                  direction: parent.splitOverride,
                                                  directionIsAutomatic: parent.splitOverrideIsAutomatic,
                                                  ratio: parent.splitRatio, userSet: parent.userSetRatio)
+    }
+
+    /// Drop only the remembered slot of `windowID`, so its next insert is a
+    /// smart insert like a new window's. For a window that came back after
+    /// a verified close; its minimums and admission stay.
+    func forgetRememberedSlot(_ windowID: CGWindowID) {
+        guard slotMemory.removeValue(forKey: windowID) != nil else { return }
+        hyprLog(.debug, .tiling, "slot forgotten: \(windowID) reopened after a close")
     }
 
     /// Put `window` back beside the subtree it left, when those windows
@@ -4242,8 +4350,13 @@ class TilingEngine {
         candidate.root.resetSplitRatios()
         primeMinimumSizes(windows)
         let rect = layoutRect(for: key, screen: screen)
+        // the same focused tile and the same hand-over as the pass, so the
+        // answer describes what the pass will do
+        var target = splitTarget(in: candidate)
         for window in windows where !candidate.contains(window) {
-            guard smartInsertFitting(window, into: candidate, maxDepth: maxDepth(for: screen), rect: rect, on: screen) else { return false }
+            guard smartInsertFitting(window, into: candidate, maxDepth: maxDepth(for: screen), rect: rect, on: screen,
+                                     splitting: target) else { return false }
+            if target != nil { target = window.windowID }
         }
         return true
     }
