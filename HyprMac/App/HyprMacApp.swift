@@ -13,6 +13,8 @@ struct HyprMacApp: App {
     #if !HYPRMAC_DEBUG_VARIANT
     private let updaterController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
     #endif
+    // per Mac, off removes the menu bar item. reopening the app shows Settings
+    @AppStorage(UserConfig.showMenuBarIconKey) private var showMenuBarIcon = true
 
     init() {
         Self.seedMenuBarPosition()
@@ -30,7 +32,7 @@ struct HyprMacApp: App {
     }
 
     var body: some Scene {
-        MenuBarExtra {
+        MenuBarExtra(isInserted: $showMenuBarIcon) {
             #if HYPRMAC_DEBUG_VARIANT
             MenuBarView(appDelegate: appDelegate)
             #else

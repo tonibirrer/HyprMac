@@ -9,6 +9,7 @@ import SwiftUI
 struct GeneralSettingsView: View {
     let showTutorial: () -> Void
     @ObservedObject var config = UserConfig.shared
+    @AppStorage(UserConfig.showMenuBarIconKey) private var showMenuBarIcon = true
     @State private var accessibilityGranted = AccessibilityManager.isAccessibilityEnabled()
     @StateObject private var loginItem = LoginItemController()
     @State private var showingWorkspaceNames = false
@@ -261,11 +262,26 @@ struct GeneralSettingsView: View {
     private var systemPanel: some View {
         HyprPanel("System",
                   footer: loginItemFooter) {
+            HyprRow("Show in Dock", icon: "dock.rectangle",
+                    subtitle: "Off keeps HyprMac out of the Dock and ⌘-Tab.") {
+                Toggle("", isOn: $config.showDockIcon)
+                    .toggleStyle(HyprToggleStyle())
+                    .labelsHidden()
+            }
+
+            HyprRow("Show in menu bar", icon: "menubar.rectangle",
+                    subtitle: "Off hides the menu bar icon. Open HyprMac again from Spotlight or Finder to get back to Settings.") {
+                Toggle("", isOn: $showMenuBarIcon)
+                    .toggleStyle(HyprToggleStyle())
+                    .labelsHidden()
+            }
+
             HyprRow("Menu bar workspace indicator", icon: "rectangle.fill.on.rectangle.fill") {
                 Toggle("", isOn: $config.showMenuBarIndicator)
                     .toggleStyle(HyprToggleStyle())
                     .labelsHidden()
             }
+            .disabled(!showMenuBarIcon)
 
             HyprRow("Allow other apps to control HyprMac", icon: "link",
                     subtitle: "Lets apps like BetterTouchTool run HyprMac actions with hyprmac:// links.") {
@@ -383,16 +399,15 @@ struct GeneralSettingsView: View {
     // one rule per app: picking an app that already has one leaves it as is
     private func pickPinnedApp() {
         let panel = NSOpenPanel()
-        panel.title = "Select Application to Pin"
+        panel.title = "Select Applications to Pin"
         panel.allowedContentTypes = [.application]
-        panel.allowsMultipleSelection = false
+        panel.allowsMultipleSelection = true
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
         panel.canChooseDirectories = false
 
-        if panel.runModal() == .OK, let url = panel.url,
-           let bundle = Bundle(url: url), let id = bundle.bundleIdentifier,
-           !config.windowRules.contains(where: { $0.bundleID == id }) {
-            config.windowRules.append(WindowRule(bundleID: id, workspace: 1))
-        }
+        guard panel.runModal() == .OK else { return }
+        let ids = panel.urls.compactMap { Bundle(url: $0)?.bundleIdentifier }
+        let added = WindowRule.newRules(forBundleIDs: ids, existing: config.windowRules)
+        if !added.isEmpty { config.windowRules.append(contentsOf: added) }
     }
 }

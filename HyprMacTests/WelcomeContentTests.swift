@@ -3,11 +3,11 @@ import XCTest
 import Carbon
 
 final class WelcomeContentTests: XCTestCase {
-    func testWhatsNewDescribesOnlyThe0221Changes() {
+    func testWhatsNewDescribesOnlyThe0228Changes() {
         let features = WhatsNewFeatures.current
 
-        XCTAssertEqual(features.map(\.title), ["Snappier Focus Moves"])
-        XCTAssertEqual(features.compactMap(\.credit), [])
+        XCTAssertEqual(features.map(\.title), ["The Menu Bar Panel Stays Put", "Show HyprMac in the Dock", "Hide the Menu Bar Icon"])
+        XCTAssertEqual(features.compactMap(\.credit), ["jessegray"])
         XCTAssertEqual(WelcomeContent.productURL.absoluteString, "https://hyprmac.app/")
     }
 
