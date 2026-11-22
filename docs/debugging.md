@@ -840,6 +840,79 @@ admission recovery: it is drawn over the tiles like a floater but it is
 not floating, so it gets its own tag rather than borrowing
 `syncTracker-floating`.
 
+### Focus bounces between two tiles on every click
+
+Look for `focus A → B (refocus-under-cursor)` about 200 ms after a mouse-up,
+followed by `focus B → A (ffm-topmost)` on the next mouse move. Hover reads the
+window list. The refocus after a click used to read only `tiledPositions`, so a
+stale cache made the two name different windows for one pointer position.
+
+The cache went stale because a layout pass writes and reads back through the
+trees' own `HyprWindow` objects, while `updatePositionCache(windows:)` was handed
+the walk taken before the pass. On 2026-11-20 a second HyprMac copy had swapped
+two tiles, the drift re-apply put them back, and the cache kept the swapped
+frames until the app quit.
+
+Two things prevent it now:
+
+- `updatePositionCache` takes, per window, the `cachedFrame` that was set last:
+  the walk's or the tree object's (`HyprWindow.adoptNewerCachedFrame`).
+- `refocusUnderCursor` asks the window list first, like hover. The cached rects
+  decide only when the list has no tile there.
+
+If the cache is stale again, the refocus still follows the window list and one
+notice line names it:
+
+```
+refocus under cursor: window list has tile <id> at (x,y), cached rect <rect> does not hold the point, cache names [<ids>] — stale layout cache, following the window list
+```
+
+It logs once per disagreement. Find what moved the window without a cache
+refresh: the last `frame attempt`, `tiled drift` or drag line before it.
+
+To reproduce the old loop, swap two tiles from outside HyprMac (System Events
+`set position` and `set size` on both), wait for `tiled drift: … re-applying the
+layout once`, then click inside one of them and move the mouse.
+
+### A window stopped taking hover focus, and drags get the red shake
+
+An app can re-create a window's AX element and keep the window id. Ordering
+the window out and straight back in does it, and so does an app that hides its
+window on close and shows it again within the off-screen hold. The old element
+answers -25202 (`kAXErrorInvalidUIElement`) from then on.
+
+The log shows the re-creation as one burst:
+
+```
+ax event: windowDestroyed pid=<pid>
+ax event: windowCreated pid=<pid>
+AX window unbound: bundle=<id> pid=<pid> wid=<id> reason=idOffScreen frame=(…)
+holding 1 window(s) off the screen in place: [<id>] — …
+off-screen hold ended: [<id>]
+```
+
+The window was never gone for discovery, so nothing re-inserted it. The trees
+and `cachedWindows` are the two places that keep a `HyprWindow` across walks, and
+before the fix they kept the one on the dead element:
+
+- `focusWithoutRaise(<id>) ax main=-25202 focused=-25202` and
+  `focusViaSyntheticClick(<id>) no frame` on every hover of that window.
+- `tiled drag capture failed: reason=windowUnavailable(<id>)` and the red shake on
+  a drag of any tile on its workspace, since the capture reads each tile
+  through the tree.
+- `frame attempt` verdicts of `windowUnavailable(<id>)` on the next layout.
+
+Now the poll that sees the new element swaps the object in both places
+(`WindowManager.adoptRecreatedElements`), and a tile pass does the same for the
+walk it is handed. One notice line per window:
+
+```
+AX element re-created: wid=<id> bundle=<id> — window object replaced (tree=true cache=true)
+```
+
+If the symptoms show without that line, the walk never returned the new
+element: look for `AX window unbound` lines that keep repeating for the id.
+
 ### Same-app tiled/floating focus flicker
 
 `raiseBehind` skips floaters of the focused tile's own app. Safari can reorder
@@ -926,6 +999,8 @@ Log lines, all at notice level:
 | `press state stuck with no button held — clearing` | mouse | a mouse-up never arrived. Hover and window polling would have stood down until the next real click |
 | `ignoring popup <id> pid=<pid> layer=<n>: open 30s, treated as part of the app` | mouse | a menu-level window that never closes no longer counts for any guard |
 | `refocus under cursor skipped: popup …` | mouse | post-click refocus held off |
+| `AX element re-created: wid=<id> bundle=<id> — window object replaced (tree=… cache=…)` | discovery | the app re-created the window's AX element under the same id; the tree and the window cache now hold the live one |
+| `refocus under cursor: window list has tile <id> at (x,y) … stale layout cache, following the window list` | mouse | `tiledPositions` has that tile somewhere else. See "Focus bounces between two tiles on every click" |
 | `raise before focus: wids=[…] under=[…] focus=<id>` | floating | floaters raised from under the old tile before the new one lifts |
 | `raise behind: wids=[…] under=[…] focus=<id> front=<pid>` | floating | floaters raised by the backstop, and the tiles that covered them |
 | `raise behind deferred: popup wid=<id> pid=<pid> layer=<n>` | floating | raise held until the menu closes |
@@ -1092,7 +1167,7 @@ subsystem:com.zachgray.HyprMac (category:focus || category:lifecycle)
 
 The dim mask reacts to focus changes; mismatches usually trace back
 to `WindowStateCache.tiledPositions` going stale between
-poll/retile cycles. `WindowManager.currentTiledRects` re-reads live
+poll/retile cycles. A poll that changes nothing does not refresh it. `WindowManager.currentTiledRects` re-reads live
 AX before `refreshDimming` and `refreshBorderOcclusion` to avoid
 the "half-dim" artifact — if you see stale-rect dimming, that read
 path is the place to look first.
@@ -1285,6 +1360,46 @@ for a window that was not held and came back within five seconds; with
 both holds in place it should be rare. Every tile pass logs
 `retile: ws<N> holds […] — leaves kept, no frame written` for the members
 it kept out of the pass.
+
+### A native tab switch moved tiles or focus
+
+Switching tabs in an app with native window tabs is one window leaving and
+another of the same app taking its frame (`docs/tiling-algorithm.md`,
+"Native tabs"). A recognised switch logs one `.notice` line and no
+`discovery retile`. A held key makes about ten a second, so the two lines
+around it are `.debug`:
+
+```
+[debug]  [discovery] native tab switch: 30535 → 32188 — the shown tab takes its place
+[debug]  [tiling] tab switch: 32188 takes the leaf of 30535 on ws2 — tree and ratios kept, nothing written
+[notice] [discovery] tab switch: 30535 → 32188 (com.apple.Terminal) ws2, leaf handed over
+```
+
+When the walk has not read the shown tab yet, the tab that left is held:
+
+```
+[discovery] holding 30535 in place for a tab switch (standIn(32188))
+[discovery] tab hold ended: 30535
+[discovery] tab hold ran out: 30535 (orderedOut) — handled as a close
+```
+
+`holding` is `.notice` when a hold begins and `.debug` when its reason
+changes, which a held key does several times a second.
+The reason is `standIn(<id>)` (a window of the app is on screen in the
+frame, unread), `unsized(<id>)` (a new tab still 0×0) or `orderedOut`
+(nothing in the frame yet, and the window server still has the tab off
+screen). `tab hold ended` follows a pair or a hold that ran out.
+
+A switch that still logs `window hidden` plus `assignNewWindow` or
+`window returned` for the same app was not paired. The shown tab stood
+more than 4 points off the tile's last read frame, two windows left or
+appeared in that frame, the app called the window that left minimized, or
+the hold ran out before the app answered. `tab switch: … frame off the
+tile` is a pair whose shown tab had another size, and one
+`discovery retile: tab=[…]` follows it.
+
+To count a held key: `discovery retile`, `assignNewWindow` and `FLAP`
+should all stay at zero for the app while the tabs cycle.
 
 ### A window stayed parked after a workspace switch
 
@@ -1489,6 +1604,40 @@ cat /tmp/hyprmac-im.log   # granted or denied
 To see the monitor follow Accessibility, turn Accessibility off for the app
 and run the check (denied), then turn it back on (granted, and
 "physical key monitor started" within 5 s).
+
+### HyprMac quit right after launch
+
+A copy that starts while another is running quits before it starts anything,
+with exit code 0 and one `.notice` under `lifecycle`:
+
+```
+HyprMac is already running (com.zachgray.HyprMac, pid 4321); this copy (com.zachgray.HyprMac.debug) is quitting
+```
+
+The release and the Debug app count as the same app here, so a Debug launch
+quits this way while the release is running, and the other way round. Quit
+the running copy first. `/usr/bin/open` still exits 0 and prints nothing, so
+check the log, or that the new pid is still there after 3 s:
+
+```sh
+/usr/bin/log show --last 1m --predicate \
+  'subsystem BEGINSWITH "com.zachgray.HyprMac" AND eventMessage CONTAINS "already running"'
+```
+
+It first waits up to 3 s for the other copy to finish quitting, so the process
+can be seen for that long. `single-instance lock unavailable at <path>;
+running without it` means the lock file could not be used and the copy runs
+unguarded. To see who holds the lock:
+
+```sh
+cat ~/Library/Application\ Support/HyprMac/instance.lock     # bundle id and pid
+lsof ~/Library/Application\ Support/HyprMac/instance.lock    # the process itself
+```
+
+The text in the file is what the holder wrote when it started. It stays after
+the holder quits, so trust it only while `lsof` shows a process. If the line
+says `another copy of HyprMac is running` with no name, the holder had not
+written it yet. See "Single instance" in `docs/architecture.md`.
 
 ## Retile churn / full-screen flicker
 

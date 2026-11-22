@@ -40,7 +40,10 @@ final class WindowStateCache {
     /// Not the layout's intent, and it can include newcomers not yet in a
     /// tree. FFM and focus resolving
     /// use them as hit rects to match windows without an AX poll; a
-    /// finished tiled drag rewrites them.
+    /// finished tiled drag rewrites them. After a layout pass they are the
+    /// frames the pass read back. A poll that changes nothing leaves them
+    /// alone, so a window moved from outside is stale here until the next
+    /// refresh; hover and the refocus after a click ask the window list first.
     var tiledPositions: [CGWindowID: CGRect] = [:]
 
     /// Windows whose owning app is alive but whose `AXUIElement` is gone
@@ -93,6 +96,24 @@ final class WindowStateCache {
     /// by `forget` and when a window hides. The returned pass re-adds a hidden
     /// window before the new pass looks, so it does not re-enter as "new".
     var knownWindowIDs: Set<CGWindowID> = []
+
+    /// Replace each cached object whose app re-created its AX element with
+    /// the one from `walk` (`HyprWindow.wasRecreated`). Focus, the synthetic
+    /// click and frame reads go through these objects. Only ids already
+    /// cached are touched.
+    ///
+    /// - Returns: the ids replaced.
+    @discardableResult
+    func adoptRecreatedWindows(from walk: [HyprWindow]) -> Set<CGWindowID> {
+        var replaced: Set<CGWindowID> = []
+        for window in walk {
+            guard let old = cachedWindows[window.windowID], old.wasRecreated(as: window) else { continue }
+            window.inheritMirrors(from: old)
+            cachedWindows[window.windowID] = window
+            replaced.insert(window.windowID)
+        }
+        return replaced
+    }
 
     /// Remove `id` from every tracked dict. Used when a window is
     /// permanently gone (closed, app exited).

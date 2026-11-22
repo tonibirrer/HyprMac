@@ -3,11 +3,11 @@ import XCTest
 import Carbon
 
 final class WelcomeContentTests: XCTestCase {
-    func testWhatsNewDescribesOnlyThe0251Changes() {
+    func testWhatsNewDescribesOnlyThe0260Changes() {
         let features = WhatsNewFeatures.current
 
-        XCTAssertEqual(features.map(\.title), ["Turn Off the Focus Flash", "Overview Opens Where You Are", "Windows Tile Beside Dia", "Configs Managed by Other Tools", "Config Edits Load Right Away", "Safer iCloud Sync"])
-        XCTAssertEqual(features.compactMap(\.credit), ["Ealianis", "Thiago Goncalves", "cipas", "emilnymann"])
+        XCTAssertEqual(features.map(\.title), ["Caps Lock While Paused", "Double-Tap Hypr for Caps Lock", "Menu Bar: Full, Compact or Hidden", "Smoother Updates", "Native Tabs Stay Put", "Circles Mark Floating Windows", "Nix Flake and Home Manager", "Steadier Focus"])
+        XCTAssertEqual(features.compactMap(\.credit), ["md2perpe", "xiphos991", "emilnymann"])
         XCTAssertEqual(WelcomeContent.productURL.absoluteString, "https://hyprmac.app/")
     }
 
@@ -37,6 +37,17 @@ final class WelcomeContentTests: XCTestCase {
         }
 
         XCTAssertEqual(chord, "HYPR ⌃ ⇧ K")
+    }
+
+    func testPauseLineSendsATypingHyprKeyToTheMenuBar() {
+        // paused, Caps Lock is Caps Lock again and can't press the shortcut (#94)
+        let caps = WelcomeContent.pauseInstruction(chord: "HYPR P", hyprKey: .capsLock)
+        XCTAssertTrue(caps.contains("press HYPR P to pause tiling"))
+        XCTAssertTrue(caps.contains("resume from the menu bar"))
+        XCTAssertFalse(caps.contains("Press it again"))
+
+        let f13 = WelcomeContent.pauseInstruction(chord: "HYPR P", hyprKey: .f13)
+        XCTAssertTrue(f13.contains("Press it again"))
     }
 
     func testTutorialChordReturnsNilWhenActionWasRemoved() {

@@ -14,7 +14,9 @@ private let kCPSUserGenerated: UInt32 = 0x200
 /// Owns the resize-move-resize pattern (`setFrame`), the focus operations (`focus`,
 /// `focusWithoutRaise`), and `observedMinSize`, this instance's mirror of
 /// `MinSizeMemory`. A live handle, not a value: `frame`, `size`, `position` and
-/// `title` are AX calls, and every walk builds new instances.
+/// `title` are AX calls, and every walk builds new instances. The trees and
+/// `cachedWindows` keep an instance across walks; `wasRecreated(as:)` says
+/// when one of those has gone dead and must be replaced.
 ///
 /// Threading: main-thread only. AX calls block briefly while the OS
 /// round-trips to the owning app.
@@ -27,10 +29,32 @@ class HyprWindow: Equatable, Hashable {
     /// A fresh walk object says `false` until stamped.
     var isFloating: Bool = false
 
-    /// Most recent AX frame read by `getAllWindows`. Lets
-    /// `updatePositionCache` skip redundant AX reads. Cleared by writes on
-    /// this instance; other instances of the window keep theirs.
-    var cachedFrame: CGRect?
+    /// Most recent AX frame read by `getAllWindows`, or the frame a layout
+    /// pass read back. Lets `updatePositionCache` skip redundant AX reads.
+    /// Cleared by writes on this instance; other instances of the window
+    /// keep theirs, so `adoptNewerCachedFrame` settles which one is current.
+    var cachedFrame: CGRect? {
+        didSet {
+            Self.frameStampCounter &+= 1
+            cachedFrameStamp = Self.frameStampCounter
+        }
+    }
+
+    /// Order of the last `cachedFrame` set or clear across every instance.
+    /// 0 means never set.
+    private(set) var cachedFrameStamp: UInt64 = 0
+    private static var frameStampCounter: UInt64 = 0
+
+    /// Take `other`'s cached frame when it was set after this one's.
+    ///
+    /// A walk stamps its own objects, and a layout pass that follows writes
+    /// and reads back through the tree's objects. The walk's frame is then
+    /// the one from before the write. A cleared frame is taken too, so the
+    /// next reader asks AX instead of trusting the old one.
+    func adoptNewerCachedFrame(from other: HyprWindow?) {
+        guard let other, other !== self, other.cachedFrameStamp > cachedFrameStamp else { return }
+        cachedFrame = other.cachedFrame
+    }
 
     /// Known lower bound on the window's resizable size. Seeded from
     /// `AXMinimumSize` (or a per-bundle-id heuristic when AX does not
@@ -57,6 +81,28 @@ class HyprWindow: Equatable, Hashable {
         self.element = element
         self.windowID = windowID
         self.ownerPID = ownerPID
+    }
+
+    /// `true` when `walked` is this window on a different AX element: the
+    /// app re-created the element and kept the window id. Ordering a window
+    /// out and straight back in does it. The old element answers
+    /// `invalidUIElement` from then on, so an object built on it can no
+    /// longer focus, read or move the window.
+    func wasRecreated(as walked: HyprWindow) -> Bool {
+        walked !== self && walked.windowID == windowID && walked.ownerPID == ownerPID
+            && !CFEqual(element, walked.element)
+    }
+
+    /// Take over what was stamped on `old`, the object this one replaces.
+    /// Minima and the bundle id are only filled in: a fresh walk has
+    /// usually set them already.
+    func inheritMirrors(from old: HyprWindow) {
+        isFloating = old.isFloating
+        if observedMinSize == nil {
+            observedMinSize = old.observedMinSize
+            minSizeProvenance = old.minSizeProvenance
+        }
+        if bundleID == nil { bundleID = old.bundleID }
     }
 
     var title: String? {

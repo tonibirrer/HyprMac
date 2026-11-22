@@ -146,7 +146,8 @@ Update this map when wiring changes. Its edges were checked against the code at
 `WindowManager` constructs the dependency graph at app launch and
 holds the only strong reference to most subsystems. The graph stays
 live for the entire app lifetime. The process-wide singletons are
-`UserConfig.shared`, `MenuBarState.shared`, `LayoutSnapshotStore.shared` and
+`UserConfig.shared`, `MenuBarState.shared`, `UpdateState.shared`,
+`UpdateController.shared`, `LayoutSnapshotStore.shared` and
 `DebugLogFile.shared`.
 
 | Service | Responsibility |
@@ -202,9 +203,14 @@ live for the entire app lifetime. The process-wide singletons are
 | `WindowCornerRadius` | The one global window corner radius for borders and dim cutouts. |
 | `StatusExporter` | Off by default. Writes `state.json` and runs the optional hook (`docs/status-bar.md`). |
 | `WindowAdmissionFilter` | Decides which AX windows discovery keeps (see "Quick Look previews"). |
+| `TabSwitchPairing` | Pairs a window that left with one of the same app that took its frame: a native tab switch. Discovery reports it in `WindowChanges.tabSwitches`, and `TilingEngine.handOverLeaf` hands the leaf over (`docs/tiling-algorithm.md`, "Native tabs"). |
 | `DestroyRecheck` | Bounded re-poll after a destroy notification whose poll saw nothing gone: up to 2 more polls, 0.35 s apart. |
 | `ExternalCommand` | Parses `hyprmac://` links (`docs/external-control.md`). `WindowManager.handleExternalURL` runs them. |
 | `LoginItemController` | Launch at login through `SMAppService.mainApp`. |
+| `SingleInstance` | Lets one copy run per user, release or Debug. A second copy quits in `HyprMacApp.init` (see "Single instance"). |
+| `UpdateController` | Owns the Sparkle updater and is its delegate (see "Updates"). Not in the debug variant. |
+| `UpdateState` | The pending-update notice the menu bar shows, plus `IdleInstallPolicy` and `UpdateWindows`. No Sparkle, so every variant builds it. |
+| `RelaunchHandoffStore` | Owns `relaunch-handoff.json`: where every window was when an update quit HyprMac. Read once at the next launch. |
 | `FrameReadbackPoller` | Runs candidate, adjusted and restoration passes over `FrameSizingAttempt` and classifies the readback into conflicts and min-size evidence. |
 
 Tiled drags use `TiledDragHandler`. `ProbeFrame` is a Debug-only `--probe-frame` diagnostic.
@@ -442,6 +448,89 @@ comes back.
   sees a tree — `LayoutRestorer.capture` asks `TilingEngine.layoutTree`
   to serialise one and `WindowManager` hands the result across.
 
+## Updates
+
+Sparkle does the checking, downloading and installing. `UpdateController`
+(`App/UpdateController.swift`) adds four things a menu bar window manager
+needs. `Info.plist` turns automatic checks and automatic installs on for
+a new install; a choice already stored in the user's defaults wins.
+
+- **The updater's windows float.** Sparkle opens its windows at the
+  normal level, and a scheduled check opens them without making HyprMac
+  active. Among tiles that put the window behind the focused tile, and
+  every later raise buried it further. `UpdateWindows` lifts each one to
+  `Constants.interfaceWindowLevel`, the level Settings and the overlays
+  use, and orders it front. That level is above every tile and floater
+  and outside the two layers discovery reads.
+- **Discovery never walks HyprMac itself**
+  (`AccessibilityManager.isWalked`). With Show in Dock on HyprMac is a
+  regular app, and a normal-level updater window would otherwise be
+  tiled like any other.
+- **A scheduled find is a notice, not a window.** HyprMac implements
+  Sparkle's gentle reminders: `UpdateState.shared.notice` becomes
+  `.available`, the menu bar item shows `MenuBarUpdateDot` (a bullet;
+  a menu bar label takes one image and one line of text, nothing
+  else), and the menu's update row opens the window. Sparkle still shows the window
+  itself right after launch.
+- **A downloaded update installs while the Mac is idle.** Sparkle
+  normally waits for a quit, and a window manager is rarely quit.
+  `updater(_:willInstallUpdateOnQuit:immediateInstallationBlock:)` keeps
+  Sparkle's install block and sets the notice to `.ready`. A 30-second
+  timer asks `IdleInstallPolicy`, and the menu row calls the same block.
+  Quitting still installs, as before.
+- **The Settings sidebar mirrors the menu's update row.** At the
+  bottom of the sidebar, `SidebarUpdateRow` shows "Check for Updates", or "Show Update" /
+  "Restart to Update" while a notice is set, and calls `activate()` like
+  the menu row. The version (and build) is under the logo. A check is
+  disabled while Sparkle's `canCheckForUpdates` is false. That is a
+  background download, and also the whole time Sparkle holds a
+  downloaded update, so the row says "Checking…" only with no notice. A
+  `.ready` install stays enabled. `UpdatePresentation` holds the text.
+  This is how someone with the menu bar item hidden and no Dock icon
+  checks or installs. Settings → General → Updates keeps only the two
+  switches. Nix installs show neither.
+
+`IdleInstallPolicy` installs after five minutes with no keyboard or
+pointer input, and only when the screen is unlocked, the display is
+awake and no native fullscreen window is in front. Display-sleep
+assertions are not read: a keep-awake tool holds one all day and must
+not hold updates back. The
+wait is under macOS's default ten-minute display sleep on purpose: a
+launch behind a lock or a sleeping display gets a partial window list
+from AX and would lay out only what it saw.
+
+### Relaunch handoff
+
+A normal launch spreads the open windows across workspaces from scratch.
+After an update the user should find the desk as it was, so every
+Sparkle relaunch (`updaterWillRelaunchApplication`) first calls
+`WindowManager.saveRelaunchHandoff`. It writes `relaunch-handoff.json`:
+each monitor's visible workspace, the focused window, every regular
+workspace's tree, every floater with its workspace and frame, and the
+scratchpad's members. Windows are saved by window id and owning pid.
+The other apps keep running across HyprMac's relaunch, so the ids stay
+valid, and they are exact where a layout snapshot's bundle id and title
+are a best guess.
+
+The next `start()` takes the file after its launch tile, whatever
+`restoreLayoutOnLaunch` says, and deletes it. It is used only when it is
+under ten minutes old and names the current display key. The restore
+switches each monitor to its saved workspace, puts scratchpad members
+back through `ScratchpadController.adoptPinned`, takes the floaters out
+of the trees the launch tile put them in and moves them through
+`WorkspaceOrchestrator.moveWindows`, then runs `LayoutRestorer` with
+id-based refs for the tiled windows. A scratchpad member comes back by
+the tile-by-default rule, not with its old slot.
+
+The updater starts in `HyprMacApp.init`, right after the single-instance
+guard: `UpdateController.shared` is first touched there, never as a
+property default. Sparkle starts the new version only once the old
+process is gone, so the relaunch takes the lock without waiting.
+
+Quitting still brings hidden workspaces' windows on screen first
+(`restoreAllWindows`), so a relaunch that never comes back strands
+nothing. The cost is a visible shuffle of a second or two at relaunch.
+
 ## Layout persistence
 
 A snapshot covers every regular workspace on every monitor, keyed by
@@ -631,18 +720,30 @@ Two screens on one x, a stacked desk, keep the order `NSScreen.screens`
 lists them in, which puts the primary display first, so a stacked desk
 keeps the homes it had. Retile All fills the screens in the same order.
 
-The user can put workspaces on monitors by name (`workspaceMonitors` in
-`monitor-config.json`, Settings → Layout → Workspaces). One pure function,
+The user can put workspaces on monitors by name (Settings → Layout →
+Workspaces). The mapping is saved per set of connected displays
+(`workspaceMonitorsPerDisplaySet` in `monitor-config.json`), so a laptop
+keeps one mapping docked and another on the road. A set is every connected
+display by name, disabled ones too, in any order; two displays of one model
+count twice, and resolution is not part of it. A set with no entry uses
+`workspaceMonitors`, the hand-written fallback that Settings no longer
+writes. A Settings edit changes only the connected set's entry. The first
+edit on a set seeds its entry from the mapping in force for its monitors,
+so every other home stays put (`WorkspaceHomeResolver.editing`). One pure function,
 `WorkspaceHomeResolver.resolve`, decides every home from the enabled
-screens and that mapping, and `WorkspaceManager.homeScreenForWorkspace` and
+screens and the mapping in force (`WorkspaceManager.mappingInForce`, read
+from the live screens on every call, so a plug or unplug needs no extra
+step), and `WorkspaceManager.homeScreenForWorkspace` and
 `workspacesAnchoredTo` are its only callers; every other consumer (the dedicated workspace move,
 cycling, `initializeMonitors`, the overview, the menu bar, the switch HUD,
 moves, window rules, layout restore, Retile All) goes through those two. A
 workspace mapped to a connected, enabled monitor lives there. Every other
 one, unmapped or mapped to a monitor that is missing or disabled, keeps its
 formula home, so every workspace always has a home and an empty mapping is
-the formula exactly. A number under two monitors goes to the name that
-sorts first. Numbers outside 1–10 are ignored. Two displays that share a
+the formula exactly. A number under two monitors goes to the one that is
+connected and enabled; under two of those, to the name that sorts first.
+A Settings toggle takes a number off the other connected monitors only.
+Numbers outside 1–10 are ignored. Two displays that share a
 name take the mapping on the leftmost of them. If the mapping would leave an
 enabled monitor with no workspace, it is ignored for that layout and the
 formula decides everything; Settings says so in one line. A mapping change
@@ -926,9 +1027,9 @@ The rules are the pure `KeyMappingMerge`, pinned by `KeyRemapperTests`:
 - Install adds the entry once. Every other entry keeps its place.
   Repeated launches never add a second copy, and a list that already
   matches is not written.
-- Remove (at quit, when the Hypr key changes away from Caps Lock, and
-  at launch when it is not Caps Lock) takes out only that entry. It never
-  writes `[]` over other entries.
+- Remove (at quit, on pause, when the Hypr key changes away from Caps
+  Lock, and at launch when it is not Caps Lock or HyprMac starts paused)
+  takes out only that entry. It never writes `[]` over other entries.
 - A user entry whose source is Caps Lock (Caps Lock → Escape, say)
   cannot coexist with ours. While Caps Lock is the Hypr key, ours takes
   its place in the list, and the user's entry is held in the
@@ -949,6 +1050,40 @@ the `--get` output is a CoreFoundation description string with no stable
 format. A missing property (nothing set since boot) reads as an empty
 list. If that read ever came back empty while our entry was set, remove
 would write nothing and leave F18 in place.
+
+The entry is in the list only while Caps Lock is the Hypr key and HyprMac
+is active (`KeyRemapper.wantsRemap`). Pausing, from the menu bar, Settings,
+Hypr+P, a `hyprmac://action/toggleTiling` link or a config file change,
+removes it, so Caps Lock is a plain Caps Lock while paused (#94) and a held
+user mapping such as Caps Lock → Escape is back in place. Resuming installs
+it again. All of these go through `ConfigUpdateCoordinator.onEnabled`.
+
+Right after an install is written, `KeyRemapper.turnCapsLockOff` turns the
+Caps Lock state off if it is on (`IOHIDSetModifierLockState`). The key has
+just stopped being Caps Lock, so a lock left on while paused or before
+launch could not be turned off otherwise. An install that writes nothing
+leaves the lock alone.
+
+While HyprMac is active the only way to Caps Lock is the optional double
+tap of the Hypr key (`doubleTapHyprTogglesCapsLock`, off by default; see
+"Hypr key" in `keybinds-and-actions.md`).
+
+While paused the event tap also stops swallowing the Hypr key.
+`HyprKey.keepsShortcutsWhilePaused` splits the choices:
+
+- Caps Lock, Tab, backtick and backslash are not Hypr at all while paused.
+  They type or toggle again, and Hypr+P, Hypr+K and Hypr+O do not run.
+  Resume from the menu bar, Settings or a link.
+- F13 to F20 and the modifier keys pass through to macOS and are still
+  watched, so Hypr+P, Hypr+K and Hypr+O keep working.
+
+Exit paths:
+
+| Exit | Remap |
+|---|---|
+| Quit (menu, Sparkle relaunch, logout) | Removed in `applicationWillTerminate` |
+| SIGTERM (`kill`, launchd, the deploy recipe) | `AppDelegate.quitCleanlyOnSIGTERM` turns it into a normal quit, so it is removed and hidden windows come back on screen. A hung main thread no longer dies on SIGTERM |
+| SIGKILL, a crash | Left in place. The next launch removes it if Caps Lock is no longer the Hypr key or HyprMac starts paused, and the next quit or pause removes it otherwise. A restart of the Mac clears the whole list. By hand: quit HyprMac, then `hidutil property --set '{"UserKeyMapping":[]}'` (this clears every mapping in the list) |
 
 The Debug and Release apps have separate defaults domains, so each holds
 its own displaced entry. Running one after the other while an entry is
@@ -998,6 +1133,63 @@ drive it with a fake.
   its hold; revoked access (Accessibility turned off) stops the monitor
   and ends a press whose F18 release was ignored. If an up is missed
   anyway, the next Caps Lock press ends it.
+
+## Single instance
+
+Two copies of HyprMac must never run together. Each has its own event tap
+and tiling engine, so they move the same windows against each other, and
+the first to quit takes the Hypr key remap away from the other. That holds
+for the release beside the Debug app too: they are the same window manager
+under two bundle ids.
+
+macOS does not prevent it. LaunchServices folds a second launch into the
+running app only when the launch goes through it and names the same bundle
+path. Then the running app gets a reopen, which shows Settings. These all
+start a second process instead:
+
+- a launchd agent that runs `Contents/MacOS/HyprMac` directly, as the Home
+  Manager module's does (`docs/nix.md`), while a login item or a hand
+  launch has already started the app
+- a copy at another path with the same bundle id
+- the Debug app (`com.zachgray.HyprMac.debug`) beside the release
+- `open -n`, or the binary run from a shell
+
+`LSMultipleInstancesProhibited` does not stop a directly run binary, so
+`Info.plist` does not set it.
+
+`SingleInstance.claimOrExit()` is the first thing `HyprMacApp.init` does,
+before Sparkle, the menu bar item or `AppDelegate` exist. It takes an
+exclusive, non-blocking `flock` on
+`~/Library/Application Support/HyprMac/instance.lock` and keeps the
+descriptor open for the life of the process. Every build uses that one
+file. Both apps are unsandboxed, so both resolve the same folder.
+
+The holder writes `<bundle id> <pid>` into the file. The text is only a
+label; the lock is the `flock`. A copy that can't get the lock reads the
+label, logs one `.notice` under `lifecycle` and calls `exit(0)`:
+
+```
+HyprMac is already running (com.zachgray.HyprMac, pid 4321); this copy (com.zachgray.HyprMac.debug) is quitting
+```
+
+Nothing is shown, and the running copy is not told. A Debug build also
+writes the line to the file log.
+
+| Case | What happens |
+|---|---|
+| Two copies start at the same moment (a login item and a launchd agent at login) | The kernel gives the lock to one. No start times or pids are compared |
+| The old copy is still quitting (a quit followed at once by a reopen) | The new copy retries every 0.1 s for up to 3 s (`quitGrace`), then takes over. Sparkle starts the new version only after the old process is gone, so an update does not normally wait at all |
+| The holder crashed or was killed | The kernel freed the lock with the process. There is no stale lock and nothing to clean up |
+| A launchd agent started the second copy | Exit code 0 is a successful exit, so `KeepAlive = { SuccessfulExit = false; }` does not start it again |
+| The Debug app beside the release | They share the lock, so whichever started first runs and the other quits. To switch, quit the running copy first (`docs/laptop-debug-deployment.md`) |
+| Both are login items | The kernel picks one at login. Keep "Launch at login" on in one of them only |
+| An XCTest host (any `XCTest…` environment variable) | Not guarded and no lock taken, so hosted tests run while any HyprMac is open, and a HyprMac can start while they run. The isolated harness never runs `HyprMacApp.init` |
+| `--check-accessibility`, `--request-accessibility`, `--check-input-monitoring` (Debug app), `--preview-overlays`, `--probe-frame` (`DEBUG` builds) | Not guarded and no lock taken. They answer and quit without starting the window manager, and are meant to run beside it. A new one-shot flag must be added to `SingleInstance.isOneShotDiagnostic` |
+| The lock file can't be opened or locked (a read-only folder, a file system without `flock`) | The copy runs unguarded and logs a `.notice`. A broken lock must never keep HyprMac from starting |
+| A command HyprMac starts (`runCommand`, the status hook, `hidutil`) | The descriptor is opened `O_CLOEXEC`, so a child can't inherit the lock and hold it after HyprMac quits |
+
+The lock is per user, since the folder is in the home directory. Two users
+on one Mac each run their own copy.
 
 ## Permissions
 

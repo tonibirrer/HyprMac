@@ -50,6 +50,10 @@ class UserConfig: ObservableObject {
     @Published var keepCursorOnWorkspaceSwitch: Bool {
         didSet { persistRuntimeChange() }
     }
+    /// Two quick taps of the Hypr key alone toggle Caps Lock. Off by default.
+    @Published var doubleTapHyprTogglesCapsLock: Bool {
+        didSet { persistRuntimeChange() }
+    }
     @Published var animateFocusIndicator: Bool {
         didSet { persistRuntimeChange() }
     }
@@ -110,8 +114,13 @@ class UserConfig: ObservableObject {
     @Published var outerPaddingPerMonitor: [String: EdgePadding] {
         didSet { persistRuntimeChange() }
     }
-    // monitor name → workspaces that live there. empty = the formula homes
+    // monitor name → workspaces that live there. empty = the formula homes.
+    // hand-written or Nix only now; the fallback for display sets below
     @Published var workspaceMonitors: [String: [Int]] {
+        didSet { persistRuntimeChange() }
+    }
+    // the mapping per set of connected displays. Settings edits this
+    @Published var workspaceMonitorsPerDisplaySet: [DisplaySetWorkspaces] {
         didSet { persistRuntimeChange() }
     }
     @Published var showFocusBorder: Bool {
@@ -306,9 +315,11 @@ class UserConfig: ObservableObject {
     var iCloudCopyDiffersFromLocal: Bool { store.iCloudCopyDiffersFromLocal }
 
     static let showDockIconKey = "showDockIcon"
-    // per Mac too. read through @AppStorage by the menu bar scene and the
-    // Settings toggle; a direct UserDefaults write can miss the first update
+    // old per Mac on/off for the menu bar item. only read to migrate
     static let showMenuBarIconKey = "showMenuBarIcon"
+    // per Mac too. read through @AppStorage by the menu bar scene and the
+    // Settings picker; a direct UserDefaults write can miss the first update
+    static let menuBarStyleKey = "menuBarStyle"
 
     // per Mac like iCloud sync: stored in UserDefaults, not config.json.
     // off (the default) keeps HyprMac out of the Dock; AppDelegate applies it
@@ -370,6 +381,7 @@ class UserConfig: ObservableObject {
             self.enabled = saved.enabled
             self.focusFollowsMouse = saved.focusFollowsMouse ?? UserConfigDefaults.focusFollowsMouse
             self.keepCursorOnWorkspaceSwitch = saved.keepCursorOnWorkspaceSwitch ?? UserConfigDefaults.keepCursorOnWorkspaceSwitch
+            self.doubleTapHyprTogglesCapsLock = saved.doubleTapHyprTogglesCapsLock ?? UserConfigDefaults.doubleTapHyprTogglesCapsLock
             self.animateFocusIndicator = saved.animateFocusIndicator ?? UserConfigDefaults.animateFocusIndicator
             self.mouseHoverPollHz = saved.mouseHoverPollHz ?? UserConfigDefaults.mouseHoverPollHz
             self.hyprKey = saved.hyprKey ?? UserConfigDefaults.hyprKey
@@ -408,6 +420,7 @@ class UserConfig: ObservableObject {
             self.enabled = UserConfigDefaults.enabled
             self.focusFollowsMouse = UserConfigDefaults.focusFollowsMouse
             self.keepCursorOnWorkspaceSwitch = UserConfigDefaults.keepCursorOnWorkspaceSwitch
+            self.doubleTapHyprTogglesCapsLock = UserConfigDefaults.doubleTapHyprTogglesCapsLock
             self.animateFocusIndicator = UserConfigDefaults.animateFocusIndicator
             self.mouseHoverPollHz = UserConfigDefaults.mouseHoverPollHz
             self.hyprKey = UserConfigDefaults.hyprKey
@@ -466,6 +479,7 @@ class UserConfig: ObservableObject {
                                                         monitors: knownMonitors)
         self.outerPaddingPerMonitor = padding.padding
         self.workspaceMonitors = monitorConfig?.workspaceMonitors ?? [:]
+        self.workspaceMonitorsPerDisplaySet = monitorConfig?.workspaceMonitorsPerDisplaySet ?? []
 
         var relinked = false
         if iCloudSyncEnabled, repairsOnLaunch {
@@ -578,11 +592,16 @@ class UserConfig: ObservableObject {
         let savedPadding = outerPaddingPerMonitor.filter { !$0.value.isEmpty }
         // same for a monitor with no workspaces; none at all is no mapping
         let savedWorkspaces = workspaceMonitors.filter { !$0.value.isEmpty }
+        // an entry with an empty mapping stays: it means the formula on that set
+        let savedSets = workspaceMonitorsPerDisplaySet.map {
+            DisplaySetWorkspaces(displays: $0.displays, workspaceMonitors: $0.workspaceMonitors.filter { !$0.value.isEmpty })
+        }
         return SavedMonitorConfig(
             maxSplitsPerMonitor: maxSplitsPerMonitor,
             disabledMonitors: Array(disabledMonitors),
             outerPaddingPerMonitor: savedPadding.isEmpty ? nil : savedPadding,
             workspaceMonitors: savedWorkspaces.isEmpty ? nil : savedWorkspaces,
+            workspaceMonitorsPerDisplaySet: savedSets.isEmpty ? nil : savedSets,
             // off and empty write no key, so a machine that never opts in is unchanged
             statusExportEnabled: statusExportEnabled ? true : nil,
             statusHookCommand: statusHookCommand?.isEmpty == false ? statusHookCommand : nil,
@@ -642,6 +661,7 @@ class UserConfig: ObservableObject {
             keepCursorOnWorkspaceSwitch: keepCursorOnWorkspaceSwitch,
             animateFocusIndicator: animateFocusIndicator,
             focusBorderFlash: focusBorderFlash,
+            doubleTapHyprTogglesCapsLock: doubleTapHyprTogglesCapsLock,
             appRules: appRules.isEmpty ? nil : appRules)
     }
 
@@ -656,6 +676,7 @@ class UserConfig: ObservableObject {
         enabled = UserConfigDefaults.enabled
         focusFollowsMouse = UserConfigDefaults.focusFollowsMouse
         keepCursorOnWorkspaceSwitch = UserConfigDefaults.keepCursorOnWorkspaceSwitch
+        doubleTapHyprTogglesCapsLock = UserConfigDefaults.doubleTapHyprTogglesCapsLock
         animateFocusIndicator = UserConfigDefaults.animateFocusIndicator
         mouseHoverPollHz = UserConfigDefaults.mouseHoverPollHz
         hyprKey = UserConfigDefaults.hyprKey
@@ -673,6 +694,7 @@ class UserConfig: ObservableObject {
         gameBundleIDs = []
         outerPaddingPerMonitor = [:]
         workspaceMonitors = [:]
+        workspaceMonitorsPerDisplaySet = []
         showFocusBorder = UserConfigDefaults.showFocusBorder
         focusBorderFlash = UserConfigDefaults.focusBorderFlash
         focusBorderColorHex = nil
@@ -794,6 +816,7 @@ class UserConfig: ObservableObject {
         enabled = saved.enabled
         focusFollowsMouse = saved.focusFollowsMouse ?? UserConfigDefaults.focusFollowsMouse
         keepCursorOnWorkspaceSwitch = saved.keepCursorOnWorkspaceSwitch ?? UserConfigDefaults.keepCursorOnWorkspaceSwitch
+        doubleTapHyprTogglesCapsLock = saved.doubleTapHyprTogglesCapsLock ?? UserConfigDefaults.doubleTapHyprTogglesCapsLock
         animateFocusIndicator = saved.animateFocusIndicator ?? UserConfigDefaults.animateFocusIndicator
         mouseHoverPollHz = saved.mouseHoverPollHz ?? UserConfigDefaults.mouseHoverPollHz
         hyprKey = saved.hyprKey ?? UserConfigDefaults.hyprKey
@@ -847,6 +870,7 @@ class UserConfig: ObservableObject {
         gameBundleIDs = Set(mc.gameBundleIDs ?? [])
         outerPaddingPerMonitor = mc.outerPaddingPerMonitor ?? [:]
         workspaceMonitors = mc.workspaceMonitors ?? [:]
+        workspaceMonitorsPerDisplaySet = mc.workspaceMonitorsPerDisplaySet ?? []
         statusExportEnabled = mc.statusExportEnabled ?? false
         statusHookCommand = mc.statusHookCommand
         externalControlEnabled = mc.externalControlEnabled ?? false
@@ -920,5 +944,27 @@ extension NSColor {
                       Int(c.redComponent * 255),
                       Int(c.greenComponent * 255),
                       Int(c.blueComponent * 255))
+    }
+}
+
+// MARK: - workspace homes in Settings
+
+extension UserConfig {
+    /// The workspaces Settings shows on `name` with `connectedNames`
+    /// connected. A read: it writes nothing.
+    func workspaces(on name: String, connectedNames: [String]) -> Set<Int> {
+        Set(WorkspaceHomeResolver.mapping(forDisplays: connectedNames,
+                                          perSet: workspaceMonitorsPerDisplaySet,
+                                          fallback: workspaceMonitors)[name] ?? [])
+    }
+
+    /// A Settings edit: `name` holds exactly `workspaces` on the connected
+    /// display set. Only that set's entry changes; `workspaceMonitors` never
+    /// does. No change, no write.
+    func setWorkspaces(_ workspaces: Set<Int>, on name: String, connectedNames: [String]) {
+        guard let next = WorkspaceHomeResolver.editing(workspaces, for: name, connectedNames: connectedNames,
+                                                       perSet: workspaceMonitorsPerDisplaySet,
+                                                       fallback: workspaceMonitors) else { return }
+        workspaceMonitorsPerDisplaySet = next
     }
 }

@@ -66,6 +66,13 @@ final class InterfaceSnapshotTests: XCTestCase {
                    size: CGSize(width: 520, height: 440), dark: false)
         try render("whats-new-dark", TourView(mode: .whatsNew, onDismiss: {}),
                    size: CGSize(width: 520, height: 440))
+        // the floating bullet and the workspace strip legend
+        try render("tour-windows-dark", TourView(mode: .firstRun, startPage: 1, onDismiss: {}),
+                   size: CGSize(width: 520, height: 440))
+        try render("tour-workspace-strip-dark", TourView(mode: .firstRun, startPage: 4, onDismiss: {}),
+                   size: CGSize(width: 520, height: 440))
+        try render("tour-workspace-strip-light", TourView(mode: .firstRun, startPage: 4, onDismiss: {}),
+                   size: CGSize(width: 520, height: 440), dark: false)
         try render("permissions-gate-dark",
                    PermissionsGateView(model: PermissionsGateModel(), onQuit: {}),
                    size: CGSize(width: 520, height: 530))
@@ -127,7 +134,9 @@ final class InterfaceSnapshotTests: XCTestCase {
 
         // the longest section's third row plus half a row, so a row sits half
         // under its pinned header
-        let sections = KeybindOverlayContent.sections(for: Keybind.defaults, filter: "")
+        let sections = KeybindOverlayContent.sections(
+            for: Keybind.defaults, filter: "",
+            scratchpadTilesSentWindows: UserConfig.shared.scratchpadTileByDefault)
         let longest = try XCTUnwrap(sections.indices.max { sections[$0].rows.count < sections[$1].rows.count })
         let firstRow = sections[..<longest].reduce(0) { $0 + $1.rows.count }
         let midRow = OverlayListLayout.scrollStops(for: sections)[firstRow + 2] + 17

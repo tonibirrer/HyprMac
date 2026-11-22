@@ -605,6 +605,47 @@ class TilingEngine {
         return windows.map(\.windowID)
     }
 
+    /// A native tab switch: `shown` takes the leaf of `hiddenID`, a tab of
+    /// the same group that went to the background. The tree keeps its shape
+    /// and ratios and nothing is written: the shown tab already stands in
+    /// that frame. What belongs to the place moves with it: a maximize, the
+    /// verified admission, a hold, and the slot memories of other windows
+    /// that name the hidden tab as their neighbour.
+    ///
+    /// - Returns: false, with nothing changed, when no tree holds `hiddenID`
+    ///   or one already holds `shown`.
+    @discardableResult
+    func handOverLeaf(from hiddenID: CGWindowID, to shown: HyprWindow) -> Bool {
+        let shownID = shown.windowID
+        guard hiddenID != shownID,
+              !trees.values.contains(where: { $0.allWindows.contains { $0.windowID == shownID } }) else {
+            return false
+        }
+        for (key, tree) in trees {
+            guard let hidden = tree.allWindows.first(where: { $0.windowID == hiddenID }),
+                  let leaf = tree.root.find(hidden) else { continue }
+            leaf.window = shown
+            forgetHeld(hiddenID)
+            maximized = maximized.mapValues { $0 == hiddenID ? shownID : $0 }
+            // a recycled id's old admission goes first
+            forgetAdmittedIdentity(windowID: shownID)
+            for workspace in Array(admittedWindowIDs.keys)
+            where admittedWindowIDs[workspace]?.remove(hiddenID) != nil {
+                admittedWindowIDs[workspace]?.insert(shownID)
+            }
+            slotMemory.removeValue(forKey: hiddenID)
+            slotMemory.removeValue(forKey: shownID)
+            for (id, memory) in slotMemory where memory.besideIDs.contains(hiddenID) {
+                slotMemory[id] = memory.naming(shownID, insteadOf: hiddenID)
+            }
+            ledger.replaceWindowID(hiddenID, with: shownID, in: key)
+            hyprLog(.debug, .tiling, "tab switch: \(shownID) takes the leaf of \(hiddenID) on ws\(key.workspace)"
+                    + " — tree and ratios kept, nothing written")
+            return true
+        }
+        return false
+    }
+
     /// The bound a fit check should honour for `window`.
     ///
     /// A bypass sets aside an observed bound recorded *before* its own
@@ -664,6 +705,48 @@ class TilingEngine {
     /// callers that need one created go through `tree(for:)`.
     internal func existingTree(forWorkspace workspace: Int, screen: NSScreen) -> BSPTree? {
         trees[TilingKey(workspace: workspace, screen: screen)]
+    }
+
+    /// The object each live tree holds for its windows. A layout pass writes
+    /// and reads back through these, not through the walk it was handed, so
+    /// their `cachedFrame` is the newest after a pass. A window in two trees
+    /// gives the object stamped last.
+    func treeWindowObjects() -> [CGWindowID: HyprWindow] {
+        var out: [CGWindowID: HyprWindow] = [:]
+        for tree in trees.values {
+            for window in tree.allWindows {
+                if let seen = out[window.windowID], seen.cachedFrameStamp >= window.cachedFrameStamp { continue }
+                out[window.windowID] = window
+            }
+        }
+        return out
+    }
+
+    /// Replace the object a tree holds for every window in `walk` whose app
+    /// re-created its AX element since (`HyprWindow.wasRecreated`). The
+    /// trees keep an object across walks, and every layout, frame read and
+    /// drag capture goes through it, so a dead one fails them all with
+    /// `windowUnavailable`. Topology, ratios and membership are untouched.
+    ///
+    /// - Returns: the ids replaced.
+    @discardableResult
+    func adoptRecreatedWindows(from walk: [HyprWindow]) -> Set<CGWindowID> {
+        var replaced: Set<CGWindowID> = []
+        for tree in trees.values {
+            replaced.formUnion(Self.adoptRecreatedWindows(in: tree, from: walk))
+        }
+        return replaced
+    }
+
+    private static func adoptRecreatedWindows(in tree: BSPTree, from walk: [HyprWindow]) -> Set<CGWindowID> {
+        let members = Dictionary(tree.allWindows.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
+        var replaced: Set<CGWindowID> = []
+        for window in walk {
+            guard let old = members[window.windowID], old.wasRecreated(as: window) else { continue }
+            window.inheritMirrors(from: old)
+            if tree.replaceWindowObject(with: window) { replaced.insert(window.windowID) }
+        }
+        return replaced
     }
 
     /// Leaf window ids of the live tree for `(workspace, screen)`, in
@@ -2504,6 +2587,9 @@ class TilingEngine {
         t.dropAutomaticSplitOverrides(ifTurnedTo: rect)
 
         let tileWindows = windows.filter { !$0.isFloating }
+        // a member whose app re-created its AX element since: this pass
+        // must write through the live one, whether or not a poll got there
+        Self.adoptRecreatedWindows(in: t, from: tileWindows)
         let treeWindows = t.allWindows
         let currentIDs = Set(tileWindows.map { $0.windowID })
         let treeIDs = Set(treeWindows.map { $0.windowID })
@@ -4049,6 +4135,12 @@ class TilingEngine {
         let directionIsAutomatic: Bool
         let ratio: CGFloat
         let userSet: Bool
+
+        func naming(_ new: CGWindowID, insteadOf old: CGWindowID) -> SlotMemory {
+            SlotMemory(key: key, besideIDs: besideIDs.subtracting([old]).union([new]), wasLeft: wasLeft,
+                       direction: direction, directionIsAutomatic: directionIsAutomatic,
+                       ratio: ratio, userSet: userSet)
+        }
     }
 
     private var slotMemory: [CGWindowID: SlotMemory] = [:]

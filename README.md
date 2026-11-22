@@ -103,15 +103,12 @@ and you can point keys at your own scripts.
 ## Install
 
 ```sh
-brew trust --cask zacharytgray/hyprmac/hyprmac
-brew install --cask zacharytgray/hyprmac/hyprmac
+brew install --cask hyprmac
 ```
 
-Homebrew refuses to load casks from third-party taps until you trust them. The first line trusts
-only the HyprMac cask, which also lets `brew upgrade --cask hyprmac` work later.
-
 No Homebrew? Download **[HyprMac.dmg][dmg]**, open it, and drag HyprMac to Applications. Older
-versions are on the [releases page][releases].
+versions are on the [releases page][releases]. Using Nix or Home Manager on macOS? See
+[Nix and Home Manager](docs/nix.md).
 
 Then follow the [install guide](https://hyprmac.app/guides/install/) for first-run setup,
 permissions, and the recommended macOS settings. A short tour on first launch walks you through
@@ -135,6 +132,9 @@ the keys.
 Settings → Keys offers 14 choices: Caps Lock, backslash, F13–F20, and Option or Command on
 either side.
 
+- Still want Caps Lock now and then? Turn on **Double-tap Hypr to toggle Caps Lock** in
+  Settings → Keys, then tap the Hypr key twice quickly. It does not work in password fields,
+  where macOS hides keys from HyprMac. Pausing tiling also gives Caps Lock back.
 - If Option or Command is your Hypr key, leave it on its default in the Modifier Keys pane too.
   Backslash and F13–F20 are not in that pane and need nothing.
 - If you pick the left Option or Command key, that key plus a key HyprMac uses goes to HyprMac.
@@ -266,7 +266,7 @@ Everything below is configurable in Settings → Keys. The full reference lives 
 | `Hypr + J` | Toggle split direction |
 | `Hypr + S` / `Hypr + Shift + S` | Toggle scratchpad / send window to scratchpad |
 | `Hypr + W` | Close window |
-| `Hypr + P` | Pause or resume tiling |
+| `Hypr + P` | Pause tiling. While paused, Caps Lock is a normal Caps Lock again, so resume from the menu bar. With F13 to F20 or a modifier as the Hypr key, `Hypr + P` also resumes |
 | `Hypr + K` | Show the keybind overlay |
 | `Hypr + O` | Show workspace overview |
 | `Hypr + Ctrl + S` / `Hypr + Ctrl + R` | Save / restore the layout for this display setup |
@@ -324,16 +324,27 @@ Everything, including the Hypr key itself, lives in Settings and is saved as JSO
 copied to `config.json.unreadable` before a save overwrites it.
 
 HyprMac lives in the menu bar and stays out of the Dock. Settings → General → System can add a
-Dock icon or hide the menu bar icon. Opening HyprMac again from Spotlight or Finder, or clicking
-its Dock icon, opens Settings.
+Dock icon and pick the menu bar style. Full shows every workspace in use. Compact shows one
+numbered badge: the workspace you just switched to, then the focused window's workspace. With
+nothing focused, it shows the workspace on the monitor under the pointer. Hidden removes the
+item. Opening HyprMac again from Spotlight or Finder, or clicking its Dock icon, opens Settings.
 
 > [!NOTE]
 > In this fork the Sparkle update feed is removed — it never auto-updates. Build from source to update. The rest of this section describes upstream HyprMac.
 
-HyprMac checks for updates on its own through Sparkle and offers to install them, or use the
-menu bar icon → "Check for updates…". Homebrew installs can run `brew upgrade --cask hyprmac`.
-After any update, macOS may ask you to re-grant Accessibility permission, because the signature
-changes with each release.
+HyprMac keeps itself up to date through Sparkle. It checks once a day and downloads a new
+version in the background. A dot on the menu bar icon says one is ready, and the menu has
+"Restart to update". If you don't click it, the update installs when you quit HyprMac, or once
+the Mac has been idle for five minutes: HyprMac restarts and puts your workspaces back. Both
+are on for a new install. Settings → General → Updates turns either one off, and a choice you
+made in an older version is kept. The Accessibility permission carries over.
+
+The Settings sidebar shows the running version and a "Check for Updates" button. When an
+update is waiting, the button becomes "Show Update" or "Restart to Update". That works with the
+menu bar item hidden.
+
+Homebrew installs update the same way, so `brew upgrade` leaves HyprMac alone unless you pass
+`--greedy`. A copy installed by Nix is updated by Nix.
 
 </details>
 
@@ -499,6 +510,7 @@ it every day.
 - [Keybinds and actions](docs/keybinds-and-actions.md): the `Action` enum and its JSON schema
 - [Status bars](docs/status-bar.md): `state.json`, the change hook and `hyprmac://` links for sketchybar, turned on by hand in `monitor-config.json`
 - [Control from other apps](docs/external-control.md): `hyprmac://action/…` links for BetterTouchTool, Raycast and scripts
+- [Nix and Home Manager](docs/nix.md): flake package, overlay, and declarative `programs.hyprmac` setup on macOS
 - [Debugging](docs/debugging.md): Console filters, verbose logging, common recipes
 - [Release pipeline](docs/release.md): how a release is built, signed, and published
 

@@ -141,6 +141,8 @@ class WindowManager {
     private var mouseDownMonitor: Any?
     private var mouseUpMonitor: Any?
     private var mouseDragMonitor: Any?
+    // the compact menu bar badge follows the cursor's screen when nothing has focus
+    private var cursorScreenWatch = CursorScreenWatch()
     private var mouseDragLifecycle = MouseDragLifecycleState()
     private var mouseButtonDown: Bool { mouseDragLifecycle.buttonDown }
     private var mouseDraggedSinceDown: Bool { mouseDragLifecycle.sawDragEvent }
@@ -255,6 +257,7 @@ class WindowManager {
     /// restarts the manager but is not a launch
     private var didRunLaunchRestore = false
     private let layoutStore = LayoutSnapshotStore.shared
+    private let relaunchHandoffStore = RelaunchHandoffStore.shared
 
     /// Wire the dependency graph and configure every subsystem callback.
     ///
@@ -347,7 +350,9 @@ class WindowManager {
         }
         self.workspaceOrchestrator.onRevealMissed = { [weak self] in self?.pollingScheduler.schedule(after: 0.3, trigger: .reveal) }
         self.workspaceOrchestrator.onFloatersRevealed = { [weak self] windows in self?.markRevealedFloaters(windows) }
-        self.workspaceOrchestrator.onDidSwitch = { [weak self] _, _ in
+        self.workspaceOrchestrator.onDidSwitch = { [weak self] workspace, _ in
+            // the switch's recordFocus already ran, so this sticks
+            self?.statusPresenter.lastSwitchedWorkspace = workspace
             self?.statusPresenter.updateMenuBarState()
             self?.refreshWorkspaceOverview()
         }
@@ -662,6 +667,9 @@ class WindowManager {
             self?.retile(windows: windows) ?? []
         }
         actionDispatcher.refocusUnderCursor = { [weak self] in self?.mouseTracker.refocusUnderCursor() }
+        actionDispatcher.refreshPositionCache = { [weak self] windows in
+            self?.updatePositionCache(windows: windows)
+        }
         // a menu or an overlay popover (Control Center, Dock…) is up
         actionDispatcher.isMenuTracking = { [weak self] in self?.isTransientUIActive ?? false }
         actionDispatcher.frontmostAppShowsUnmanagedWindow = { [weak self] in
@@ -703,6 +711,9 @@ class WindowManager {
                 layerVisible: self.scratchpad.isVisible,
                 transitionPending: self.displayTransitionPending)
             self.scratchpad.noteDiscovery(goneIDs: gone, returned: returned, summoning: summoning)
+        }
+        actionDispatcher.scratchpadTabSwitch = { [weak self] hidden, shown in
+            self?.scratchpad.noteTabSwitch(from: hidden, to: shown)
         }
         actionDispatcher.enforceScratchpadFocus = { [weak self] in self?.scratchpad.enforceFocus() }
         actionDispatcher.saveLayout = { [weak self] in self?.saveLayoutSnapshot(manual: true) }
@@ -770,6 +781,7 @@ class WindowManager {
         hotkeyManager.updateKeybinds(config.keybinds)
         hotkeyManager.start()
         hotkeyManager.updateTilingEnabled(config.enabled)
+        hotkeyManager.updateDoubleTapCapsLock(config.doubleTapHyprTogglesCapsLock)
     }
 
     private func configureStatusExport() {
@@ -780,8 +792,11 @@ class WindowManager {
         statusExporter.hookCommand = { [weak self] in self?.config.statusHookCommand }
         statusExporter.snapshot = { [weak self] in self?.statusPresenter.statusSnapshot() }
         focusController.onChange = { [weak self] in
+            // the badge and state.json show the focused window's workspace again
+            self?.statusPresenter.lastSwitchedWorkspace = nil
             self?.statusExporter.noteChange()
             self?.endMaximizeIfFocusLeft()
+            self?.statusPresenter.updateMenuBarState()
         }
         tilingEngine.onMaximizeChanged = { [weak self] workspace, screen, isOn in
             guard let self, self.isRunning, !self.displayTransitionPending else { return }
@@ -809,6 +824,8 @@ class WindowManager {
         coordinator.onEnabled = { [weak self] enabled in
             guard let self else { return }
             self.hotkeyManager.updateTilingEnabled(enabled)
+            // paused, Caps Lock goes back to being Caps Lock (#94)
+            KeyRemapper.applyHyprKey(self.config.hyprKey, enabled: enabled)
             if enabled && !self.isRunning {
                 hyprLog(.debug, .lifecycle, "config re-enabled, starting")
                 self.start()
@@ -822,7 +839,8 @@ class WindowManager {
             hyprLog(.debug, .lifecycle, "keybinds reloaded (\(binds.count) binds)")
         }
         coordinator.onHyprKey = { [weak self] key in
-            KeyRemapper.applyHyprKey(key)
+            // no remap for a key picked while paused; resume installs it
+            KeyRemapper.applyHyprKey(key, enabled: self?.config.enabled ?? true)
             self?.hotkeyManager.updateHyprKey(key)
         }
         coordinator.onLayoutGeometry = { [weak self] gap, padding in
@@ -850,9 +868,10 @@ class WindowManager {
             self.tilingEngine.outerPaddingPerMonitor = padding
             if self.isRunning { self.retile() }
         }
-        coordinator.onWorkspaceMonitors = { [weak self] mapping in
+        coordinator.onWorkspaceMonitors = { [weak self] mapping, perSet in
             guard let self else { return }
             self.workspaceManager.workspaceMonitors = mapping
+            self.workspaceManager.workspaceMonitorsPerDisplaySet = perSet
             // homes moved, not windows: the same reconcile a monitor
             // plug or unplug runs carries the trees to them
             if self.isRunning { self.reconcileAfterDisplayChange() }
@@ -867,6 +886,9 @@ class WindowManager {
         }
         coordinator.onScratchpadEntryMode = { [weak self] on in
             self?.scratchpad.tileNewMembers = on
+        }
+        coordinator.onDoubleTapCapsLock = { [weak self] on in
+            self?.hotkeyManager.updateDoubleTapCapsLock(on)
         }
 
         coordinator.observe(config)
@@ -1001,8 +1023,16 @@ class WindowManager {
                 self.scheduleRestackRefresh(after: 0.05)
             case .mainWindowChanged:
                 // a new main window usually came forward. it needs a poll
-                // only if the app has a window on screen no poll has seen
-                self.pollIfUnseenWindow(pid: pid, via: "axMain", after: 0.15)
+                // only if the app has a window on screen no poll has seen,
+                // or the window is one discovery holds as hidden: a
+                // background tab selected again sends nothing else, and its
+                // tile kept the tab that left until the next reconcile
+                if let main = self.accessibility.focusedWindowID(ofPID: pid),
+                   self.stateCache.hiddenWindowIDs.contains(main) {
+                    self.pollingScheduler.schedule(after: 0.15, trigger: .focus)
+                } else {
+                    self.pollIfUnseenWindow(pid: pid, via: "axMain", after: 0.15)
+                }
                 self.scheduleRestackRefresh(after: 0.05)
             }
         }
@@ -1117,6 +1147,7 @@ class WindowManager {
         // first snapshot tiles anything onto it
         refreshGameScreen(reconcile: false)
         workspaceManager.workspaceMonitors = config.workspaceMonitors
+        workspaceManager.workspaceMonitorsPerDisplaySet = config.workspaceMonitorsPerDisplaySet
         hotkeyManager.updateHyprKey(config.hyprKey)
         hotkeyManager.updateKeybinds(config.keybinds)
 
@@ -1127,7 +1158,12 @@ class WindowManager {
             let initialWindows = self.snapshotAndTile()
             if !self.didRunLaunchRestore {
                 self.didRunLaunchRestore = true
-                if self.config.restoreLayoutOnLaunch {
+                // an update relaunch puts the desk back as it was. any
+                // other launch follows the Restore at launch setting
+                let key = LayoutSnapshotStore.displayKey(screens: self.displayManager.screens)
+                if let handoff = self.relaunchHandoffStore.take(displayKey: key) {
+                    self.restoreRelaunchHandoff(handoff, windows: initialWindows)
+                } else if self.config.restoreLayoutOnLaunch {
                     self.restoreLayoutSnapshot(manual: false, windows: initialWindows)
                 }
             }
@@ -1439,9 +1475,12 @@ class WindowManager {
     /// for floating windows because the border only repositions on the
     /// discovery poll and would otherwise lag the live drag at 60Hz; mouseUp restores
     /// it after a short settle delay.
+    /// The move monitor also feeds `noteCursorScreen`, with or without
+    /// focus-follows-mouse.
     private func startMouseTracking() {
         mouseMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
             self?.mouseTracker.handleMouseMove()
+            self?.noteCursorScreen()
         }
         mouseDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
             guard let self else { return }
@@ -1628,6 +1667,29 @@ class WindowManager {
             floaterDragConfirmed = true
         }
         return floaterDragConfirmed
+    }
+
+    /// The compact badge and state.json fall back to the cursor's screen,
+    /// so a move to another screen redraws the badge and notes an export
+    /// change. Throttled; nothing with one screen. A screen change also
+    /// ends a switch's hold, in any style.
+    private func noteCursorScreen() {
+        guard displayManager.screens.count > 1, cursorScreenWatch.noteMove() else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + CursorScreenWatch.delay) { [weak self] in
+            guard let self else { return }
+            let cursorScreen = self.displayManager.screenUnderCursor()
+            let screen = self.workspaceManager.screenID(for: cursorScreen)
+            guard self.cursorScreenWatch.check(screen: screen) else { return }
+            // the switch's own warp lands on the switched-to screen, so that one doesn't count
+            if self.workspaceManager.workspaceForScreen(cursorScreen) != self.statusPresenter.lastSwitchedWorkspace {
+                self.statusPresenter.lastSwitchedWorkspace = nil
+            }
+            // no-op with the export off
+            self.statusExporter.noteChange()
+            // the style is read here, not on every move
+            guard self.isRunning, MenuBarStyle.stored == .compact else { return }
+            self.statusPresenter.updateMenuBarState()
+        }
     }
 
     /// Remove every NSEvent monitor installed by `startMouseTracking()` and
@@ -2540,6 +2602,10 @@ class WindowManager {
     }
 
     private var layoutRestorer: LayoutRestorer {
+        layoutRestorer(ref: { [weak self] in self?.windowRef(for: $0) })
+    }
+
+    private func layoutRestorer(ref: @escaping (HyprWindow) -> SavedWindowRef?) -> LayoutRestorer {
         LayoutRestorer(
             engine: tilingEngine, orchestrator: workspaceOrchestrator,
             workspaceManager: workspaceManager, stateCache: stateCache,
@@ -2547,7 +2613,121 @@ class WindowManager {
             isScratchpad: { [scratchpad = scratchpad!] in scratchpad.contains($0) },
             isSticky: { [workspaceManager] in workspaceManager.isStickyWindow($0) },
             linkedMonitors: workspaceManager.linkedMonitors,
-            ref: { [weak self] in self?.windowRef(for: $0) })
+            ref: ref)
+    }
+
+    // MARK: - update relaunch
+
+    /// Whether a native fullscreen window is in front: a movie, a game, slides.
+    func isFullscreenAppInFront() -> Bool {
+        isFullscreenSuppressed(focused: nil)
+    }
+
+    /// Write down where every window is, for the launch that follows an
+    /// update. Called just before the updater quits HyprMac, while the
+    /// workspaces and trees are still live.
+    func saveRelaunchHandoff() {
+        guard isRunning else { return }
+        let ghosts = stateCache.hiddenWindowIDs
+        let exact = layoutRestorer(ref: { RelaunchHandoff.ref(id: $0.windowID, pid: $0.ownerPID) })
+        func key(_ id: CGWindowID) -> RelaunchHandoff.WindowKey? {
+            stateCache.windowOwners[id].map { RelaunchHandoff.WindowKey(id: id, pid: $0) }
+        }
+        let floaters = stateCache.floatingWindowIDs.sorted().compactMap { id -> RelaunchHandoff.Floater? in
+            guard !ghosts.contains(id), !scratchpad.contains(id), let key = key(id),
+                  let workspace = workspaceManager.workspaceFor(id) else { return nil }
+            // a parked floater's real frame is the one saved when it was hidden
+            let frame = workspaceManager.isWorkspaceVisible(workspace)
+                ? stateCache.cachedWindows[id]?.frame
+                : workspaceManager.savedFloatingFrame(for: id)
+            return RelaunchHandoff.Floater(window: key, workspace: workspace, frame: frame)
+        }
+        let handoff = RelaunchHandoff(
+            savedAt: Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down)),
+            displayKey: LayoutSnapshotStore.displayKey(screens: displayManager.screens),
+            visibleWorkspaces: workspaceManager.enabledScreensLeftToRight()
+                .map(workspaceManager.workspaceForScreen),
+            focused: key(focusController.lastFocusedID),
+            workspaces: exact.capture(),
+            floaters: floaters,
+            scratchpad: scratchpad.members.subtracting(ghosts).sorted().compactMap(key))
+        do {
+            try relaunchHandoffStore.write(handoff)
+            let tiled = handoff.workspaces.reduce(0) { $0 + $1.refs.count }
+            hyprLog(.notice, .lifecycle, "relaunch handoff saved: \(tiled) tiled on \(handoff.workspaces.count) workspaces,"
+                    + " \(floaters.count) floating, \(handoff.scratchpad.count) in the scratchpad,"
+                    + " showing \(handoff.visibleWorkspaces)")
+        } catch {
+            hyprLog(.warning, .lifecycle, "relaunch handoff not written: \(error)")
+        }
+    }
+
+    /// Put the desk back the way `saveRelaunchHandoff` found it. Runs once,
+    /// right after the launch tile has spread the windows out on its own.
+    private func restoreRelaunchHandoff(_ handoff: RelaunchHandoff, windows allWindows: [HyprWindow]) {
+        let live = Dictionary(allWindows.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
+        // a window counts only if the same process still owns that id
+        func window(_ key: RelaunchHandoff.WindowKey) -> HyprWindow? {
+            live[key.id].flatMap { $0.ownerPID == key.pid ? $0 : nil }
+        }
+
+        // each monitor back on the workspace it was showing, before any
+        // window moves, so the moves know which destinations are on screen
+        for workspace in handoff.visibleWorkspaces where !workspaceManager.isWorkspaceVisible(workspace) {
+            workspaceOrchestrator.switchWorkspace(workspace)
+        }
+
+        // scratchpad members rejoin the layer, parked
+        // (a pinned app's window is already there from the launch tile)
+        var stashed = 0
+        for key in handoff.scratchpad {
+            guard let w = window(key) else { continue }
+            if !scratchpad.contains(w.windowID) {
+                scratchpad.adoptPinned(w, summon: false, reason: "update relaunch")
+            }
+            if scratchpad.contains(w.windowID) { stashed += 1 }
+        }
+
+        // the launch tile put every floater in a tree. take them out again
+        // before the trees are rebuilt, then send each to its workspace
+        var floated: [(floater: RelaunchHandoff.Floater, window: HyprWindow)] = []
+        for floater in handoff.floaters {
+            guard let w = window(floater.window), !scratchpad.contains(w.windowID) else { continue }
+            if !stateCache.floatingWindowIDs.contains(w.windowID) {
+                if let workspace = workspaceManager.workspaceFor(w.windowID) {
+                    tilingEngine.removeWindow(w, fromWorkspace: workspace)
+                }
+                stateCache.setFloating(true, window: w)
+            }
+            floated.append((floater, w))
+        }
+        workspaceOrchestrator.moveWindows(floated.map { ($0.window, $0.floater.workspace) })
+        for (floater, w) in floated {
+            guard workspaceManager.workspaceFor(w.windowID) == floater.workspace,
+                  let frame = floater.frame else { continue }
+            if workspaceManager.isWorkspaceVisible(floater.workspace) {
+                w.placeFloating(frame, reason: "update relaunch, saved frame", displayManager: displayManager)
+            } else {
+                // parked. it takes this frame when its workspace is shown
+                workspaceManager.setSavedFloatingFrame(frame, for: w.windowID)
+            }
+        }
+
+        // tiled windows: back to their workspaces, in the saved tree shapes
+        let exact = layoutRestorer(ref: { RelaunchHandoff.ref(id: $0.windowID, pid: $0.ownerPID) })
+        let outcome = exact.restore(handoff.layoutSnapshot, windows: allWindows)
+        tileAllVisibleSpaces()
+        updatePositionCache()
+
+        if let focused = handoff.focused.flatMap(window),
+           workspaceManager.isWindowVisible(focused.windowID) {
+            tiledFocusRouter.focus(focused, reason: "update relaunch", fallback: .activate)
+            focusController.recordFocus(focused.windowID, reason: "update relaunch")
+        }
+        hyprLog(.notice, .lifecycle, "relaunch handoff restored: \(outcome.logSummary);"
+                + " \(floated.count) of \(handoff.floaters.count) floating,"
+                + " \(stashed) of \(handoff.scratchpad.count) in the scratchpad,"
+                + " showing \(handoff.visibleWorkspaces)")
     }
 
     private func windowRef(for window: HyprWindow) -> SavedWindowRef? {
@@ -2904,14 +3084,22 @@ class WindowManager {
     /// downstream visual layer (border, dim, menu bar dots) in sync with
     /// the live tile state without re-running the tiling algorithm.
     /// `cachedWindows` holds only visible windows after this.
+    ///
+    /// `windows` may be a walk taken before a layout pass. Each window then
+    /// takes the frame the pass read back (`adoptNewerCachedFrame`); the
+    /// walk's own frame is the one the pass replaced.
     private func updatePositionCache(windows: [HyprWindow]? = nil) {
         tiledRectsMemo = nil // geometry may have changed — force live re-reads
         let allWindows = windows ?? accessibility.getAllWindows()
         tilingEngine.primeMinimumSizes(allWindows)
         stateCache.tiledPositions.removeAll()
         stateCache.cachedWindows.removeAll()
+        // a pass that ran after this walk moved windows through the trees'
+        // own objects. the walk still says where they were before it
+        let treeObjects = tilingEngine.treeWindowObjects()
         for w in allWindows {
             guard workspaceManager.isWindowVisible(w.windowID) else { continue }
+            w.adoptNewerCachedFrame(from: treeObjects[w.windowID])
             stateCache.cachedWindows[w.windowID] = w
             guard let frame = w.cachedFrame ?? w.frame else { continue }
             if stateCache.floatingWindowIDs.contains(w.windowID)
@@ -3192,6 +3380,7 @@ class WindowManager {
         // re-apply or a recovery attempt from it would lay the trees out
         // without the windows it is missing
         if changes.heldForInterruption { return }
+        adoptRecreatedElements(allWindows)
         // an off-screen hold ends on its own; the poll that hides the
         // window, or finds it back, is asked for then, not at the next
         // ten-second reconcile
@@ -3593,7 +3782,24 @@ class WindowManager {
         let allWindows = windows ?? accessibility.getAllWindows()
         tilingEngine.primeMinimumSizes(allWindows)
         stateCache.stampFloating(allWindows)
+        adoptRecreatedElements(allWindows)
         return allWindows
+    }
+
+    /// Swap in the walk's object for every window whose app re-created its
+    /// AX element and kept the window id. The trees and `cachedWindows` are
+    /// the two places that keep an object across walks. Left alone, hover
+    /// focus on that window failed with -25202, its synthetic click had no
+    /// frame, and every tiled drag on its workspace was refused with the
+    /// red shake, because the capture reads each tile through the tree.
+    private func adoptRecreatedElements(_ walk: [HyprWindow]) {
+        let inTrees = tilingEngine.adoptRecreatedWindows(from: walk)
+        let inCache = stateCache.adoptRecreatedWindows(from: walk)
+        for id in inTrees.union(inCache).sorted() {
+            let bundle = walk.first { $0.windowID == id }?.bundleID ?? "none"
+            hyprLog(.notice, .discovery, "AX element re-created: wid=\(id) bundle=\(bundle)"
+                    + " — window object replaced (tree=\(inTrees.contains(id)) cache=\(inCache.contains(id)))")
+        }
     }
 
     /// One ordinary verified layout pass for a key whose windows drifted.
@@ -4084,7 +4290,7 @@ class WindowManager {
         // plain Caps Lock until the next launch. asked when the user comes
         // back, not when the session goes away
         if Self.remapRecheckNotifications.contains(notification.name.rawValue) {
-            KeyRemapper.reassertHyprKey(UserConfig.shared.hyprKey)
+            KeyRemapper.reassertHyprKey(UserConfig.shared.hyprKey, enabled: UserConfig.shared.enabled)
         }
         // also clear stuck overlay flag and menu-tracking flag — sleep dialogs
         // and screen lock can leave either stale.

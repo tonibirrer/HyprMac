@@ -161,13 +161,15 @@ final class ScratchpadController {
     /// layer up with it, the way a workspace pin switches there. An open one,
     /// at launch or on Retile All, parks with the layer down. Taking it out of
     /// the workspace's tree is enough: the caller's retile closes the gap.
-    func adoptPinned(_ window: HyprWindow, summon: Bool) {
+    ///
+    /// An update relaunch puts the last run's members back the same way.
+    func adoptPinned(_ window: HyprWindow, summon: Bool, reason: String = "window rule") {
         let id = window.windowID
         guard !window.isQuickLookPanel, !contains(id) else { return }
         if let workspace = workspaceManager.workspaceFor(id), !stateCache.floatingWindowIDs.contains(id) {
             tilingEngine.removeWindow(window, fromWorkspace: workspace)
         }
-        hyprLog(.notice, .lifecycle, "window rule: \(window.bundleID ?? "?") (\(id)) pinned to the scratchpad")
+        hyprLog(.notice, .lifecycle, "\(reason): \(window.bundleID ?? "?") (\(id)) pinned to the scratchpad")
         if isVisible {
             joinVisibleLayer(window)
             return
@@ -275,6 +277,17 @@ final class ScratchpadController {
         workspaceManager.workspaceFor(id) == Self.workspace
     }
     func isSummoned(_ id: CGWindowID) -> Bool { summonedIDs.contains(id) }
+
+    /// A member's native tab switched: the shown tab is the member now, in
+    /// the same place and the same turn. Nothing is re-laid or raised.
+    func noteTabSwitch(from hiddenID: CGWindowID, to shownID: CGWindowID) {
+        if summonedIDs.remove(hiddenID) != nil { summonedIDs.insert(shownID) }
+        if let frame = lastShownFrames.removeValue(forKey: hiddenID) { lastShownFrames[shownID] = frame }
+        if mruOrder.contains(hiddenID) {
+            mruOrder.removeAll { $0 == shownID }
+            mruOrder = mruOrder.map { $0 == hiddenID ? shownID : $0 }
+        }
+    }
     func ownsPID(_ pid: pid_t) -> Bool {
         stateCache.windowOwners.contains { $0.value == pid && contains($0.key) }
     }

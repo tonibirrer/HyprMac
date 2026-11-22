@@ -106,6 +106,8 @@ struct KeybindsSettingsView: View {
         ForEach(Array(binds.enumerated()), id: \.offset) { idx, bind in
             KeybindRow(
                 bind: bind,
+                showsFloatingMarker: bind.showsFloatingMarker(
+                    scratchpadTilesSentWindows: config.scratchpadTileByDefault),
                 isSelected: selectedBindID == bind.id,
                 divider: idx < binds.count - 1,
                 onTap: { selectedBindID = bind.id },
@@ -291,6 +293,34 @@ struct KeybindsSettingsView: View {
             .padding(.horizontal, HyprSpacing.lg)
             .padding(.vertical, HyprSpacing.md)
 
+            HStack(alignment: .center, spacing: HyprSpacing.md) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Double-tap Hypr to toggle Caps Lock")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Color.hyprTextPrimary)
+                    Text(HyprKey.doubleTapCapsLockNote)
+                        .font(.hyprCaption)
+                        .foregroundStyle(Color.hyprTextSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                // the toggle style carries its own spacer; fixedSize keeps
+                // it from taking half the row
+                Toggle("", isOn: $config.doubleTapHyprTogglesCapsLock)
+                    .toggleStyle(HyprToggleStyle())
+                    .labelsHidden()
+                    .fixedSize()
+            }
+            .padding(.horizontal, HyprSpacing.lg)
+            .padding(.vertical, HyprSpacing.md)
+            // an overlay, not a row of its own: a second half-point line in
+            // the stack rounds the next divider away
+            .overlay(alignment: .top) {
+                Rectangle()
+                    .fill(Color.hyprCyan.opacity(0.18))
+                    .frame(height: 0.5)
+            }
+
             if let note = config.hyprKey.notRecommendedNote {
                 Rectangle()
                     .fill(Color.hyprCyan.opacity(0.18))
@@ -400,6 +430,7 @@ private struct GuidanceInfoButton: View {
 
 private struct KeybindRow: View {
     let bind: Keybind
+    let showsFloatingMarker: Bool
     let isSelected: Bool
     let divider: Bool
     let onTap: () -> Void
@@ -426,8 +457,8 @@ private struct KeybindRow: View {
                         .font(.hyprBody)
                         .lineLimit(1)
                         .foregroundStyle(Color.hyprTextPrimary)
-                    if bind.touchesFloatingLayer {
-                        Text("◇")
+                    if showsFloatingMarker {
+                        Text(HyprGlyph.floatingMarker)
                             .font(.system(size: 10))
                             .foregroundStyle(Color.hyprMagenta)
                     }
