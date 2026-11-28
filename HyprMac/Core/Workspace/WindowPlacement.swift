@@ -60,9 +60,10 @@ final class WindowPlacement {
             stateCache.knownWindowIDs.insert(w.windowID)
             stateCache.windowOwners[w.windowID] = w.ownerPID
 
-            // auto-float excluded apps and explicitly fixed-size windows
+            // auto-float excluded apps, float rules and explicitly
+            // fixed-size windows
             if let reason = floatingController.autoFloatReason(
-                w, excludedBundleIDs: Set(config.excludedBundleIDs)
+                w, excludedBundleIDs: Set(config.excludedBundleIDs), floatingRules: config.floatingRules
             ), !stateCache.floatingWindowIDs.contains(w.windowID) {
                 stateCache.setFloating(true, window: w)
                 hyprLog(.debug, .lifecycle, "auto-float \(reason.rawValue): '\(w.title ?? "?")'")
@@ -105,9 +106,11 @@ final class WindowPlacement {
         // full redistribution: un-float everything except excluded apps and
         // non-standard windows (dialogs, sheets, floating panels).
         let excluded = Set(config.excludedBundleIDs)
+        let rules = config.floatingRules
         let keepFloating = Set(allWindows.filter {
             RetileAllPlanner.shouldRemainFloating(
-                isAutoFloat: floatingController.shouldAutoFloat($0, excludedBundleIDs: excluded),
+                isAutoFloat: floatingController.shouldAutoFloat($0, excludedBundleIDs: excluded,
+                                                                floatingRules: rules),
                 isOnDisabledMonitor: displayManager.screen(for: $0).map(workspaceManager.isMonitorUserDisabled) == true
             )
         }.map { $0.windowID })
@@ -285,10 +288,20 @@ final class WindowPlacement {
             let substantiallyVisible = displayManager.screens.contains { screen in
                 frame.isSubstantiallyVisible(on: displayManager.cgRect(for: screen))
             }
-            guard substantiallyVisible,
+            // a full-screen window reads visible on its own Space; the park
+            // skips it, so the repair does too rather than log every poll
+            guard substantiallyVisible, !workspaceManager.isInNativeFullScreen(w),
                   let screen = workspaceManager.homeScreenForWorkspace(ws) ?? displayManager.screens.first
             else { continue }
             hyprLog(.notice, .lifecycle, "park repair: '\(w.title ?? "?")' (\(w.windowID)) on hidden ws\(ws) reads visible — re-parking")
+            // a floater hidden in native full screen kept no frame. one that
+            // left full screen since would stay in the corner on the reveal.
+            // a frame already saved is where the user put it, and stays
+            if stateCache.floatingWindowIDs.contains(w.windowID),
+               workspaceManager.savedFloatingFrame(for: w.windowID) == nil {
+                workspaceManager.setSavedFloatingFrame(frame, for: w.windowID)
+                hyprLog(.notice, .lifecycle, "park repair: \(w.windowID) had no saved frame — saved \(frame) for the reveal")
+            }
             workspaceManager.hideInCorner(w, on: screen)
         }
         workspaceOrchestrator.repairUnrevealedFloaters(allWindows)

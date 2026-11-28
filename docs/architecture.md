@@ -154,7 +154,7 @@ live for the entire app lifetime. The process-wide singletons are
 |---|---|
 | `WindowManager` | Orchestrator. Wires services, drives lifecycle, owns mouse monitors and observers, the display settle's timer, and the focus chrome refresh. |
 | `HotkeyManager` | Session-level CGEventTap on a dedicated thread. Translates Hypr-key chords into `Action` values, dispatched to main. |
-| `KeyRemapper` | hidutil-driven Caps Lock → F18 remap so the Hypr key produces clean keyDown/keyUp events. Adds and removes only its own `UserKeyMapping` entry (see "Caps Lock remap"). |
+| `KeyRemapper` | hidutil-driven Caps Lock → F18 remap so the Hypr key produces clean keyDown/keyUp events. Adds and removes only its own `UserKeyMapping` entry, and gives the list to a keyboard that arrived without a copy (see "Caps Lock remap"). |
 | `PhysicalKeyMonitor` | IOHIDManager read of the physical Caps Lock key, on the tap thread. Lets `HotkeyManager` ignore the F18 release macOS sends on Control up (see "Physical Caps Lock read"). Its keyboard access comes with Accessibility. |
 | `AccessibilityManager` | AX bridge. Enumerates windows, resolves the focused window, picks directional neighbors. |
 | `DisplayManager` | NSScreen tracking and CG ↔ NS coordinate conversion. |
@@ -166,11 +166,16 @@ live for the entire app lifetime. The process-wide singletons are
 | `WorkspaceStatusPresenter` | Read-only views of workspace state: menu bar, overview, status export, state dump. |
 | `TiledDragController` | Capture and drop wiring for `TiledDragHandler`, the live drop preview, and what a finished drop owes. |
 | `TiledDragFeedbackCoordinator` | Holds a degraded drop's error until a later layout settles it. |
-| `FloatingDimDragTracker` | Keeps the dim's carve and the floater outline on a floater while it is dragged. `FloaterDragFollow` decides which of the two follow. Reads the floater's frame from the window list (`WindowStacking.bounds(of:)`), not from AX. |
+| `FloatingDimDragTracker` | Keeps the dim's carve and the floater outline on a floater while it is dragged. `FloaterDragFollow` decides which of the two follow. Reads the floater's frame from the window list (`WindowStacking.bounds(of:)`) on every drag event, not from AX. The cursor delta off the press stands in only when a read misses: the window server holds a dragged window under the menu bar and above the Dock, and an app that drags its own window lags the cursor. |
+| `ChromeFrameFollow` | Moves the chrome with a window that moved or resized: the app's own move, another tool's AX write, a drag, or a frame HyprMac wrote landing late. `AXNotificationService` hands it each move and resize. One follow per run loop turn reads the window list for each window with chrome; a window the list still shows at the old spot is read again a frame later, up to six times. A full refresh (occlusion, dim) runs 0.12 s after the last move. No timer runs between events. |
 | `DockAffordance` | What an outside app activation does when none of that app's windows are on screen. |
 | `WorkspaceManager` | HyprMac's ten virtual workspaces, screen↔workspace mapping, home-screen affinity. |
 | `TilingEngine` | One BSP tree per `(workspace, screen)`, verified sizing, smart insert, keyboard swap, and candidate drag commit. |
-| `FloatingWindowController` | Float / tile toggle, cycle, raise-behind (with `RaiseBehindThrottle`), the click re-raise, auto-float predicate. |
+| `FloatingWindowController` | Float / tile toggle, cycle, raise-behind (with `RaiseBehindThrottle`), the click re-raise, auto-float predicate, and the live re-apply of a float or tile rule change (`applyRuleChange`). |
+| `FloatingRuleCommands` | The rule edits behind the window rules overlay (Hypr+I), the menu bar's "Focused window" section and the failed-tile prompt. Each acts on the window id it was opened for. Edits the config only; `WindowManager` watches the rule lists and re-applies (see "Float and tile rules"). |
+| `WindowRulesOverlayController` | The Hypr+I card over one window. `WindowRulesOverlayModel` holds its rows and keyboard and click state. |
+| `FailedTilePromptController` | The once-per-app offer after admission recovery floated a new window in place. `FailedTilePromptPolicy` decides. |
+| `OwnPanelTracker` | HyprMac's own panels (menu bar panel, rules overlay); hover focus pauses while one is visible. |
 | `MouseTrackingManager` | Focus-follows-mouse, refocus-under-cursor, menu and popup suppression. |
 | `TiledFocusRouter` | Focus for hover, Hypr+Arrow, Hypr keydown and the focus invariant. Puts floaters an old tile covers back on top, then focuses and lifts the target. |
 | `WindowStacking` | Rules over the CG window list: the frontmost app's open popup, pointer hit-test, floaters above or below a tile, the tiles covering each floater, and the rect-strip `subtract` that `FocusBorder` shares. Pure apart from `onScreen()` and `bounds(of:)`, which read the list. `bounds(of:)` returns one window's current frame. |
@@ -190,7 +195,7 @@ live for the entire app lifetime. The process-wide singletons are
 | `FrameSizingAttempt` | Bounded AX writes and complete frame readback through an injected clock and IO surface. |
 | `FrameSizingTransaction` | A candidate attempt, then a rollback to the original frames when it fails, with one retry after an AX timeout when the caller asks. `TiledDragTransaction` uses it. |
 | `AXFrameWriteBatch` | Brackets a window's frame writes: sets the app's AX messaging timeout and turns `AXEnhancedUserInterface` off for the writes, then restores it. |
-| `FocusBorder` | Visual focus indicator. Persistent panels at `.floating` level with occlusion masking. Also owns one outline panel per visible floater, drawn in Corners and Window borders modes alike (`FloaterMarkStyle`: outline, or none in None mode). `WindowManager.refreshFloatingBorders` feeds it one floater set and one occlusion pass. |
+| `FocusBorder` | Visual focus indicator. Persistent panels at `.floating` level with occlusion masking. Also owns one outline panel per visible floater, drawn in Corners and Window borders modes alike (`FloaterMarkStyle`: outline, or none in None mode). `WindowManager.refreshFloatingBorders` feeds it one floater set and one occlusion pass; `ChromeFrameFollow` moves one outline, the border, the brackets or the red flash between those. Before a floater's Hypr+T tile attempt its outline, the border or brackets on it, the dim and a red flash still up on it (`TileAttemptChrome`) are ordered out with no fade and a `CATransaction.flush()`, because the attempt blocks the main thread and AppKit hands window ordering to the window server only at the transaction's commit. |
 | `FocusBrackets` | Corner brackets shown around the focus target while the Hypr key is held. They take the floating color on a floater (`FocusMarkColor`). `CornerMarkGeometry` builds the corner paths. |
 | `DimmingOverlay` | Dim mask over non-focused tiled windows; one panel per display at `.floating - 1`. A floater's cutout covers only the part of it that is in front. |
 | `CursorManager` | Cursor warp via `CGWarpMouseCursorPosition` + reassociate dance. |
@@ -265,7 +270,9 @@ These types decompose what would otherwise be a monolithic
 - **`AXNotificationService`** owns one `AXObserver` per regular app and
   translates their AX notifications (window created / destroyed /
   miniaturized / deminiaturized, focused-window changed, main-window
-  changed) into `schedule(after:)` calls on `PollingScheduler`. Apps
+  changed) into `schedule(after:)` calls on `PollingScheduler`. Window
+  moved and resized go to `ChromeFrameFollow` with the window's id and
+  never schedule a poll. Apps
   report changes instead of being polled, so the discovery diff runs
   only when something changed. App-level subscriptions attach on
   `attachToRunningApps` / `attach(pid:)`; window-level ones attach lazily
@@ -320,6 +327,9 @@ FocusBorder, FocusBrackets, DimmingOverlay (visual layer)
 ```
 
 The menu bar calls `handleAction` directly, and `hyprmac://action` links call `performUserAction`.
+A `togglesplit`, keyboard resize or keyboard swap the engine refuses and
+rolls back gets one red shake from `ActionDispatcher`, on the window that did not fit
+(`docs/tiling-algorithm.md`, "A refused layout key"). Background passes never shake.
 
 Polling / discovery (parallel):
 
@@ -354,7 +364,13 @@ hidden, not returned. The tile pass keeps its leaf and writes no frame to
 it, and the poll that reads it again retiles its key once. A later walk
 that reads the window ends discovery's hold on it too, without waiting for
 that poll (`AccessibilityManager.readWindowIDs`). A switch does not wait
-for the poll at all, see "Reveal retry" below. The walk sets
+for the poll at all, see "Reveal retry" below. When the list answers but
+one of its elements does not (its role read fails with anything but "no
+such attribute", "no value" or "element gone", or its id and frame both
+fail), the walk can't tell which window that element is, so every
+on-screen window of the app it did not read is held the same way (#98).
+A role read that timed out used to count as "not a window", which hid a
+window right after its app recovered. The walk sets
 a 0.25 s messaging timeout on the elements it reads, so a stalled app
 costs a quarter second and is held rather than judged. An app whose
 window list timed out is not asked again until a backoff is up, half a
@@ -375,11 +391,44 @@ quick looks at a new window that was unbound or unreadable, and the
 re-checks of a window floated for a fixed size, which goes back to tiling
 if it turns resizable. A missing
 window its app still lists, neither minimized nor hidden with the app —
-another Space, a native full-screen excursion, a stale snapshot — is held
+another Space, a stale snapshot — is held
 the same way for five seconds (`WindowDiscoveryService.listedHoldSpan`)
 and hidden once it passes; a tile pass in between keeps its
 leaf, so the excursion leaves the layout untouched, and the poll that
-ends the hold is asked for when it runs out. `TilingEngine` owns the
+ends the hold is asked for when it runs out. An app's AX window list holds
+only the current Space's windows, so a missing window AX calls absent is
+also asked of the window server (`WindowSpaces.answers`, SkyLight): one on
+a Space its display does not show is not a close. Behind a native
+full-screen Space it is held for as long as that Space is in front; on
+another desktop Space it gets the five-second hold and is then hidden with
+its slot reserved. Either way it comes back as the same window: no
+reopen, no drift, its slot and hand choice kept. The full-screen window
+itself has a gap of its own: leaving full screen, its app lists none of its
+windows for up to a few seconds while the window is on no hidden Space, so
+AX reads it as closed. Discovery remembers which known windows the last
+poll found on a shown full-screen Space
+(`WindowSpaces.onShownFullScreenSpace`, one window-server question per poll
+unless such a Space is shown), and one of those that goes missing gets the
+five-second hold whatever AX says. It comes back with no reopen, so the
+window rules do not run again and its slot and floating choice stay. One
+still missing after the hold is a close as before. A reserved hidden window
+still asked about carries one `ReservationCheck`: `unverified` (AX could not
+answer when it went) or `offSpace` (the window server had it on another
+Space). `ReservationCheck.step` is the only transition: seen on another
+Space it stays `offSpace`, a failed Space question keeps an `offSpace`
+window, and otherwise AX decides, so once the window server has the window
+on no hidden Space and AX does not list it, it is a close and the slot
+goes. A window on screen that the walk could not read is not judged that
+cycle. What the window server said is sticky: a missing window it once had
+on another Space keeps that standing (and its hold) through a failed or
+missing answer, and a reservation takes an off-Space answer even while the
+walk backs off its app. Only an answer placing the window elsewhere, its
+return, or the existing timeouts end it. A
+window on no Space (ordered out, destroyed) is judged by AX as before, and
+so is one the window server did not answer for: a failed query never reads
+as more closed than AX alone did before Spaces were asked. An expired
+five-second hold keeps its start time, so the mass-gone guard's skipped
+polls do not restart it. `TilingEngine` owns the
 hold: `heldWindowIDsSource` names the windows the walk could not hand
 over, every pass asks it and holds the members its list does not carry,
 so a retile, a move onto the workspace, a scratchpad show, the recovery's
@@ -714,6 +763,21 @@ monitors share the rightmost edge, the lowest one holds the corner: a
 monitor below it would catch the extension, and macOS would pull the
 window onto it under its menu bar, shrunk to its height.
 
+A switch to a hidden workspace (`WorkspaceOrchestrator.switchWorkspace`)
+restores the incoming floaters and retiles first, then parks the outgoing
+windows, then focuses. A park is one position write that lands at once.
+The reveal moves, resizes and verifies each window in turn. Parked first,
+the screen showed only the wallpaper for the whole reveal (#101). Now the
+outgoing windows stay up until the incoming ones are placed. A switch to a
+workspace with nothing to show (empty, or only hidden windows) parks first,
+since there is nothing to wait for. The switch takes the outgoing windows'
+handles before the retile: the walk's, or the window cache's for a window
+whose app missed the walk. The retile rebuilds that cache with visible
+windows only. A floater left on screen would be parked later by the park
+repair, which saves no frame, so it never came back. After the park the window-list cache is
+dropped (`windowsParked`): a list read during the retile still has the
+outgoing windows on screen, and hover would hit them.
+
 Every workspace is **statically anchored** to a home screen:
 `enabledScreens[(N - 1) % enabledScreens.count]`, left to right.
 Two screens on one x, a stacked desk, keep the order `NSScreen.screens`
@@ -926,6 +990,33 @@ An admitted panel is always a floater (`FloatingAdmissionPolicy` reason
 macOS 27 behaviour is unconfirmed. `docs/debugging.md` lists the log lines
 that show what the panel reports there.
 
+## Float and tile rules
+
+`FloatingRuleBook` (`Models/FloatingRule.swift`) reads `excludedBundleIDs`
+(Never tile, the app float) and `floatingRules` (app tile and window rules)
+together and answers one window: float, tile or nothing. A window rule beats
+the app's rule, which beats the automatic logic. `FloatingAdmissionPolicy`
+turns that answer into a float reason, and a tile answer never tiles a window
+whose AX size can't be set. Every place that used to ask about Never tile asks
+the book: discovery's admission and late-title re-check, startup and Retile
+All (`autoFloatReason`), moves to a workspace, and the scratchpad
+(`floatRule(for:)` and `isNeverTile`). Above the book sits the user's hand
+choice (`FloatingWindowController.manualChoices`): Hypr+T, the scratchpad
+toggle and the dedicated workspace move record it, no
+rule refuses them, and rules skip that window until it closes. A window back
+after a verified close with the same id (Mail, Teams) is a new life:
+discovery asks the book again (`reapplyRules(toReopened:)`) and the
+dispatcher forgets the old choice.
+
+`FloatingRuleSync` routes changes. An edit on this Mac (Settings, the menu,
+an action) reaches `FloatingWindowController.rulesChanged`, which measures from
+the rules last applied and moves only the open windows whose answer changed,
+in one retile, after a display transition settles and after ending any
+maximize they are in. A reload (iCloud, Nix, a hand edit) or a reset only
+moves that baseline, so nothing open moves. Windows that leave a tree for a float
+come back to their pre-tile frame when it is on their screen. The full rules
+are in `docs/keybinds-and-actions.md`, "Float and tile rules".
+
 ## Coordinate systems
 
 CG (CoreGraphics) uses a top-left origin; NS (AppKit) uses
@@ -973,7 +1064,8 @@ Config safety, all in `ConfigStore`:
 | Enable sync that sets nothing up (an iCloud copy not downloaded, a write that fails) | The switch and its preference go back off |
 | Enable sync over an iCloud file that doesn't decode, or choosing this Mac's settings | The local file goes up. The bad iCloud file is copied to `config.json.replaced` first, and the local file goes only after iCloud holds its data |
 | Toggle sync on a private file | The mode carries across, so a 0600 file stays 0600 in iCloud and back |
-| Reset all settings | One update. The button has no confirmation, so both files are copied to `<name>.replaced` first |
+| Reset all settings | One update. The button has no confirmation, so both files are copied to `<name>.replaced` first. When a file is there and no copy can be kept, nothing resets and the log says why |
+| Keys → Reset to defaults | Replaces every keybind, launchers and commands too, with no confirmation. `config.json` is copied to `config.json.replaced` first; nothing is copied when the keybinds are already the defaults. No copy, no reset, as above |
 
 Copies live beside the local path and never sync. Each takes the mode of the
 file it copies, so a 0600 file gives a 0600 copy. An older copy is never
@@ -1090,8 +1182,62 @@ its own displaced entry. Running one after the other while an entry is
 held can put back a mapping the user no longer has. Quit one variant
 before starting the other.
 
-Mappings set per keyboard with `hidutil --matching` are not in this list,
-and HyprMac does not read or change them.
+### Each keyboard's copy (#103)
+
+The list is not what a key reads. Each keyboard service holds its own
+copy, and only the copy changes what the key does. A system-wide write
+copies the list into every keyboard present. A keyboard the event system
+makes later (a plug-in, a Bluetooth reconnect, a keyboard rebuilt on wake)
+gets no copy, so its value reads `(null)` and Caps Lock on it is still
+Caps Lock, while the list still says Caps Lock → F18.
+
+`KeyRemapper.reassertHyprKey` checks each keyboard when the list already
+has our entry (`IOHIDEventSystemClientCopyServices`, keyboards only). A
+keyboard with no copy gets the current list through
+`IOHIDServiceClientSetProperty` on that keyboard alone, then reads it back.
+The system list and every other keyboard stay as they are. A keyboard with
+any list of its own, even an empty one or one without our entry, was set
+by someone (`hidutil --matching`, another tool), so it is left alone. It
+runs on the wake, unlock and session-active notifications, and one and
+four seconds after keyboards stop arriving (`KeyboardArrivalWatcher`, a
+registry notification on `IOHIDEventService` with keyboard usage, started
+and stopped with `WindowManager`). The second look catches a keyboard the
+event system lists late, or one that refused the list the first time; a
+burst of arrivals replaces the checks still waiting. Starting the watcher
+runs one check too: a keyboard plugged in between the launch write and the
+registration is no arrival. Pinned by the #103 tests in
+`KeyRemapperTests`.
+
+A service client works only while the event system client that listed it
+is alive. A call on one after its client is released aborts the process
+(`os_unfair_lock` unowned abort inside `IOHIDServiceClientCopyProperty`),
+so `withKeyboardServices` holds the client for the whole read or write.
+`testLiveKeyboardReadOutlivesItsClient` is the one live read in the tests.
+
+Per-keyboard mappings set with `hidutil --matching` are not in the list,
+and each system-wide write replaces them: on macOS 15.8 a write, even of
+an identical list, put the list over a keyboard's own mapping. So
+`KeyRemapper.update` reads every keyboard before a write. A keyboard whose
+copy differs from the list gets its own mapping back right after the
+write, exactly as it was, so install, remove and the wake check change
+only HyprMac's entry. A keyboard with no copy isn't one of them; the write
+gives it the list. An own mapping HyprMac can't parse is replaced, and
+that logs at `.error`.
+
+A put-back is confirmed by reading it back. One the keyboard refuses stays
+owed in `PendingOwnMappings`. Every later check (the 4 s arrival check,
+wake, unlock, session active, paused or not) and every later write try it
+again. Only reading it back, or the keyboard going away (its own mapping
+goes with its service), clears it. The store lives in memory: a put-back
+still owed when HyprMac quits is lost.
+
+Checked on the hub (macOS 15.8, 2026-11-23): an unentitled process can set
+and read back one keyboard's copy, and the set leaves the other keyboard
+and the list untouched. A null value is refused, so the `(null)` state
+can't be made by hand; it needs a new keyboard service. Apple's TN2450
+says mappings go away when a keyboard service is removed; the issue's
+evidence shows a new service on wake with `(null)` beside older ones that
+kept the copy.
 
 ## Physical Caps Lock read
 

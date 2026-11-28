@@ -268,6 +268,7 @@ Everything below is configurable in Settings → Keys. The full reference lives 
 | `Hypr + W` | Close window |
 | `Hypr + P` | Pause tiling. While paused, Caps Lock is a normal Caps Lock again, so resume from the menu bar. With F13 to F20 or a modifier as the Hypr key, `Hypr + P` also resumes |
 | `Hypr + K` | Show the keybind overlay |
+| `Hypr + I` | Window rules for the focused window |
 | `Hypr + O` | Show workspace overview |
 | `Hypr + Ctrl + S` / `Hypr + Ctrl + R` | Save / restore the layout for this display setup |
 | `Hypr + R` | Retile all spaces (also applies workspace pins) |
@@ -286,11 +287,28 @@ Settings → General → "Pin apps" sends an app to a workspace of your choice, 
 Every new window of a pinned app opens there, and HyprMac shows it. An app pinned to the scratchpad
 also goes back there at launch and on **Hypr + R**, with the scratchpad left closed. If a pinned
 workspace is full, the window goes to the next one with room. **Hypr + R** (Retile all
-spaces) also moves a pinned app's open windows back to its workspace. An app in "Never tile"
+spaces) also moves a pinned app's open windows back to its workspace. An app that always floats
 can be pinned too: it goes to its workspace and stays floating.
 
-Apps in "Never tile" can't be tiled by hand either. Hypr+T on one shakes red and says so; remove
-the app from the list to tile it again.
+</details>
+
+<details>
+<summary><b>Float and tile rules</b></summary>
+<br>
+
+Settings → General → "Float and tile rules" lists which apps, and which kinds of window inside
+an app, always float or always tile. A rule for one kind of window beats a rule for its app.
+Make one from the window itself with **Hypr + I**: a small panel over the focused window offers
+to always float or tile all of the app's windows, always float or tile
+windows whose title is or contains text you trim from this window's title (for meeting windows
+whose title carries the meeting's name), or forget the rule that covers it. The menu bar's
+"Focused window" section has the app rules and opens the same panel. Windows that stay on top of
+others, like picture in picture, are never tiled and need no rule.
+
+You always win: **Hypr + T** floats or tiles a window by hand whatever the rules say, Never tile
+included, and the rules leave that window alone until it closes. Only a window that can't take a
+tile shakes red. When HyprMac tries to tile a new window and can't, it floats it and asks once per
+app whether to always float windows like it.
 
 </details>
 
@@ -325,9 +343,11 @@ copied to `config.json.unreadable` before a save overwrites it.
 
 HyprMac lives in the menu bar and stays out of the Dock. Settings → General → System can add a
 Dock icon and pick the menu bar style. Full shows every workspace in use. Compact shows one
-numbered badge: the workspace you just switched to, then the focused window's workspace. With
-nothing focused, it shows the workspace on the monitor under the pointer. Hidden removes the
-item. Opening HyprMac again from Spotlight or Finder, or clicking its Dock icon, opens Settings.
+workspace: the one you just switched to, then the focused window's workspace. With nothing
+focused, it shows the workspace on the monitor under the pointer. The badge shows the workspace
+number, or its name from Workspace names when that is one Latin letter or digit (SF Symbols has
+badge symbols only for those). Any other name shows in full as text. Hidden removes the item.
+Opening HyprMac again from Spotlight or Finder, or clicking its Dock icon, opens Settings.
 
 > [!NOTE]
 > In this fork the Sparkle update feed is removed — it never auto-updates. Build from source to update. The rest of this section describes upstream HyprMac.
@@ -345,6 +365,19 @@ menu bar item hidden.
 
 Homebrew installs update the same way, so `brew upgrade` leaves HyprMac alone unless you pass
 `--greedy`. A copy installed by Nix is updated by Nix.
+
+If something else updates your copy, such as `brew upgrade --greedy`, an MDM, or a custom app
+folder, turn off the in-app updater and quit and reopen HyprMac:
+
+```bash
+defaults write com.zachgray.HyprMac HyprMacUpdatesManagedExternally -bool true
+```
+
+The menu and Settings → General → Updates then show "Updates are managed by your package
+manager", and the sidebar's "Check for Updates" button goes away. The Updates panel shows the
+command that turns the updater back on, with a "Copy command" button:
+`defaults delete com.zachgray.HyprMac HyprMacUpdatesManagedExternally`, then quit and reopen
+HyprMac.
 
 </details>
 
@@ -496,6 +529,15 @@ macOS was not built to let other apps manage its windows, and every tiling windo
 Mac is working against that. Some apps push back, and now and then a window will insist on doing
 its own thing. HyprMac is in active development and very usable day to day. When something
 misbehaves, [open an issue](https://github.com/zacharytgray/HyprMac/issues) and tell me about it.
+
+When a window misbehaves, these usually fix it:
+
+- <kbd>Hypr</kbd> + <kbd>I</kbd> sets a permanent float or tile rule for that app, or for that kind
+  of window.
+- <kbd>Hypr</kbd> + <kbd>T</kbd> floats or tiles just that window.
+- <kbd>Hypr</kbd> + <kbd>Shift</kbd> + <kbd>T</kbd> focuses a floating window, and cycles through
+  them when pressed again.
+- <kbd>Hypr</kbd> + <kbd>R</kbd> retiles everything.
 
 ## Why I built it
 

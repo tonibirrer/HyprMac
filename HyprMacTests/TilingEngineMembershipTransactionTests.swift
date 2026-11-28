@@ -143,6 +143,45 @@ final class TilingEngineMembershipTransactionTests: XCTestCase {
         XCTAssertFalse(trace.written.contains(held.windowID), "nothing goes out to a window on another space")
     }
 
+    /// issue #104: a tile in native full screen stands at the display's
+    /// frame, and a size write ends full screen. the walk lists it, so it is
+    /// no hold, but every pass keeps its leaf and writes it nothing, and the
+    /// poll that reads it asks for no retile
+    func testAMemberInNativeFullScreenKeepsItsLeafAndIsNotWritten() {
+        let screen = MembershipTestScreen()
+        let trace = MembershipTrace()
+        let engine = TilingEngine(displayManager: DisplayManager(screenSource: { [screen] }),
+                                  frameSizingIOFactory: { _, generation in trace.io(generation) })
+        let a = makeWindow(id: 981), b = makeWindow(id: 982), full = makeWindow(id: 983)
+        let rect = engine.displayManager.cgRect(for: screen)
+        for w in [a, b, full] { trace.frames[w.windowID] = rect.insetBy(dx: 100, dy: 100) }
+        XCTAssertTrue(engine.tileWindows([a, b, full], onWorkspace: 1, screen: screen).published)
+        trace.written = []
+
+        // the green button: the window takes the whole display
+        trace.frames[full.windowID] = rect
+        engine.isInNativeFullScreen = { $0.windowID == full.windowID }
+        for id in [a.windowID, b.windowID] { trace.frames[id] = rect.insetBy(dx: 100, dy: 100) }
+        XCTAssertTrue(engine.tileWindows([a, b, full], onWorkspace: 1, screen: screen).published)
+        XCTAssertTrue(engine.swapWindows(a, b, onWorkspace: 1, screen: screen))
+        engine.toggleSplit(a, onWorkspace: 1, screen: screen)
+
+        XCTAssertEqual(Set(engine.existingTree(forWorkspace: 1, screen: screen)?.allWindows.map(\.windowID) ?? []),
+                       [981, 982, 983])
+        XCTAssertTrue(engine.unverifiedLayouts.isEmpty, "the passes are accepted around it")
+        XCTAssertTrue(trace.written.contains(a.windowID))
+        XCTAssertFalse(trace.written.contains(full.windowID), "no write ends full screen")
+        XCTAssertEqual(trace.frames[full.windowID], rect)
+        XCTAssertNotNil(engine.intendedTileRects()[full.windowID], "it keeps a slot to come back to")
+        XCTAssertEqual(engine.releaseHeldWindows(readable: [981, 982, 983]), [],
+                       "a full-screen tile is not a hold the next poll releases into a retile")
+
+        // out of full screen, the next pass writes it like any member
+        engine.isInNativeFullScreen = { _ in false }
+        XCTAssertTrue(engine.tileWindows([a, b, full], onWorkspace: 1, screen: screen).published)
+        XCTAssertTrue(trace.written.contains(full.windowID))
+    }
+
     /// a window that rounds a cell wider than its slot passes its own match
     /// and eats the gap. the pass gets the adjusted layout with room for the
     /// rounding instead of rolling back, and learns no floor from it
@@ -206,6 +245,36 @@ final class TilingEngineMembershipTransactionTests: XCTestCase {
         XCTAssertEqual(engine.forceInsertWindow(b, toWorkspace: 1, on: screen), .inserted)
         XCTAssertNil(engine.fixedSize(for: b))
         XCTAssertTrue(engine.knownFixedSizeApps.isEmpty)
+    }
+
+    /// live check, CARROT Weather: every Hypr+T on a window that keeps its
+    /// height resized and rolled back two slots. honoring its record, the
+    /// toggle is refused before any write; an explicit second ask tries
+    func testAHandTileHonoringAKeptLengthWritesNothing() {
+        let screen = MembershipHomeScreen()
+        let trace = MembershipTrace()
+        let engine = TilingEngine(displayManager: DisplayManager(screenSource: { [screen] }),
+                                  frameSizingIOFactory: { _, generation in trace.io(generation) })
+        let a = makeWindow(id: 1201), b = makeWindow(id: 1202)
+        let rect = engine.displayManager.cgRect(for: screen)
+        trace.frames[a.windowID] = rect.insetBy(dx: 100, dy: 100)
+        XCTAssertTrue(engine.tileWindows([a], onWorkspace: 1, screen: screen).published)
+        b.bundleID = "com.grailr.CARROTweather"
+        trace.frames[b.windowID] = CGRect(x: rect.minX + 300, y: rect.minY + 200, width: 400, height: 300)
+        trace.fixedWidth[b.windowID] = 400
+        _ = engine.tileWindows([a, b], onWorkspace: 1, screen: screen)
+        let fixed = FixedSize(bundleID: "com.grailr.CARROTweather", axis: .width, length: 400)
+        XCTAssertEqual(engine.fixedSize(for: b), fixed)
+
+        trace.written = []
+        XCTAssertEqual(engine.forceInsertWindow(b, toWorkspace: 1, on: screen, honoringFixedSize: true),
+                       .failed(.keepsFixedSize(fixed)))
+        XCTAssertTrue(trace.written.isEmpty, "nothing moves")
+        XCTAssertEqual(engine.fixedSize(for: b), fixed, "the record stands")
+
+        // asked again: the real try, which the app refuses as before
+        XCTAssertNotEqual(engine.forceInsertWindow(b, toWorkspace: 1, on: screen), .inserted)
+        XCTAssertTrue(trace.written.contains(b.windowID))
     }
 
     /// the hint outlives the engine, so a restart doesn't try the app again

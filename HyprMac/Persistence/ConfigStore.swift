@@ -351,13 +351,26 @@ final class ConfigStore {
         watch.checkNow()
     }
 
-    /// Keep what a reset is about to replace.
-    func keepCopiesBeforeReset() {
-        for url in [localConfigURL, monitorConfigURL] {
-            if let data = try? bytes(at: url) {
-                keepCopy(data, of: url, suffix: "replaced")
+    /// Keep what a reset is about to replace. The keybind reset touches
+    /// only config.json, so it leaves the monitor file out. false means a
+    /// file is there and no copy of it was kept, so the reset must not run.
+    func keepCopiesBeforeReset(includingMonitorConfig: Bool = true) -> Bool {
+        let urls = includingMonitorConfig ? [localConfigURL, monitorConfigURL] : [localConfigURL]
+        for url in urls {
+            switch contents(of: url) {
+            case .missing:
+                continue
+            case .blocked(let reason):
+                hyprLog(.warning, .config, "reset not done: can't read \(url.lastPathComponent) to keep a copy (\(reason))")
+                return false
+            case .data(let data):
+                guard keepCopy(data, of: url, suffix: "replaced") else {
+                    hyprLog(.warning, .config, "reset not done: no copy of \(url.lastPathComponent) was kept")
+                    return false
+                }
             }
         }
+        return true
     }
 
     private func encode<Value: Encodable>(_ value: Value, for url: URL) -> Data? {
@@ -874,8 +887,7 @@ private final class ConfigWatch {
 // in the loader.
 //
 // `version` is optional so old configs without it still decode — ConfigMigration
-// treats nil as version 1. it is written as nil today; a real value starts with
-// the first schema bump.
+// treats nil as version 1. every save writes ConfigMigration.currentVersion (2).
 struct SavedConfig: Codable {
     let version: Int?
     let keybinds: [Keybind]
@@ -916,6 +928,8 @@ struct SavedConfig: Codable {
     // trailing optional — existing `SavedConfig(...)` call sites keep compiling.
     var restoreLayoutOnLaunch: Bool? = nil
     var windowRules: [WindowRule]? = nil
+    // nil when there are none, so a config without rules is written as before
+    var floatingRules: [FloatingRule]? = nil
     var workspaceNames: [String: String]? = nil
     // nil = the brand cyan and magenta pair
     var overlayAccentHex: String? = nil
@@ -969,6 +983,7 @@ extension SavedConfig {
         case appRules = "experimentsAppRules"
         case restoreLayoutOnLaunch
         case windowRules
+        case floatingRules
         case workspaceNames
         case overlayAccentHex
         case keepCursorOnWorkspaceSwitch
@@ -1048,6 +1063,7 @@ extension SavedConfig {
         self.stickyWorkspaces = Self.tolerant(c, .stickyWorkspaces)
         self.restoreLayoutOnLaunch = Self.tolerant(c, .restoreLayoutOnLaunch)
         let windowRules = Self.tolerantWindowRules(c)
+        self.floatingRules = Self.tolerantFloatingRules(c)
         self.workspaceNames = Self.tolerantWorkspaceNames(c)
         if c.contains(.appRules) {
             self.windowRules = windowRules
@@ -1112,6 +1128,23 @@ extension SavedConfig {
         return kept
     }
 
+    // same per-element tolerance: a rule a newer build wrote, or a hand edit
+    // with a bad action or match, costs only that rule
+    private static func tolerantFloatingRules(_ c: KeyedDecodingContainer<CodingKeys>) -> [FloatingRule]? {
+        guard c.contains(.floatingRules), (try? c.decodeNil(forKey: .floatingRules)) == false else { return nil }
+        guard var arr = try? c.nestedUnkeyedContainer(forKey: .floatingRules) else {
+            hyprLog(.notice, .config, "config.json has a floatingRules value this build can't read; using no rules")
+            return nil
+        }
+        var kept: [FloatingRule] = []
+        while !arr.isAtEnd {
+            if (try? arr.decodeNil()) == true { continue }
+            guard let element = try? arr.decode(FailableFloatingRule.self) else { break }
+            if let rule = element.rule { kept.append(rule) }
+        }
+        return kept
+    }
+
     // one optional field. a value this build can't read (a case a newer
     // build added, a changed type, a hand-edit typo) costs just that field,
     // which is treated as missing, instead of the whole config. the value
@@ -1164,6 +1197,20 @@ private struct FailableWindowRule: Decodable {
         } catch {
             rule = nil
             hyprLog(.warning, .config, "skipping malformed window rule")
+        }
+    }
+}
+
+// one float or tile rule, or nil when it doesn't decode.
+private struct FailableFloatingRule: Decodable {
+    let rule: FloatingRule?
+
+    init(from decoder: Decoder) throws {
+        do {
+            rule = try FloatingRule(from: decoder)
+        } catch {
+            rule = nil
+            hyprLog(.warning, .config, "skipping malformed float or tile rule")
         }
     }
 }

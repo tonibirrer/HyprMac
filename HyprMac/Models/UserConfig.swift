@@ -64,7 +64,11 @@ class UserConfig: ObservableObject {
         didSet { persistRuntimeChange() }
     }
     @Published var excludedBundleIDs: Set<String> {
-        didSet { persistRuntimeChange() }
+        didSet {
+            guard !isReloading else { return }
+            persistRuntimeChange()
+            floatingRulesEdited.send()
+        }
     }
     @Published var showMenuBarIndicator: Bool {
         didSet { persistRuntimeChange() }
@@ -242,6 +246,25 @@ class UserConfig: ObservableObject {
         didSet { guard !isReloading else { return }; save() }
     }
 
+    // float and tile rules beyond the app-wide float list in
+    // excludedBundleIDs. WindowManager watches both lists and re-applies a
+    // change to the open windows it touches
+    @Published var floatingRules: [FloatingRule] {
+        didSet {
+            guard !isReloading else { return }
+            save()
+            floatingRulesEdited.send()
+        }
+    }
+
+    /// A float or tile rule edit made on this Mac (Settings, the menu bar,
+    /// an action). Open windows follow it at once.
+    let floatingRulesEdited = PassthroughSubject<Void, Never>()
+    /// The rules were replaced by a reload from disk (iCloud, Nix, a hand
+    /// edit) or a reset. As before rules existed, that reaches new windows,
+    /// Hypr+T and Retile All, and moves nothing open.
+    let floatingRulesReloaded = PassthroughSubject<Void, Never>()
+
     // custom names for workspaces 1–10, keyed "1"…"10". display only:
     // every reader looks it up through `workspaceDisplayName`
     // one accent for the overlays. nil keeps the brand cyan and magenta pair
@@ -411,6 +434,7 @@ class UserConfig: ObservableObject {
             self.stickyWorkspaces = Set(saved.stickyWorkspaces ?? [])
             self.restoreLayoutOnLaunch = saved.restoreLayoutOnLaunch ?? UserConfigDefaults.restoreLayoutOnLaunch
             self.windowRules = saved.windowRules ?? []
+            self.floatingRules = saved.floatingRules ?? []
             self.overlayAccentHex = saved.overlayAccentHex
             self.workspaceNames = saved.workspaceNames ?? [:]
         } else {
@@ -448,6 +472,7 @@ class UserConfig: ObservableObject {
             self.stickyWorkspaces = []
             self.restoreLayoutOnLaunch = UserConfigDefaults.restoreLayoutOnLaunch
             self.windowRules = []
+            self.floatingRules = []
             self.overlayAccentHex = nil
             self.workspaceNames = [:]
         }
@@ -656,6 +681,7 @@ class UserConfig: ObservableObject {
             stickyWorkspaces: stickyWorkspaces.isEmpty ? nil : stickyWorkspaces.sorted(),
             restoreLayoutOnLaunch: restoreLayoutOnLaunch,
             windowRules: windowRules.isEmpty ? nil : windowRules,
+            floatingRules: floatingRules.isEmpty ? nil : floatingRules,
             workspaceNames: workspaceNames.isEmpty ? nil : workspaceNames,
             overlayAccentHex: overlayAccentHex,
             keepCursorOnWorkspaceSwitch: keepCursorOnWorkspaceSwitch,
@@ -666,9 +692,10 @@ class UserConfig: ObservableObject {
     }
 
     // one update: one save and one runtime signal, like resetAppearanceToDefaults.
-    // the button has no confirmation, so what it replaces gets a copy
+    // the button has no confirmation, so what it replaces gets a copy.
+    // no copy, no reset
     func resetToDefaults() {
-        store.keepCopiesBeforeReset()
+        guard store.keepCopiesBeforeReset() else { return }
         isReloading = true
         keybinds = Keybind.defaults
         gapSize = UserConfigDefaults.gapSize
@@ -717,6 +744,7 @@ class UserConfig: ObservableObject {
         stickyWorkspaces = []
         restoreLayoutOnLaunch = UserConfigDefaults.restoreLayoutOnLaunch
         windowRules = []
+        floatingRules = []
         workspaceNames = [:]
         statusExportEnabled = false
         statusHookCommand = nil
@@ -724,12 +752,23 @@ class UserConfig: ObservableObject {
         isReloading = false
         save()
         didApplyRuntimeChange.send()
+        floatingRulesReloaded.send()
     }
 
-    /// Restore the controls in Focus Chrome without changing layout,
-    /// keybind, monitor, or scratchpad preferences.
+    // Keys → Reset to defaults. it drops every launcher and command bind with
+    // no confirmation, so keep config.json.replaced first, like resetToDefaults
+    func resetKeybindsToDefaults() {
+        guard keybinds != Keybind.defaults,
+              store.keepCopiesBeforeReset(includingMonitorConfig: false) else { return }
+        keybinds = Keybind.defaults
+    }
+
+    /// Restore the controls in Layout → Focus appearance without changing
+    /// layout, keybind, monitor, or scratchpad preferences. Overlay
+    /// appearance is in General → System, so it stays.
     func resetAppearanceToDefaults() {
         isReloading = true
+        animateFocusIndicator = UserConfigDefaults.animateFocusIndicator
         dimInactiveWindows = UserConfigDefaults.dimInactiveWindows
         dimIntensity = UserConfigDefaults.dimIntensity
         focusBracketStyle = UserConfigDefaults.focusBracketStyle
@@ -844,6 +883,7 @@ class UserConfig: ObservableObject {
         stickyWorkspaces = Set(saved.stickyWorkspaces ?? [])
         restoreLayoutOnLaunch = saved.restoreLayoutOnLaunch ?? UserConfigDefaults.restoreLayoutOnLaunch
         windowRules = saved.windowRules ?? []
+        floatingRules = saved.floatingRules ?? []
         overlayAccentHex = saved.overlayAccentHex
         workspaceNames = saved.workspaceNames ?? [:]
 
@@ -855,6 +895,7 @@ class UserConfig: ObservableObject {
 
         isReloading = false
         didApplyRuntimeChange.send()
+        floatingRulesReloaded.send()
     }
 
     private func applyMonitorConfig(_ mc: SavedMonitorConfig) {

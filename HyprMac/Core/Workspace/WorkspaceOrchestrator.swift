@@ -46,12 +46,14 @@ final class WorkspaceOrchestrator {
     var updateFocusBorder: (HyprWindow) -> Void = { _ in }
     var updatePositionCache: () -> Void = { }
     /// Retile every visible workspace. A switch hands over the walk it
-    /// already took: the walk between the last park write and the first
-    /// reveal write left the switched screen empty for its duration.
+    /// already took, so the reveal does not wait on a second one.
     var tileAllVisibleSpaces: ([HyprWindow]?) -> Void = { _ in }
     // linked monitors: Hypr+Ctrl+←/→ moves the window to the neighboring
     // screen of the same workspace (WindowManager.moveAcrossLinkedScreens)
     var moveAcrossLinkedScreens: ((HyprWindow, Direction) -> Void)?
+    /// Fired once a switch has parked the outgoing workspace. A window list
+    /// read before that still has those windows on screen.
+    var windowsParked: () -> Void = { }
     /// Every window AX can see right now. A seam because the explicit
     /// revalidation attempt needs the destination's tenants, a switch picks
     /// the window to focus from it, and a test has no desktop to read them off.
@@ -102,7 +104,11 @@ final class WorkspaceOrchestrator {
     /// could not reveal is still being retried. A brand-new window may be
     /// tiled during the switch's transition hold only then.
     var isSwitchSettled: Bool { switchesInFlight == 0 && revealRetryPending.isEmpty }
-    var excludedBundleIDs: () -> Set<String> = { [] }
+    // the rule that keeps a window floating (Never tile or a float rule),
+    // nil when none does. FloatingWindowController.floatRule(for:)
+    var floatRule: (HyprWindow) -> FloatingRuleVerdict? = { _ in nil }
+    // the dedicated-workspace move tiles the window on the user's word
+    var noteManualTile: (CGWindowID) -> Void = { _ in }
     var isScratchpadWindow: (CGWindowID) -> Bool = { _ in false }
     /// What the window server, AX and Spaces report for windows a window
     /// list left out. Logged with a dropped tile, as the evidence for why
@@ -207,12 +213,10 @@ final class WorkspaceOrchestrator {
         // the desired end state. Repeating this action is therefore a no-op, even if
         // that sole window is currently floating.
         guard sourceIDs.count > 1 else { return }
-        if let reason = FloatingAdmissionPolicy.reason(
-            isExcluded: focused.bundleID.map(excludedBundleIDs().contains) ?? false,
-            isSizeSettable: focused.isSizeSettable
-        ) {
-            rejectTransfer(focused, message: reason == .excludedApp
-                ? FloatingAdmissionPolicy.neverTileMessage : "This window cannot be tiled")
+        // a direct ask: no rule refuses it. only a window that can't take a
+        // tile is turned away
+        if FloatingAdmissionPolicy.reason(rule: nil, isSizeSettable: focused.isSizeSettable) != nil {
+            rejectTransfer(focused, message: "This window cannot be tiled")
             return
         }
         // a workspace with nothing on screen is empty, same as the menu bar:
@@ -348,6 +352,7 @@ final class WorkspaceOrchestrator {
         }
         tilingEngine.removeWindowMembershipOnly(focused, fromWorkspace: sourceWorkspace)
         stateCache.floatingWindowIDs.remove(focused.windowID)
+        noteManualTile(focused.windowID)
         workspaceManager.clearSavedFloatingFrame(for: focused.windowID)
         if wasFloating, let original = tilingEngine.capturedFrame(for: focused.windowID, in: prepared) {
             stateCache.originalFrames[focused.windowID] = original
@@ -387,9 +392,11 @@ final class WorkspaceOrchestrator {
     /// Two paths:
     /// - Already visible (on this or another screen): focus the best
     ///   window on it and warp the cursor; no hide/show needed.
-    /// - Not visible: hide the displaced workspace's windows, restore
-    ///   floating frames on the incoming workspace, retile, then focus
-    ///   the best new window.
+    /// - Not visible: restore floating frames on the incoming workspace,
+    ///   retile, park the displaced workspace's windows, then focus the
+    ///   best new window. The displaced windows stay up until the incoming
+    ///   ones are placed, so the wallpaper does not show in between (#101).
+    ///   A switch to a workspace with nothing to show parks first.
     ///
     /// Suppresses `activation-switch` and `mouse-focus` for the duration
     /// (and a tail) of the switch — `best.focus()` queues asynchronous
@@ -503,18 +510,38 @@ final class WorkspaceOrchestrator {
         // the windows arriving there. No fade — a fade would play over the
         // incoming layout too. The border comes back on the new focus
         // target after the retile.
-        focusBorder.hide(animated: false)
+        focusBorder.hide(fade: false)
         for wid in toHide where stateCache.floatingWindowIDs.contains(wid) {
             focusBorder.hideFloatingBorder(for: wid, animated: false)
         }
 
-        // batch: hide old + restore floating new in one tight pass
-        for wid in toHide {
-            if let w = allWindows.first(where: { $0.windowID == wid }) ?? stateCache.cachedWindows[wid] {
-                if stateCache.floatingWindowIDs.contains(wid) { workspaceManager.saveFloatingFrame(w) }
+        // a park is one position write that lands at once. the reveal moves,
+        // resizes and verifies each window in turn, so parking first showed
+        // the bare wallpaper for the whole reveal. the outgoing windows stay
+        // up as the backdrop until the incoming ones are placed. a workspace
+        // with nothing to show (empty, or only hidden windows) has nothing to
+        // wait for
+        let revealFirst = !toShow.subtracting(stateCache.hiddenWindowIDs).isEmpty
+        var parkStart = Date(), parkEnd = parkStart
+        // the handles come from the walk, or the cache for a window whose app
+        // missed it. taken now: the retile rebuilds the cache with visible
+        // windows only, and a floater left on screen would be parked later
+        // by the park repair without its frame saved
+        let outgoing = toHide.compactMap { wid in
+            allWindows.first(where: { $0.windowID == wid }) ?? stateCache.cachedWindows[wid]
+        }
+        func parkOutgoing() {
+            parkStart = Date()
+            for w in outgoing {
+                if stateCache.floatingWindowIDs.contains(w.windowID) { workspaceManager.saveFloatingFrame(w) }
                 workspaceManager.hideInCorner(w, on: result.screen)
             }
+            parkEnd = Date()
+            // a window list read before this still has them on screen
+            windowsParked()
         }
+        if !revealFirst { parkOutgoing() }
+
         var unrevealed: [CGWindowID] = []
         for wid in toShow where stateCache.floatingWindowIDs.contains(wid) {
             if let w = allWindows.first(where: { $0.windowID == wid }) ?? stateCache.cachedWindows[wid] {
@@ -573,8 +600,10 @@ final class WorkspaceOrchestrator {
         // captures live frames, so the walk from before the parks is valid input
         let tileStart = Date()
         tileAllVisibleSpaces(allWindows)
+        let tileEnd = Date()
         let tileMS = Self.ms(since: tileStart)
         tilingEngine.accordionFrontOverride = nil
+        if revealFirst { parkOutgoing() }
 
         // a tile whose app did not answer the walk kept its leaf and got no
         // frame: still in the hide corner on the workspace now showing
@@ -614,8 +643,15 @@ final class WorkspaceOrchestrator {
         // a slow switch holds the main thread, and with it a reveal retry
         // it scheduled; say where the time went
         let totalMS = Self.ms(since: switchStart)
+        // the phases as spans from the switch's start. a park that ends
+        // before the retile does leaves the screen bare in between
+        let at = { (date: Date) in Self.ms(between: switchStart, and: date) }
+        let phases = "park \(toHide.count) \(at(parkStart))-\(at(parkEnd))ms, "
+            + "retile \(at(tileStart))-\(at(tileEnd))ms"
         if totalMS > Self.slowSwitchMS {
-            hyprLog(.notice, .lifecycle, "switch: ws\(number) took \(totalMS)ms (walk \(walkMS)ms, retile \(tileMS)ms, focus and rest \(totalMS - walkMS - tileMS)ms)")
+            hyprLog(.notice, .lifecycle, "switch: ws\(number) took \(totalMS)ms (walk \(walkMS)ms, retile \(tileMS)ms, focus and rest \(totalMS - walkMS - tileMS)ms; \(phases))")
+        } else {
+            hyprLog(.debug, .lifecycle, "switch: ws\(number) took \(totalMS)ms (\(phases))")
         }
     }
 
@@ -655,7 +691,11 @@ final class WorkspaceOrchestrator {
     private var msSinceRetryStarted: Int { revealRetryStarted.map(Self.ms(since:)) ?? 0 }
 
     private static func ms(since start: Date) -> Int {
-        Int((Date().timeIntervalSince(start) * 1000).rounded())
+        ms(between: start, and: Date())
+    }
+
+    private static func ms(between start: Date, and end: Date) -> Int {
+        Int((end.timeIntervalSince(start) * 1000).rounded())
     }
 
     private func attemptReveal() {
@@ -734,6 +774,7 @@ final class WorkspaceOrchestrator {
         _ = tilingEngine.releaseHeldWindows(readable: read)
         let tileStart = Date()
         tileAllVisibleSpaces(walk)
+        let tileEnd = Date()
         let tileMS = Self.ms(since: tileStart)
         revealRetryPending.subtract(back)
         for id in back.sorted() {
@@ -1051,8 +1092,8 @@ final class WorkspaceOrchestrator {
 
         // when coming from disabled monitor, unfloat so it enters tiling on
         // target. a quick look preview, or an app in Never tile, stays
-        // floating wherever it goes.
-        let isNeverTile = focused.bundleID.map(excludedBundleIDs().contains) ?? false
+        // floating wherever it goes. so does a window a float rule covers.
+        let isNeverTile = floatRule(focused) != nil
         let willTile = ((onDisabledMonitor && !isNeverTile) || !isFloating) && !focused.isQuickLookPanel
 
         // target screen is the workspace's static home — same answer

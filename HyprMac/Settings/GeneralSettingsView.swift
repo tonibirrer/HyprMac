@@ -102,57 +102,27 @@ struct GeneralSettingsView: View {
         }
     }
 
-    // MARK: never tile
+    // MARK: float and tile rules
 
+    // one list for every rule: an app in Never tile, an app tile rule, and
+    // the rules for one kind of window, made from the menu bar or an action
     private var neverTilePanel: some View {
-        HyprPanel("Never tile",
-                  footer: "These apps always float and are never placed in the tiling layout.") {
-            if config.excludedBundleIDs.isEmpty {
-                HyprRow("No exclusions", icon: "circle.dashed",
-                        subtitle: "All windows tile by default", divider: false) { EmptyView() }
+        HyprPanel("Float and tile rules",
+                  footer: "A rule for one kind of window beats a rule for its app. Add window rules from the menu bar's Focused window section.") {
+            let rows = FloatingRuleRow.rows(excludedBundleIDs: config.excludedBundleIDs,
+                                            rules: config.floatingRules)
+            if rows.isEmpty {
+                HyprRow("No rules", icon: "circle.dashed",
+                        subtitle: "HyprMac decides what floats", divider: false) { EmptyView() }
             } else {
-                let sorted = Array(config.excludedBundleIDs).sorted()
-                ForEach(Array(sorted.enumerated()), id: \.element) { idx, bundleID in
-                    excludedRow(bundleID: bundleID, isLast: idx == sorted.count - 1)
+                ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
+                    FloatingRuleRowView(row: row, config: config, isLast: idx == rows.count - 1,
+                                        appName: appDisplayName(for: row.bundleID))
                 }
             }
-            HyprRow("Add app", icon: "plus", divider: false) {
+            HyprRow("Always float an app", icon: "plus", divider: false) {
                 Button("Choose…") { pickExcludedApp() }
                     .controlSize(.small)
-            }
-        }
-    }
-
-    private func excludedRow(bundleID: String, isLast: Bool) -> some View {
-        HStack(spacing: HyprSpacing.md) {
-            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
-                    .resizable()
-                    .frame(width: 22, height: 22)
-            } else {
-                Image(systemName: "app").font(.system(size: 16)).foregroundStyle(Color.hyprTextTertiary)
-            }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(appDisplayName(for: bundleID)).font(.hyprBody)
-                Text(bundleID).font(.hyprMonoXs).foregroundStyle(Color.hyprTextTertiary)
-            }
-            Spacer()
-            Button {
-                config.excludedBundleIDs.remove(bundleID)
-            } label: {
-                Image(systemName: "minus.circle.fill")
-                    .foregroundStyle(.red.opacity(0.75))
-            }
-            .buttonStyle(.borderless)
-        }
-        .padding(.horizontal, HyprSpacing.md)
-        .padding(.vertical, HyprSpacing.sm)
-        .overlay(alignment: .bottom) {
-            if !isLast {
-                Rectangle()
-                    .fill(Color.hyprSeparator)
-                    .frame(height: 0.5)
-                    .padding(.leading, HyprSpacing.md + 22 + HyprSpacing.md)
             }
         }
     }
@@ -286,7 +256,7 @@ struct GeneralSettingsView: View {
             }
 
             HyprRow("Menu bar", icon: "menubar.rectangle",
-                    subtitle: "Full shows every workspace in use. Compact shows the current workspace in a fixed space. Hidden removes the item; open HyprMac again from Spotlight or Finder to get back to Settings.") {
+                    subtitle: "Full shows every workspace in use. Compact shows only the current workspace: its number, or its name from Workspace names (one Latin letter or digit goes in the badge; SF Symbols has no badges for other characters). Hidden removes the item; open HyprMac again from Spotlight or Finder to get back to Settings.") {
                 Picker("", selection: $menuBarStyle) {
                     ForEach(MenuBarStyle.allCases) { style in
                         Text(style.displayName).tag(style)
@@ -365,10 +335,13 @@ struct GeneralSettingsView: View {
 
     // MARK: updates
 
-    /// Nix replaces the app itself, and the debug variant has no updater.
+    /// Nix or another manager replaces the app itself, so the switches give
+    /// way to one read-only line. The debug variant has no updater.
     @ViewBuilder private var updatesPanel: some View {
         #if !HYPRMAC_DEBUG_VARIANT
-        if let updates, !RuntimeVariant.updatesManagedByNix {
+        if RuntimeVariant.updatesManagedExternally {
+            ManagedUpdatesPanel(nixInstall: RuntimeVariant.updatesManagedByNix)
+        } else if let updates {
             UpdateSettingsPanel(updates: updates)
         }
         #endif
@@ -405,7 +378,7 @@ struct GeneralSettingsView: View {
 
             Button { config.resetToDefaults() } label: {
                 HyprRow("Reset all settings…",
-                        subtitle: "Restores keybinds, tiling, exclusions to defaults",
+                        subtitle: "Restores the Hypr key, keybinds, rules, workspace names, layout, appearance and monitor settings, and turns off external control. Keeps this Mac's Show in Dock, Menu bar, Launch at login, iCloud sync and Updates.",
                         divider: false) { EmptyView() }
                     .contentShape(Rectangle())
             }
@@ -426,7 +399,8 @@ struct GeneralSettingsView: View {
 
         if panel.runModal() == .OK, let url = panel.url,
            let bundle = Bundle(url: url), let id = bundle.bundleIdentifier {
-            config.excludedBundleIDs.insert(id)
+            // through the rule path, so an app tile rule for it goes
+            config.addAlwaysFloatApp(id)
         }
     }
 
@@ -443,6 +417,41 @@ struct GeneralSettingsView: View {
         let ids = panel.urls.compactMap { Bundle(url: $0)?.bundleIdentifier }
         let added = WindowRule.newRules(forBundleIDs: ids, existing: config.windowRules)
         if !added.isEmpty { config.windowRules.append(contentsOf: added) }
+    }
+}
+
+/// Updates when something outside HyprMac updates it: the menu row's
+/// wording, read-only, and for the defaults key the command that undoes it.
+struct ManagedUpdatesPanel: View {
+    let nixInstall: Bool
+
+    var body: some View {
+        let command = MenuBarPresentation.updaterBackOnCommand(nixInstall: nixInstall)
+        HyprPanel("Updates") {
+            HyprRow(MenuBarPresentation.managedUpdatesTitle(nixInstall: nixInstall),
+                    icon: "shippingbox",
+                    subtitle: MenuBarPresentation.managedUpdatesHint(nixInstall: nixInstall),
+                    divider: false) {
+                if let command {
+                    Button("Copy command") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(command, forType: .string)
+                    }
+                    .controlSize(.small)
+                }
+            }
+            if let command {
+                Text(command)
+                    .font(.hyprMonoXs)
+                    .foregroundStyle(Color.hyprTextSecondary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    // lines up with the row text, past the icon column
+                    .padding(.leading, HyprSpacing.md + 16 + HyprSpacing.md)
+                    .padding(.trailing, HyprSpacing.md)
+                    .padding(.bottom, HyprSpacing.sm + 2)
+            }
+        }
     }
 }
 

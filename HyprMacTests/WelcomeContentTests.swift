@@ -3,11 +3,11 @@ import XCTest
 import Carbon
 
 final class WelcomeContentTests: XCTestCase {
-    func testWhatsNewDescribesOnlyThe0260Changes() {
+    func testWhatsNewDescribesOnlyThe0271Changes() {
         let features = WhatsNewFeatures.current
 
-        XCTAssertEqual(features.map(\.title), ["Caps Lock While Paused", "Double-Tap Hypr for Caps Lock", "Menu Bar: Full, Compact or Hidden", "Smoother Updates", "Native Tabs Stay Put", "Circles Mark Floating Windows", "Nix Flake and Home Manager", "Steadier Focus"])
-        XCTAssertEqual(features.compactMap(\.credit), ["md2perpe", "xiphos991", "emilnymann"])
+        XCTAssertEqual(features.map(\.title), ["Caps Lock After Sleep", "Full Screen Sticks", "Outlines Follow Floaters", "Shake on Refused Layout Keys", "No Wallpaper Flash"])
+        XCTAssertEqual(features.compactMap(\.credit), ["omeraloni", "rangelkoli", "dex157", "emilnymann"])
         XCTAssertEqual(WelcomeContent.productURL.absoluteString, "https://hyprmac.app/")
     }
 

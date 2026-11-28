@@ -22,11 +22,61 @@ struct MenuBarView: View {
         VStack(alignment: .leading, spacing: HyprSpacing.md) {
             header
             workspacePanel
+            focusedWindowPanel
             actions
         }
         .padding(HyprSpacing.md)
         .frame(width: 320)
         .background(Color.hyprBackground)
+        // hover focus pauses while this panel is open (OwnPanelTracker)
+        .background(HostingWindowReader { OwnPanelTracker.shared.track($0) })
+        .onAppear { appDelegate.windowManager?.refreshFocusedWindowRuleInfo() }
+    }
+
+    // MARK: focused window
+
+    /// The window that had focus when the menu opened, and its rules. The
+    /// rows act on that window, whatever hover does while the menu is up.
+    /// Settings lists every rule.
+    @ViewBuilder
+    private var focusedWindowPanel: some View {
+        if config.enabled, let info = menuBarState.focusedWindowRule {
+            HyprPanel("Focused window: \(info.appName)") {
+                VStack(spacing: 1) {
+                    Text(info.currentRule ?? "No rule: HyprMac decides")
+                        .font(.hyprMonoXs)
+                        .foregroundStyle(Color.hyprTextTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, HyprSpacing.md)
+                        .padding(.vertical, HyprSpacing.xs)
+                    MenuBarRow("Edit rule for this window…", icon: "slider.horizontal.3") {
+                        appDelegate.windowManager?.showWindowRules(for: info.windowID)
+                    } trailing: {
+                        if let binding = config.keybinds.first(where: { $0.action == .showWindowRules }) {
+                            KeybadgeView(bind: binding, fontSize: 11)
+                        }
+                    }
+                    if !info.appFloats {
+                        MenuBarRow("Always float all \(info.appName) windows", icon: "rectangle.on.rectangle") {
+                            appDelegate.windowManager?.floatingRuleCommands.setAppRule(info.windowID, action: .float)
+                        }
+                    }
+                    if !info.appTiles {
+                        MenuBarRow("Always tile all \(info.appName) windows", icon: "rectangle.split.2x1") {
+                            appDelegate.windowManager?.floatingRuleCommands.setAppRule(info.windowID, action: .tile)
+                        }
+                    }
+                    if info.currentRule != nil {
+                        MenuBarRow("Forget rule for this window", icon: "xmark.circle") {
+                            appDelegate.windowManager?.floatingRuleCommands.forget(info.windowID)
+                        }
+                    }
+                }
+                .padding(.vertical, HyprSpacing.xs)
+            }
+        }
     }
 
     // MARK: header
@@ -146,8 +196,9 @@ struct MenuBarView: View {
                 }
             }
             #if !HYPRMAC_DEBUG_VARIANT
-            if RuntimeVariant.updatesManagedByNix {
-                MenuBarRow("Updates are managed by Nix", icon: "shippingbox", action: {}) {
+            if RuntimeVariant.updatesManagedExternally {
+                MenuBarRow(MenuBarPresentation.managedUpdatesTitle(nixInstall: RuntimeVariant.updatesManagedByNix),
+                           icon: "shippingbox", action: {}) {
                     versionLabel
                 }
                 .disabled(true)
@@ -223,7 +274,10 @@ private struct MenuBarRow<Trailing: View>: View {
                 Text(label)
                     .font(accent ? .hyprBody.weight(.semibold) : .hyprBody)
                     .foregroundStyle(destructive ? Color.red.opacity(0.95) : Color.hyprTextPrimary)
-                    .lineLimit(1)
+                    // two lines, then an ellipsis: app names can be long
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
                     .layoutPriority(1)
                 Spacer()
                 trailing()
@@ -271,12 +325,15 @@ class MenuBarState: ObservableObject {
     @Published var monitors: [MenuBarMonitorSnapshot] = []
     /// The compact style's one badge: the focused workspace, else the one
     /// on the cursor's screen. nil with no screens.
-    @Published var compactSymbol: String?
+    @Published var compactWorkspace: MenuBarCompactWorkspace?
     @Published var hasData = false
     /// Number of windows in the scratchpad (0 = hide the tray glyph).
     @Published var scratchpadCount = 0
     /// Whether the scratchpad layer is currently summoned (filled tray).
     @Published var scratchpadVisible = false
+    /// The focused window's rule state, read when the menu opens. nil hides
+    /// the section.
+    @Published var focusedWindowRule: FocusedWindowRuleInfo?
 }
 
 struct MenuBarMonitorSnapshot: Equatable, Identifiable {
@@ -301,6 +358,21 @@ struct MenuBarWorkspaceBadge: Equatable, Identifiable {
     let isActive: Bool
     let isOccupied: Bool
     let hasFloatingWindows: Bool
+}
+
+/// The workspace the Compact style shows, and what its badge marks.
+struct MenuBarCompactWorkspace: Equatable {
+    let id: Int
+    let hasFloatingWindows: Bool
+    let isMaximized: Bool
+}
+
+/// What the Compact style draws: a badge with the workspace's number, or
+/// with its name when that is one Latin letter or digit; else the name as text,
+/// beside the fullscreen icon while the workspace has a maximized window.
+enum MenuBarCompactLabel: Equatable {
+    case name(String, fullscreen: Bool)
+    case symbol(String)
 }
 
 /// What the menu bar item shows. Per Mac, kept in UserDefaults.
@@ -389,6 +461,25 @@ enum MenuBarPresentation {
         }
     }
 
+    /// The disabled menu row shown instead of the update row when
+    /// something outside HyprMac updates it.
+    static func managedUpdatesTitle(nixInstall: Bool) -> String {
+        nixInstall ? "Updates are managed by Nix" : "Updates are managed by your package manager"
+    }
+
+    /// The line under that title in Settings → General → Updates.
+    static func managedUpdatesHint(nixInstall: Bool) -> String {
+        nixInstall
+            ? "Update HyprMac through Nix."
+            : "To turn the in-app updater back on, run this in Terminal, then quit and reopen HyprMac."
+    }
+
+    /// The command that clears the defaults key. nil for a Nix install,
+    /// where the key doesn't decide anything.
+    static func updaterBackOnCommand(nixInstall: Bool) -> String? {
+        nixInstall ? nil : "defaults delete com.zachgray.HyprMac \(RuntimeVariant.updatesManagedExternallyKey)"
+    }
+
     /// Tooltip for the menu bar item's update dot.
     static func updateHelp(for notice: UpdateNotice) -> String {
         switch notice {
@@ -401,9 +492,26 @@ enum MenuBarPresentation {
         hasData && (!labelText.isEmpty || scratchpadCount > 0)
     }
 
-    // square, circle with floaters, filled when maximized
-    static func compactSymbolName(workspace: Int, floating: Bool, maximized: Bool) -> String {
-        "\(workspace).\(floating ? "circle" : "square")\(maximized ? ".fill" : "")"
+    /// The symbol glyph for a one-character name: a Latin (ASCII) letter or
+    /// a digit, lowercased as symbol names are (`w.square` draws a capital W).
+    /// nil for any other name: SF Symbols has letter badges only for a–z.
+    static func badgeGlyph(_ name: String) -> String? {
+        guard name.count == 1, let char = name.first, char.isASCII,
+              char.isLetter || char.isNumber else { return nil }
+        return name.lowercased()
+    }
+
+    // no name keeps the number; a Latin letter or a digit takes its place in
+    // the badge; any other name is text, in full. A blank name counts as
+    // none, as everywhere else.
+    static func compactLabel(_ workspace: MenuBarCompactWorkspace, names: [String: String]) -> MenuBarCompactLabel {
+        let name = UserConfig.workspaceDisplayName(workspace.id, names: names, fallback: "")
+        guard let glyph = name.isEmpty ? String(workspace.id) : badgeGlyph(name) else {
+            return .name(name, fullscreen: workspace.isMaximized)
+        }
+        // square, circle with floaters, filled when maximized
+        let shape = workspace.hasFloatingWindows ? "circle" : "square"
+        return .symbol("\(glyph).\(shape)\(workspace.isMaximized ? ".fill" : "")")
     }
 
     // 17 pt medium is about the size of the icons next to it
@@ -424,6 +532,23 @@ enum MenuBarPresentation {
         }
         canvas.isTemplate = true
         return canvas
+    }
+}
+
+/// The fullscreen icon, then the text, for the Full glyphs and a Compact
+/// name; the HStack around it spaces them.
+struct MenuBarLabelText: View {
+    let fullscreen: Bool
+    let text: String
+
+    var body: some View {
+        if fullscreen {
+            Image(systemName: "arrow.up.left.and.arrow.down.right")
+        }
+        if !text.isEmpty {
+            Text(text)
+                .font(.system(size: 12, weight: .regular))
+        }
     }
 }
 
@@ -448,12 +573,19 @@ struct WorkspaceIndicatorLabel: View {
     }
 
     @ViewBuilder private var content: some View {
-        if style == .compact, state.hasData, let symbol = state.compactSymbol {
+        if style == .compact, state.hasData, let workspace = state.compactWorkspace {
             Group {
-                if let image = MenuBarPresentation.compactImage(symbol: symbol) {
-                    Image(nsImage: image)
-                } else {
-                    Image(systemName: symbol)
+                switch MenuBarPresentation.compactLabel(workspace, names: config.workspaceNames) {
+                case .name(let name, let fullscreen):
+                    HStack(spacing: 5) {
+                        MenuBarLabelText(fullscreen: fullscreen, text: name)
+                    }
+                case .symbol(let symbol):
+                    if let image = MenuBarPresentation.compactImage(symbol: symbol) {
+                        Image(nsImage: image)
+                    } else {
+                        Image(systemName: symbol)
+                    }
                 }
             }
             .help(MenuBarPresentation.monitorSummary(state.monitors, names: config.workspaceNames))
@@ -462,12 +594,9 @@ struct WorkspaceIndicatorLabel: View {
             labelText: state.labelText,
             scratchpadCount: state.scratchpadCount) {
             HStack(spacing: 5) {
-                if state.isFullscreen {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                } else if !state.labelText.isEmpty {
-                    Text(state.labelText)
-                        .font(.system(size: 12, weight: .regular))
-                }
+                // the icon stands in for the glyphs
+                MenuBarLabelText(fullscreen: state.isFullscreen,
+                                 text: state.isFullscreen ? "" : state.labelText)
                 if state.scratchpadCount > 0 {
                     Image(systemName: state.scratchpadVisible ? "tray.fill" : "tray")
                     if state.scratchpadCount > 1 {

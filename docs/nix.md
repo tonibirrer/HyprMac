@@ -20,7 +20,8 @@ programs.hyprmac = {
   launchd.enable = true;               # start at login; off by default
   extraPackages = [ pkgs.sketchybar ]; # PATH for runCommand and the status hook
   showDockIcon = false;                # null leaves these preferences alone
-  showMenuBarIcon = true;
+  menuBarStyle = "compact";            # "full", "compact" or "hidden"
+  # updatesManagedExternally = true;   # only for a copy Nix didn't install
 
   # becomes ~/Library/Application Support/HyprMac/config.json
   settings = {
@@ -43,11 +44,37 @@ programs.hyprmac = {
 };
 ```
 
+Never tile is `settings.excludedBundleIDs`, as before. App tile rules and rules
+for one kind of window go in `settings.floatingRules`:
+
+```nix
+settings.floatingRules = [
+  { bundleID = "us.zoom.xos"; action = "float"; match.titleIs = "Zoom Meeting"; }
+  { bundleID = "com.microsoft.teams2"; action = "float"; match.titleContains = "Meeting"; }
+];
+```
+
+Leave `match` out for a rule that covers the whole app. `match = null` stops
+the switch with an error: the module strips nulls before it writes JSON, so the
+rule would otherwise cover the whole app.
+
+A rule added from the menu bar or the Hypr+I overlay on a read-only config
+applies until the next reload, like any Settings change. Copy it into
+`settings` to keep it. A switch that changes the rules reaches new windows,
+Hypr+T and Retile All; it doesn't move windows already open. The Hypr+I bind
+is added at load when your `keybinds` leave that chord free.
+
 `settings` and `monitorSettings` are attribute sets written as JSON. See
-[Keybinds and actions](keybinds-and-actions.md) for every key. The module adds
+[Config key reference](keybinds-and-actions.md#config-key-reference) for every key. The module adds
 `version = 2`, `keybinds = [ ]`, `gapSize = 8`, `outerPadding = 8` and
 `enabled = true` for any you leave out. Set `settings.version` to override the
 schema version. Missing built-in keybinds are added at load, as for any config.
+
+`showDockIcon`, `menuBarStyle` and `updatesManagedExternally` are per-Mac
+preferences, not config keys. Nix sets them on every switch, so a change in
+Settings lasts until the next one. `showMenuBarIcon` is deprecated: HyprMac reads it only once, on its first
+launch. The module now writes it as `menuBarStyle`, `true` as `"full"` and
+`false` as `"hidden"`, and warns. Use `menuBarStyle` instead.
 
 In `workspaceMonitorsPerDisplaySet`, `displays` lists every connected display
 by the name Settings shows, disabled ones too. That entry applies only when
@@ -86,7 +113,10 @@ can still save it. A non-empty one becomes a read-only link into `/nix/store`:
 - HyprMac reloads both files within about two seconds of a switch. No restart.
 - The iCloud sync switch stays off.
 - In-app updates are off when HyprMac runs from the store, "Nix Apps" or
-  "Home Manager Apps". Update through Nix.
+  "Home Manager Apps". Update through Nix. A copy elsewhere, for example one
+  from Homebrew with `package = null`, can turn them off with
+  `updatesManagedExternally = true` (the `HyprMacUpdatesManagedExternally`
+  preference). Quit and reopen HyprMac after the switch.
 
 ## An existing config file
 

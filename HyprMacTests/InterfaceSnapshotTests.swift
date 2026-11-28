@@ -58,6 +58,12 @@ final class InterfaceSnapshotTests: XCTestCase {
         try render("keys-leftcommand-dark", tab(KeybindsSettingsView()))
     }
 
+    // the Updates panel when Nix or the defaults key manages updates
+    func testRenderManagedUpdatesPanel() throws {
+        try render("updates-managed-package-manager-dark", tab(ManagedUpdatesPanel(nixInstall: false)))
+        try render("updates-managed-nix-dark", tab(ManagedUpdatesPanel(nixInstall: true)))
+    }
+
     func testRenderTourGateAndMenu() throws {
         UserConfig.shared.hyprKey = .capsLock
         try render("tour-hypr-key-dark", TourView(mode: .firstRun, onDismiss: {}),
@@ -66,6 +72,8 @@ final class InterfaceSnapshotTests: XCTestCase {
                    size: CGSize(width: 520, height: 440), dark: false)
         try render("whats-new-dark", TourView(mode: .whatsNew, onDismiss: {}),
                    size: CGSize(width: 520, height: 440))
+        try render("whats-new-light", TourView(mode: .whatsNew, onDismiss: {}),
+                   size: CGSize(width: 520, height: 440), dark: false)
         // the floating bullet and the workspace strip legend
         try render("tour-windows-dark", TourView(mode: .firstRun, startPage: 1, onDismiss: {}),
                    size: CGSize(width: 520, height: 440))
@@ -143,6 +151,40 @@ final class InterfaceSnapshotTests: XCTestCase {
         for dark in [true, false] {
             try render("keybind-overlay-scrolled-\(dark ? "dark" : "light")", overlay(""),
                        size: CGSize(width: width + 128, height: 0), dark: dark, scrollTo: midRow)
+        }
+    }
+
+    func testRenderWindowRulesOverlay() throws {
+        let icon = NSWorkspace.shared.icon(forFile: "/System/Applications/FaceTime.app")
+        func card(_ info: FocusedWindowRuleInfo, _ select: WindowRulesOverlayModel.Row? = nil,
+                  click: WindowRulesOverlayModel.Row? = nil,
+                  text: String? = nil, contains: Bool = false) -> some View {
+            let model = WindowRulesOverlayModel(target: info)
+            if let select { model.selection = select }
+            if let click { _ = model.click(click) }
+            if let text { model.text = text }
+            model.contains = contains
+            return WindowRulesOverlayView(model: model, icon: icon) { _ in }
+                .padding(48)
+                .background(wallpaper)
+        }
+        let teams = FocusedWindowRuleInfo(
+            windowID: 1, appName: "Microsoft Teams", bundleID: "com.microsoft.teams2",
+            title: "Chat | Weekly sync with design", currentRule: nil,
+            appFloats: false, appTiles: false, isFloating: false)
+        let faceTime = FocusedWindowRuleInfo(
+            windowID: 2, appName: "FaceTime", bundleID: "com.apple.FaceTime", title: "FaceTime",
+            currentRule: "Never tile: all windows", appFloats: true, appTiles: false, isFloating: true)
+        let width = WindowRulesOverlayView.width + 96
+        for dark in [true, false] {
+            let mode = dark ? "dark" : "light"
+            try render("rules-overlay-\(mode)", card(teams), width: width, dark: dark)
+            try render("rules-overlay-title-\(mode)", card(teams, .floatTitle, text: "Chat |", contains: true),
+                       width: width, dark: dark)
+            try render("rules-overlay-rule-\(mode)", card(faceTime), width: width, dark: dark)
+            // a mouse click on a title row opens the editor with the full title
+            try render("rules-overlay-title-click-\(mode)", card(teams, click: .floatTitle),
+                       width: width, dark: dark)
         }
     }
 

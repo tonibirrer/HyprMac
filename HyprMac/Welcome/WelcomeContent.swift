@@ -26,48 +26,34 @@ enum WhatsNewFeatures {
     // update this before each release — see docs/release.md
     static let current: [WhatsNewFeature] = [
         WhatsNewFeature(
-            icon: "capslock",
-            title: "Caps Lock While Paused",
-            description: "With Caps Lock as the Hypr key, it works as a normal Caps Lock while HyprMac is paused. Resume from the menu bar.",
-            credit: "md2perpe"
+            icon: "keyboard",
+            title: "Caps Lock After Sleep",
+            description: "Caps Lock works as the Hypr key again after a wake, and on keyboards you plug in.",
+            credit: "omeraloni"
         ),
         WhatsNewFeature(
-            icon: "hand.tap",
-            title: "Double-Tap Hypr for Caps Lock",
-            description: "A new option in Settings → Keys: tap the Hypr key twice quickly to turn Caps Lock on or off."
-        ),
-        WhatsNewFeature(
-            icon: "menubar.rectangle",
-            title: "Menu Bar: Full, Compact or Hidden",
-            description: "Pick a menu bar style in Settings → General. Compact is one badge for the focused workspace."
-        ),
-        WhatsNewFeature(
-            icon: "arrow.down.circle",
-            title: "Smoother Updates",
-            description: "The update window comes to the front. Updates install after 5 minutes idle, and your windows and workspaces come back after the relaunch."
+            icon: "arrow.up.left.and.arrow.down.right",
+            title: "Full Screen Sticks",
+            description: "Native full screen holds the first time, and HyprMac leaves full-screen windows alone.",
+            credit: "rangelkoli"
         ),
         WhatsNewFeature(
             icon: "macwindow.on.rectangle",
-            title: "Native Tabs Stay Put",
-            description: "Switching native tabs in Terminal and other apps no longer retiles the workspace or swaps tiles.",
-            credit: "xiphos991"
-        ),
-        WhatsNewFeature(
-            icon: "circle",
-            title: "Circles Mark Floating Windows",
-            description: "Floating windows show as circles instead of diamonds in the menu bar, the keybind list and Settings.",
+            title: "Outlines Follow Floaters",
+            description: "A floating window's outline stays on it as it moves. A refused Hypr+T puts it back where it was.",
             tint: .magenta
         ),
         WhatsNewFeature(
-            icon: "shippingbox",
-            title: "Nix Flake and Home Manager",
-            description: "HyprMac ships a flake and a Home Manager module that package the signed release.",
-            credit: "emilnymann"
+            icon: "rectangle.split.2x1",
+            title: "Shake on Refused Layout Keys",
+            description: "When togglesplit, a resize or a swap can't fit a window, that window shakes.",
+            credit: "dex157"
         ),
         WhatsNewFeature(
-            icon: "scope",
-            title: "Steadier Focus",
-            description: "Focus no longer bounces between two apps, and an app that re-creates its window no longer blocks focus or drags."
+            icon: "photo",
+            title: "No Wallpaper Flash",
+            description: "Switching between workspaces with windows no longer flashes the desktop.",
+            credit: "emilnymann"
         ),
     ]
 }

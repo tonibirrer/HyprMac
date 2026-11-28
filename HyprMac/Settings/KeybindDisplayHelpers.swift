@@ -100,6 +100,8 @@ extension Keybind {
             return "square.and.arrow.up"
         case .retileAll:
             return "rectangle.3.group"
+        case .showWindowRules:
+            return "slider.horizontal.3"
         }
     }
 
@@ -143,6 +145,7 @@ extension Keybind {
         case .saveLayout:                   return "Save Layout"
         case .restoreLayout:                return "Restore Layout"
         case .retileAll:                    return "Retile All Spaces"
+        case .showWindowRules:              return "Show Window Rules"
         }
     }
 

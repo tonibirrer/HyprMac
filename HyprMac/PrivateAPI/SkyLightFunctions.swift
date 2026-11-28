@@ -34,6 +34,13 @@ struct DeclaredSizeLimits: Equatable {
         String(format: "%gx%g", Double(size.width), Double(size.height))
     }
 
+    /// Nothing declared yet: a failed read, or no minimum on either axis.
+    /// A brand-new window often reads this way for a while.
+    static func isEmpty(_ limits: DeclaredSizeLimits?) -> Bool {
+        guard let limits else { return true }
+        return limits.min.width <= 1 && limits.min.height <= 1
+    }
+
     /// How a declared minimum compares with the one the app enforced.
     enum Verdict: String {
         case match, declaredLow, declaredHigh, undeclared, unreadable
@@ -115,5 +122,126 @@ private struct SkyLightConstraintCalls {
         }
         return SkyLightConstraintCalls(mainConnectionID: main, queryWindows: query, copyWindows: copy,
                                        advance: advance, getConstraints: constraints)
+    }()
+}
+
+/// Where a window that left the screen is, by the window server's Spaces.
+/// An app's AX window list holds only the windows on the current Space, so a
+/// window on a Space its display does not show reads as closed to AX.
+enum OffSpaceStanding: Equatable {
+    /// its display shows a native full-screen Space (or Split View)
+    case behindFullScreen
+    /// its display shows another desktop Space
+    case onOtherDesktop
+}
+
+/// The window server's answer for some missing windows.
+struct SpaceAnswers: Equatable {
+    /// the ones on a Space their display does not show
+    var offSpace: [CGWindowID: OffSpaceStanding] = [:]
+    /// every id the window server answered for, wherever it is. One it did
+    /// not answer for is left to AX alone, as before Spaces were asked
+    var answered: Set<CGWindowID> = []
+}
+
+enum WindowSpaces {
+    /// One display's Spaces: the current one, its type, and every Space it has.
+    struct Display: Equatable {
+        let current: UInt64
+        let currentIsFullScreen: Bool
+        let spaces: Set<UInt64>
+    }
+
+    /// SkyLight's type for a native full-screen Space.
+    static let fullScreenSpaceType = 4
+
+    /// Where a window on `windowSpaces` stands. nil when it is on a current
+    /// Space, on none (ordered out, closed) or on one no display has.
+    static func standing(windowSpaces: [UInt64], displays: [Display]) -> OffSpaceStanding? {
+        guard !windowSpaces.isEmpty else { return nil }
+        let current = Set(displays.map(\.current))
+        guard current.isDisjoint(with: windowSpaces) else { return nil }
+        guard let display = displays.first(where: { !$0.spaces.isDisjoint(with: windowSpaces) }) else { return nil }
+        return display.currentIsFullScreen ? .behindFullScreen : .onOtherDesktop
+    }
+
+    /// Where each of `ids` is: off-Space, or answered and not. One
+    /// window-server question per id, plus one for the displays. A failed
+    /// question answers nothing.
+    static func answers(_ ids: Set<CGWindowID>) -> SpaceAnswers {
+        guard !ids.isEmpty, let calls = SkyLightSpaceCalls.shared else { return SpaceAnswers() }
+        let cid = calls.mainConnectionID()
+        guard let raw = calls.copyManagedDisplaySpaces(cid)?.takeRetainedValue() as? [[String: Any]]
+        else { return SpaceAnswers() }
+        let displays = raw.compactMap(display(from:))
+        // every display must read, or a current Space could be missed
+        guard !displays.isEmpty, displays.count == raw.count else { return SpaceAnswers() }
+        var result = SpaceAnswers()
+        for id in ids {
+            let list = [NSNumber(value: id)] as CFArray
+            // 0x7: every Space the window is on, current or not
+            guard let spaces = calls.copySpacesForWindows(cid, 0x7, list)?.takeRetainedValue() as? [NSNumber]
+            else { continue }
+            result.answered.insert(id)
+            if let standing = standing(windowSpaces: spaces.map(\.uint64Value), displays: displays) {
+                result.offSpace[id] = standing
+            }
+        }
+        return result
+    }
+
+    /// Which of `ids` are on a native full-screen Space a display shows now.
+    /// One window-server question for the displays, and one per id only
+    /// while such a Space is shown. A failed question answers none.
+    static func onShownFullScreenSpace(_ ids: Set<CGWindowID>) -> Set<CGWindowID> {
+        guard !ids.isEmpty, let calls = SkyLightSpaceCalls.shared else { return [] }
+        let cid = calls.mainConnectionID()
+        guard let raw = calls.copyManagedDisplaySpaces(cid)?.takeRetainedValue() as? [[String: Any]]
+        else { return [] }
+        let shown = Set(raw.compactMap(display(from:)).filter(\.currentIsFullScreen).map(\.current))
+        guard !shown.isEmpty else { return [] }
+        return ids.filter { id in
+            let list = [NSNumber(value: id)] as CFArray
+            guard let spaces = calls.copySpacesForWindows(cid, 0x7, list)?.takeRetainedValue() as? [NSNumber]
+            else { return false }
+            return !shown.isDisjoint(with: spaces.map(\.uint64Value))
+        }
+    }
+
+    private static func display(from entry: [String: Any]) -> Display? {
+        guard let current = entry["Current Space"] as? [String: Any],
+              let currentID = (current["ManagedSpaceID"] as? NSNumber)?.uint64Value else { return nil }
+        let spaces = (entry["Spaces"] as? [[String: Any]] ?? [])
+            .compactMap { ($0["ManagedSpaceID"] as? NSNumber)?.uint64Value }
+        let type = (current["type"] as? NSNumber)?.intValue
+        return Display(current: currentID, currentIsFullScreen: type == fullScreenSpaceType,
+                       spaces: Set(spaces).union([currentID]))
+    }
+}
+
+private struct SkyLightSpaceCalls {
+    typealias MainConnectionID = @convention(c) () -> Int32
+    // both return a +1 reference
+    typealias CopyManagedDisplaySpaces = @convention(c) (Int32) -> Unmanaged<CFArray>?
+    typealias CopySpacesForWindows = @convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?
+
+    let mainConnectionID: MainConnectionID
+    let copyManagedDisplaySpaces: CopyManagedDisplaySpaces
+    let copySpacesForWindows: CopySpacesForWindows
+
+    static let shared: SkyLightSpaceCalls? = {
+        // RTLD_DEFAULT: SkyLight is already linked
+        let handle = UnsafeMutableRawPointer(bitPattern: -2)
+        func symbol<T>(_ name: String, as _: T.Type) -> T? {
+            dlsym(handle, name).map { unsafeBitCast($0, to: T.self) }
+        }
+        guard let main = symbol("SLSMainConnectionID", as: MainConnectionID.self),
+              let displays = symbol("SLSCopyManagedDisplaySpaces", as: CopyManagedDisplaySpaces.self),
+              let spaces = symbol("SLSCopySpacesForWindows", as: CopySpacesForWindows.self) else {
+            hyprLog(.notice, .discovery, "window spaces: SkyLight Space calls unavailable")
+            return nil
+        }
+        return SkyLightSpaceCalls(mainConnectionID: main, copyManagedDisplaySpaces: displays,
+                                  copySpacesForWindows: spaces)
     }()
 }

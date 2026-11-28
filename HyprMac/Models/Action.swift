@@ -80,6 +80,10 @@ enum Action: Equatable {
     /// menu bar's "Retile all spaces". Also moves pinned apps' windows
     /// back onto their pinned workspaces.
     case retileAll
+    /// The window rules overlay for the focused window: float or tile it
+    /// once, always for its app or for windows with a title like its own,
+    /// or forget the rule that covers it.
+    case showWindowRules
 }
 
 // MARK: - Codable
@@ -128,6 +132,7 @@ extension Action: Codable {
         case saveLayout
         case restoreLayout
         case retileAll
+        case showWindowRules
     }
 
     /// Accepted-but-not-emitted aliases. Lets a hand-edited config
@@ -207,6 +212,7 @@ extension Action: Codable {
         case .saveLayout:    self = .saveLayout
         case .restoreLayout: self = .restoreLayout
         case .retileAll:     self = .retileAll
+        case .showWindowRules: self = .showWindowRules
         }
     }
 
@@ -290,6 +296,8 @@ extension Action: Codable {
             _ = c.nestedContainer(keyedBy: PayloadKey.self, forKey: .restoreLayout)
         case .retileAll:
             _ = c.nestedContainer(keyedBy: PayloadKey.self, forKey: .retileAll)
+        case .showWindowRules:
+            _ = c.nestedContainer(keyedBy: PayloadKey.self, forKey: .showWindowRules)
         }
     }
 }

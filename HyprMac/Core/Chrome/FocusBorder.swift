@@ -131,6 +131,8 @@ class FocusBorder {
     private var floatingPanels: [CGWindowID: BorderPanel] = [:]
     private var settleWork: DispatchWorkItem?
     private var shakeTimer: DispatchSourceTimer?
+    // the red panel's resting x; the shake steps around it
+    private var shakeBaseX: CGFloat = 0
     private var state: State = .hidden
     // pill shown centered in the error panel explaining a rejection.
     private var messageBanner: NSView?
@@ -546,6 +548,57 @@ class FocusBorder {
         }
     }
 
+    /// Order out `windowID`'s floater panel now, with no fade. A fade
+    /// runs only once the main thread is free; before a layout pass that
+    /// blocks it, the outline would sit on the old spot for the whole pass.
+    func dropFloatingBorder(for windowID: CGWindowID) {
+        mainThreadOnly()
+        guard let border = floatingPanels.removeValue(forKey: windowID) else { return }
+        floaterFrames.removeValue(forKey: windowID)
+        border.panel.orderOut(nil)
+    }
+
+    /// Move `windowID`'s outline to `frame` (CG), geometry only, when the
+    /// window moved: the window list's frame after the app said so. Its
+    /// occlusion mask was cut for the old frame, so it goes until the settle
+    /// refresh cuts a new one. A dragged floater keeps the newer frame for
+    /// the drag too.
+    func followFloater(_ windowID: CGWindowID, to frame: CGRect) {
+        mainThreadOnly()
+        guard let border = floatingPanels[windowID], floaterFrames[windowID] != frame else { return }
+        if floaterDrag?.id == windowID { floaterDrag = (windowID, frame) }
+        floaterFrames[windowID] = frame
+        border.panel.setFrame(panelRect(for: frame, expansion: Self.floaterPanelExpansion), display: false)
+        positionFloaterViews(border)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        border.glowView.layer?.mask = nil
+        CATransaction.commit()
+    }
+
+    /// The window the red flash marks, nil when no flash is up.
+    var errorFeedbackTarget: CGWindowID? { errorFeedback.isActive ? errorFeedbackWindowID : nil }
+
+    /// Move the red flash with its window, which can still be moving or
+    /// resizing into the frame a rollback wrote. The shake keeps going around
+    /// the new spot.
+    func followErrorFlash(_ windowID: CGWindowID, to frame: CGRect) {
+        mainThreadOnly()
+        guard errorFeedbackTarget == windowID, let p = panel, trackedWindowFrame != frame else { return }
+        trackedWindowFrame = frame
+        var nsRect = panelRect(for: frame, expansion: Tuning.errorBorderWidth / 2)
+        let shakeOffset = p.frame.origin.x - shakeBaseX
+        shakeBaseX = nsRect.origin.x
+        if shakeTimer != nil { nsRect.origin.x += shakeOffset }
+        p.setFrame(nsRect, display: false)
+        positionGlowView(in: p)
+    }
+
+    /// Where `windowID`'s floater outline sits now (CG), nil without one.
+    func floaterOutlineFrame(_ windowID: CGWindowID) -> CGRect? {
+        floatingPanels[windowID] == nil ? nil : floaterFrames[windowID]
+    }
+
     /// Transition the focused-window panel from `active` (filled) to
     /// `settled` (outline only). Called automatically by the timer
     /// scheduled in `show`; safe to call manually as well.
@@ -569,12 +622,10 @@ class FocusBorder {
     /// Detaches `panel` and `glowView` synchronously — the captured
     /// reference keeps the old panel alive through the animation, while
     /// the next `show` builds a fresh panel rather than reusing the one
-    /// that is mid-fade. Cancels any pending settle or shake work.
-    ///
-    /// - Parameter animated: `false` orders the panel out at once. Used
-    ///   when the bordered window is about to leave the screen (workspace
-    ///   switch) — a fade would play over the windows arriving underneath.
-    func hide(animated: Bool = true) {
+    /// that is mid-fade. Cancels any pending settle or shake work. Without
+    /// `fade` the panel goes at once, for a pass about to block the main
+    /// thread, where a fade would only start once the pass ends.
+    func hide(fade: Bool = true) {
         mainThreadOnly()
         if errorFeedback.isActive {
             hyprLog(.notice, .border, "error feedback cancel: wid=\(errorFeedbackWindowID ?? 0)")
@@ -598,11 +649,8 @@ class FocusBorder {
         panel = nil
         glowView = nil
 
-        if animated {
-            fadeOutAndOrderOut(p, layer: glowLayer, duration: fadeDurationSec)
-        } else {
-            p.orderOut(nil)
-        }
+        guard fade else { p.orderOut(nil); return }
+        fadeOutAndOrderOut(p, layer: glowLayer, duration: fadeDurationSec)
     }
 
     /// Hide persistent focus chrome without interrupting one-shot rejection
@@ -689,7 +737,7 @@ class FocusBorder {
 
         // shake only the overlay; moving the AX window would invalidate the
         // verified frame that the rejected transaction just restored.
-        let panelBaseX = nsRect.origin.x
+        shakeBaseX = nsRect.origin.x
         restoreShakenWindow = { [weak self] in self?.onShakeRestore() }
         let offsets = Tuning.shakeOffsets
         let stepDuration = Tuning.shakeStepDurationSec
@@ -704,7 +752,7 @@ class FocusBorder {
             if step < offsets.count {
                 let offset = offsets[step]
                 var frame = p.frame
-                frame.origin.x = panelBaseX + offset
+                frame.origin.x = self.shakeBaseX + offset
                 p.setFrame(frame, display: false)
                 step += 1
             } else {

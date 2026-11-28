@@ -429,6 +429,53 @@ final class WindowRuleTests: XCTestCase {
         XCTAssertEqual(h.parks, 1)
     }
 
+    // a floater in native full screen is hidden with its workspace: not
+    // parked, no saved frame. it leaves full screen while the workspace is
+    // still hidden, macOS puts it back on the desktop, and the park repair
+    // parks it. the reveal needs a frame to bring it back from the corner
+    func testAFloaterThatLeavesFullScreenOnAHiddenWorkspaceComesBackOnReveal() {
+        let h = ReopenHarness(rules: [], visibleWorkspace: 4)
+        let w = h.framedWindow(90, bundleID: "com.apple.TextEdit")
+        h.cache.floatingWindowIDs.insert(90)
+        h.workspaces.assignWindow(90, toWorkspace: 1)
+
+        // 1. hidden in full screen: nothing saved, nothing parked
+        h.workspaces.isInNativeFullScreen = { $0.windowID == 90 }
+        h.workspaces.saveFloatingFrame(w)
+        h.workspaces.hideInCorner(w, on: h.screen)
+        XCTAssertNil(h.workspaces.savedFloatingFrame(for: 90))
+        XCTAssertEqual(h.parks, 0)
+
+        // 2. out of full screen, back on screen on a hidden workspace
+        h.workspaces.isInNativeFullScreen = { _ in false }
+        h.placement.repairParkedWindows([w])
+        XCTAssertEqual(h.parks, 1, "the repair parks it")
+        XCTAssertEqual(h.workspaces.savedFloatingFrame(for: 90), w.frame,
+                       "the frame it left full screen at, saved before the park")
+
+        // 3. the reveal brings it back there
+        var written: [CGRect] = []
+        h.workspaces.revealWrite = { _, frame in written.append(frame) }
+        h.workspaces.restoreFloatingFrame(w)
+        XCTAssertEqual(written, [w.frame].compactMap { $0 }, "out of the corner, where it left full screen")
+    }
+
+    // a frame the floater already has saved is the one the user put it at;
+    // the repair does not replace it with where macOS moved it
+    func testTheParkRepairKeepsAFloatersSavedFrame() {
+        let h = ReopenHarness(rules: [], visibleWorkspace: 4)
+        let w = h.framedWindow(91, bundleID: "com.apple.TextEdit")
+        h.cache.floatingWindowIDs.insert(91)
+        h.workspaces.assignWindow(91, toWorkspace: 1)
+        let saved = CGRect(x: 900, y: 500, width: 300, height: 200)
+        h.workspaces.setSavedFloatingFrame(saved, for: 91)
+
+        h.placement.repairParkedWindows([w])
+
+        XCTAssertEqual(h.parks, 1)
+        XCTAssertEqual(h.workspaces.savedFloatingFrame(for: 91), saved)
+    }
+
     // a pinned floater reopened onto a hidden workspace goes to its pin, is
     // parked there with the frame it reopened at saved for the reveal, not
     // the one its ghost held, and is followed
@@ -465,9 +512,31 @@ final class WindowRuleTests: XCTestCase {
         XCTAssertTrue(h.follows.isEmpty)
     }
 
+    // a pinned app's window that a float rule covers goes to its pin and
+    // floats there, the way a Never tile app's window always has
+    func testAPinnedWindowAFloatRuleCoversFloatsOnItsPin() {
+        let h = ReopenHarness(rules: rules(("us.zoom.xos", 2)), visibleWorkspace: 4)
+        let w = h.framedWindow(90, bundleID: "us.zoom.xos")
+        h.cache.knownWindowIDs.insert(90)
+        // discovery admitted it floating, for the rule
+        h.cache.setFloating(true, window: w)
+
+        _ = h.dispatcher.applyChanges(
+            WindowChanges(newWindows: [w], newOnDisabledMonitor: [], returned: [], goneIDs: [],
+                          fullyForgottenIDs: [], screenDrift: [], focusedWindowGone: false,
+                          requestsRecheck: false),
+            allWindows: [w])
+
+        XCTAssertEqual(h.workspaces.workspaceFor(90), 2)
+        XCTAssertTrue(h.cache.floatingWindowIDs.contains(90), "the pin moves it, the rule keeps it floating")
+        XCTAssertFalse(h.engine.windowIDs(inTreeForWorkspace: 2, screen: h.screen).contains(90))
+    }
+
     // MARK: - Never tile refusal
 
-    func testHyprTOnANeverTileWindowLeavesItFloatingAndOutOfEveryTree() {
+    // Zach's rule: a direct action wins. Hypr+T on a Never tile window tiles
+    // it, and Never tile leaves that window alone until it closes
+    func testHyprTOnANeverTileWindowTilesItAndRemembersTheChoice() {
         let screen = WindowRuleTestScreen()
         let display = DisplayManager(screenSource: { [screen] })
         let workspaces = WorkspaceManager(displayManager: display)
@@ -495,12 +564,17 @@ final class WindowRuleTests: XCTestCase {
 
         controller.toggle(window, on: screen, in: workspace)
 
-        XCTAssertTrue(cache.floatingWindowIDs.contains(51))
-        XCTAssertTrue(window.isFloating)
-        XCTAssertEqual(retiles, 0, "nothing is laid out")
-        XCTAssertEqual(refusals, 0, "not a tree refusal; the app is refused up front")
-        XCTAssertTrue(engine.windowIDs(inTreeForWorkspace: workspace, screen: screen).isEmpty)
-        XCTAssertTrue(controller.isNeverTile(window))
+        XCTAssertFalse(cache.floatingWindowIDs.contains(51))
+        XCTAssertEqual(retiles, 1)
+        XCTAssertEqual(refusals, 0)
+        XCTAssertEqual(engine.windowIDs(inTreeForWorkspace: workspace, screen: screen), [51])
+        XCTAssertEqual(controller.manualChoice(for: 51), false)
+        XCTAssertFalse(controller.isNeverTile(window), "the hand choice beats Never tile")
+        XCTAssertNil(controller.autoFloatReason(window, excludedBundleIDs: ["com.apple.FaceTime"]),
+                     "Retile All keeps it tiled")
+
+        controller.forgetManualChoice(51)
+        XCTAssertTrue(controller.isNeverTile(window), "closed and reopened, Never tile applies again")
     }
 
     func testAnAppOutsideNeverTileIsNotRefused() {

@@ -505,6 +505,44 @@ final class WindowDiscoveryServiceTests: XCTestCase {
         XCTAssertTrue(changes.needsRetile)
     }
 
+    /// #98: the list read fails, then answers again, but its one element
+    /// times out on the role read. the walk can't say which window that is,
+    /// so the app's on-screen window stays held instead of going hidden
+    /// until the next good read
+    func testAWindowStaysHeldWhenItsAppListsAnElementThatDoesNotAnswer() {
+        let stub = StubAccessibility()
+        let (svc, cache, _) = makeService(accessibility: stub)
+        cache.knownWindowIDs = [10907]
+        cache.windowOwners = [10907: 8000]
+
+        // list read failed: the walk holds every on-screen window of the app
+        _ = compute(svc, snapshot: [], runningPIDs: [8000], unreadable: [10907])
+
+        // list answered; its element's role read hit the messaging timeout
+        let unanswered = AccessibilityManager.isUnanswered(.cannotComplete) ? 1 : 0
+        let held = AccessibilityManager.heldForUnansweredElements(unanswered, visible: [10907], read: [])
+        let changes = compute(svc, snapshot: [], runningPIDs: [8000], unreadable: held)
+
+        XCTAssertTrue(changes.goneIDs.isEmpty)
+        XCTAssertFalse(changes.needsRetile)
+        XCTAssertTrue(cache.knownWindowIDs.contains(10907))
+        XCTAssertFalse(cache.hiddenWindowIDs.contains(10907))
+    }
+
+    /// an element with no role, or one already destroyed, answered: it holds
+    /// nothing, so a real close is still seen. a window the walk read needs
+    /// no hold
+    func testOnlyAnUnansweredElementHoldsItsAppsWindows() {
+        XCTAssertTrue(AccessibilityManager.isUnanswered(.cannotComplete))
+        XCTAssertTrue(AccessibilityManager.isUnanswered(.failure))
+        XCTAssertFalse(AccessibilityManager.isUnanswered(.success))
+        XCTAssertFalse(AccessibilityManager.isUnanswered(.attributeUnsupported))
+        XCTAssertFalse(AccessibilityManager.isUnanswered(.noValue))
+        XCTAssertFalse(AccessibilityManager.isUnanswered(.invalidUIElement))
+        XCTAssertEqual(AccessibilityManager.heldForUnansweredElements(0, visible: [1, 2], read: []), [])
+        XCTAssertEqual(AccessibilityManager.heldForUnansweredElements(1, visible: [1, 2], read: [1, 9]), [2])
+    }
+
     // MARK: - hidden-window workspace reservations
 
     func testVerifiedClosedHiddenWindowDoesNotReserveItsWorkspaceSlot() {
@@ -1025,6 +1063,509 @@ final class WindowDiscoveryServiceTests: XCTestCase {
         XCTAssertEqual(back.reopenedAfterClose, [19])
         XCTAssertTrue(back.screenDrift.isEmpty)
         XCTAssertTrue(back.reopenedOntoHiddenWorkspace.isEmpty)
+    }
+
+    // MARK: - windows on a Space their display does not show
+
+    /// one screen showing ws3. 30 and 33 on ws1, 32 on ws2, 34 beside the
+    /// video on ws3, 31 the video that goes native full screen. an app lists
+    /// only the current Space's windows, so AX answers every desktop window
+    /// absent while the full-screen Space is in front (macOS 15 and 27)
+    private struct SpaceScene {
+        let svc: WindowDiscoveryService
+        let cache: WindowStateCache
+        let workspaces: WorkspaceManager
+        let access: StubAccessibility
+        let screen: DiscoveryDriftScreen
+        let clock: Date
+    }
+
+    private func makeSpaceScene() -> SpaceScene {
+        let screen = DiscoveryDriftScreen()
+        let display = DisplayManager(screenSource: { [screen] })
+        let workspaces = WorkspaceManager(displayManager: display)
+        workspaces.initializeMonitors()
+        _ = workspaces.switchWorkspace(3, cursorScreen: screen)
+        let access = StubAccessibility()
+        access.stateAnswer = .absent
+        let cache = WindowStateCache()
+        let svc = WindowDiscoveryService(stateCache: cache, accessibility: access,
+                                         displayManager: display, workspaceManager: workspaces,
+                                         bundleIDForPID: { _ in nil }, isWindowSizeSettable: { _ in true })
+        cache.knownWindowIDs = [30, 31, 32, 33, 34]
+        for id: CGWindowID in [30, 31, 32, 33, 34] { cache.windowOwners[id] = 8500 }
+        workspaces.assignWindow(30, toWorkspace: 1)
+        workspaces.assignWindow(31, toWorkspace: 3)
+        workspaces.assignWindow(32, toWorkspace: 2)
+        workspaces.assignWindow(33, toWorkspace: 1)
+        workspaces.assignWindow(34, toWorkspace: 3)
+        return SpaceScene(svc: svc, cache: cache, workspaces: workspaces, access: access, screen: screen,
+                          clock: Date(timeIntervalSinceReferenceDate: 1000))
+    }
+
+    private let parkedFrame = CGRect(x: 1599, y: 999, width: 800, height: 600)
+    private let tileFrame = CGRect(x: 100, y: 100, width: 800, height: 600)
+
+    // Dia's video goes native full screen and comes back, again and again.
+    // its other window, on a hidden workspace, read as closed, came back as
+    // a reopen, and the recycled-id drift moved it onto the video's
+    // workspace: Dia puts it back on screen when the video leaves full screen
+    func testANativeFullScreenExcursionKeepsEveryDesktopWindowInPlace() {
+        let scene = makeSpaceScene()
+        var now = scene.clock
+        scene.svc.now = { now }
+        scene.svc.windowSpaces = { ids in
+            SpaceAnswers(offSpace: Dictionary(uniqueKeysWithValues: ids.intersection([30, 32, 33, 34]).map { ($0, .behindFullScreen) }), answered: ids)
+        }
+        let video = DiscoveryFramedWindow(id: 31, frame: CGRect(x: 0, y: 0, width: 1600, height: 1000))
+
+        for _ in 0..<8 {
+            let changes = compute(scene.svc, snapshot: [video], runningPIDs: [8500])
+            XCTAssertTrue(changes.goneIDs.isEmpty)
+            XCTAssertFalse(changes.needsRetile)
+            now += 2
+        }
+        XCTAssertTrue(scene.cache.hiddenWindowIDs.isEmpty)
+        XCTAssertEqual(scene.svc.heldWindowIDs, [30, 32, 33, 34])
+        XCTAssertTrue(scene.access.queries.isEmpty, "the window server answered; AX was not asked")
+
+        // back on the desktop: 30 stands on screen, the others parked
+        scene.svc.windowSpaces = { ids in SpaceAnswers(answered: ids) }
+        let back = compute(scene.svc, snapshot: [
+            video, DiscoveryFramedWindow(id: 30, frame: tileFrame),
+            DiscoveryFramedWindow(id: 32, frame: parkedFrame), DiscoveryFramedWindow(id: 33, frame: parkedFrame),
+            DiscoveryFramedWindow(id: 34, frame: tileFrame),
+        ], runningPIDs: [8500])
+
+        XCTAssertTrue(back.returned.isEmpty)
+        XCTAssertTrue(back.reopenedAfterClose.isEmpty, "slots and hand choices stay")
+        XCTAssertTrue(back.screenDrift.isEmpty)
+        XCTAssertEqual(scene.workspaces.workspaceFor(30), 1)
+        XCTAssertEqual(scene.workspaces.workspaceFor(34), 3)
+        XCTAssertTrue(scene.svc.heldWindowIDs.isEmpty)
+    }
+
+    // issue #104 on a notched MacBook: leaving full screen, Dia listed none
+    // of its windows for half a second. the video was on the full-screen
+    // Space, not off it, and the transition window stood at (0,0,1512,982),
+    // 33 points off the video's last frame, so no tab hold caught it either.
+    // it was hidden as a close, and came back as a reopen: rules re-run,
+    // remembered slot forgotten
+    func testTheFullScreenWindowItselfIsHeldWhileItLeavesFullScreen() {
+        let scene = makeSpaceScene()
+        var now = scene.clock
+        scene.svc.now = { now }
+        scene.svc.onScreenWindows = { [] }
+        scene.svc.windowSpaces = { ids in
+            SpaceAnswers(offSpace: Dictionary(uniqueKeysWithValues: ids.intersection([30, 32, 33, 34]).map { ($0, .behindFullScreen) }), answered: ids)
+        }
+        scene.svc.windowsOnFullScreenSpaces = { $0.intersection([31]) }
+        let video = DiscoveryFramedWindow(id: 31, frame: CGRect(x: 0, y: 33, width: 1600, height: 967))
+        _ = compute(scene.svc, snapshot: [video], runningPIDs: [8500])
+
+        // the exit: nothing listed, the video on no hidden Space
+        for _ in 0..<3 {
+            now += 0.2
+            let leaving = compute(scene.svc, snapshot: [], runningPIDs: [8500])
+            XCTAssertTrue(leaving.goneIDs.isEmpty, "the video is leaving full screen, not closing")
+            XCTAssertFalse(scene.cache.hiddenWindowIDs.contains(31))
+            XCTAssertTrue(scene.svc.heldWindowIDs.contains(31), "its leaf is kept and written nothing")
+        }
+
+        scene.svc.windowSpaces = { ids in SpaceAnswers(answered: ids) }
+        scene.svc.windowsOnFullScreenSpaces = { _ in [] }
+        let back = compute(scene.svc, snapshot: [
+            DiscoveryFramedWindow(id: 30, frame: tileFrame), DiscoveryFramedWindow(id: 31, frame: tileFrame),
+            DiscoveryFramedWindow(id: 32, frame: parkedFrame), DiscoveryFramedWindow(id: 33, frame: parkedFrame),
+            DiscoveryFramedWindow(id: 34, frame: tileFrame),
+        ], runningPIDs: [8500])
+
+        XCTAssertTrue(back.returned.isEmpty)
+        XCTAssertTrue(back.reopenedAfterClose.isEmpty, "no reopen rules, its slot and hand choice stay")
+        XCTAssertFalse(back.needsRetile)
+        XCTAssertTrue(scene.svc.heldWindowIDs.isEmpty)
+    }
+
+    // a full-screen window closed for good is a close once the hold runs out
+    func testAFullScreenWindowThatStaysGoneIsClosedAfterTheHold() {
+        let scene = makeSpaceScene()
+        var now = scene.clock
+        scene.svc.now = { now }
+        scene.svc.onScreenWindows = { [] }
+        scene.svc.windowSpaces = { ids in SpaceAnswers(answered: ids) }
+        scene.svc.windowsOnFullScreenSpaces = { $0.intersection([31]) }
+        let others = [30, 32, 33, 34].map { DiscoveryFramedWindow(id: CGWindowID($0), frame: parkedFrame) }
+        _ = compute(scene.svc, snapshot: others + [DiscoveryFramedWindow(id: 31, frame: CGRect(x: 0, y: 0, width: 1600, height: 1000))],
+                    runningPIDs: [8500])
+
+        XCTAssertTrue(compute(scene.svc, snapshot: others, runningPIDs: [8500]).goneIDs.isEmpty)
+        now += WindowDiscoveryService.listedHoldSpan + 1
+        let gone = compute(scene.svc, snapshot: others, runningPIDs: [8500])
+
+        XCTAssertEqual(gone.goneIDs, [31])
+        XCTAssertFalse(scene.cache.reservedHiddenWindowIDs.contains(31), "AX says absent: a verified close")
+        XCTAssertTrue(scene.svc.heldWindowIDs.isEmpty)
+    }
+
+    // a desktop Space switched away: hidden after the off-screen hold, with
+    // its slot reserved, and back as the same window
+    func testAWindowOnAnotherDesktopSpaceIsReservedAndComesBackTheSameWindow() {
+        let scene = makeSpaceScene()
+        var now = scene.clock
+        scene.svc.now = { now }
+        scene.svc.windowSpaces = { ids in
+            SpaceAnswers(offSpace: Dictionary(uniqueKeysWithValues: ids.intersection([30]).map { ($0, .onOtherDesktop) }), answered: ids)
+        }
+        let others = [31, 32, 33, 34].map { DiscoveryFramedWindow(id: CGWindowID($0), frame: parkedFrame) }
+
+        let first = compute(scene.svc, snapshot: others, runningPIDs: [8500])
+        XCTAssertTrue(first.goneIDs.isEmpty, "held first, like any window off the screen")
+        now += WindowDiscoveryService.listedHoldSpan + 1
+        let gone = compute(scene.svc, snapshot: others, runningPIDs: [8500])
+        XCTAssertEqual(gone.goneIDs, [30])
+        XCTAssertTrue(scene.cache.reservedHiddenWindowIDs.contains(30))
+
+        scene.svc.windowSpaces = { ids in SpaceAnswers(answered: ids) }
+        let back = compute(scene.svc, snapshot: others + [DiscoveryFramedWindow(id: 30, frame: tileFrame)],
+                           runningPIDs: [8500])
+        XCTAssertEqual(back.returned.map(\.windowID), [30])
+        XCTAssertTrue(back.reopenedAfterClose.isEmpty)
+        XCTAssertTrue(back.screenDrift.isEmpty)
+        XCTAssertEqual(scene.workspaces.workspaceFor(30), 1)
+    }
+
+    // a reservation AX could not verify when the window left is not released
+    // later just because AX does not list a window on another Space
+    func testAnUnverifiedReservationOnAnotherSpaceIsKept() {
+        let scene = makeSpaceScene()
+        scene.access.stateAnswer = nil
+        let others = [31, 32, 33, 34].map { DiscoveryFramedWindow(id: CGWindowID($0), frame: parkedFrame) }
+        _ = compute(scene.svc, snapshot: others, runningPIDs: [8500])
+        XCTAssertTrue(scene.cache.reservedHiddenWindowIDs.contains(30))
+
+        scene.access.stateAnswer = .absent
+        scene.svc.windowSpaces = { ids in
+            SpaceAnswers(offSpace: Dictionary(uniqueKeysWithValues: ids.intersection([30]).map { ($0, .onOtherDesktop) }), answered: ids)
+        }
+        _ = compute(scene.svc, snapshot: others, runningPIDs: [8500])
+        XCTAssertTrue(scene.cache.reservedHiddenWindowIDs.contains(30))
+    }
+
+    private func offDesktop(_ ids: Set<CGWindowID>) -> (Set<CGWindowID>) -> SpaceAnswers {
+        { asked in
+            SpaceAnswers(offSpace: Dictionary(uniqueKeysWithValues: asked.intersection(ids).map { ($0, .onOtherDesktop) }),
+                         answered: asked)
+        }
+    }
+
+    // poll 1: AX unreadable, no Space answer: an unverified guess. poll 2:
+    // the window server has it on another Space. poll 3: closed there. the
+    // slot must go then, as for any reservation on another Space
+    func testAGuessLaterSeenOnAnotherSpaceIsStillReleasedWhenItCloses() {
+        let scene = makeSpaceScene()
+        let others = [31, 32, 33, 34].map { DiscoveryFramedWindow(id: CGWindowID($0), frame: parkedFrame) }
+        scene.access.stateAnswer = nil
+        scene.svc.windowSpaces = { _ in SpaceAnswers() }
+        _ = compute(scene.svc, snapshot: others, runningPIDs: [8500])
+        XCTAssertTrue(scene.cache.reservedHiddenWindowIDs.contains(30))
+
+        scene.access.stateAnswer = .absent
+        scene.svc.windowSpaces = offDesktop([30])
+        _ = compute(scene.svc, snapshot: others, runningPIDs: [8500])
+        XCTAssertTrue(scene.cache.reservedHiddenWindowIDs.contains(30), "on another Space")
+
+        scene.svc.windowSpaces = offDesktop([])
+        _ = compute(scene.svc, snapshot: others, runningPIDs: [8500])
+        XCTAssertFalse(scene.cache.reservedHiddenWindowIDs.contains(30), "closed there")
+    }
+
+    // poll 1: on another Space and AX unreadable. poll 2: the Space query
+    // fails and AX does not list it (it cannot, on another Space). the
+    // window server said where it is; a failed question must not undo that
+    func testAFailedSpaceQueryNeverReleasesAWindowSeenOnAnotherSpace() {
+        let scene = makeSpaceScene()
+        let others = [31, 32, 33, 34].map { DiscoveryFramedWindow(id: CGWindowID($0), frame: parkedFrame) }
+        scene.access.stateAnswer = nil
+        scene.svc.windowSpaces = offDesktop([30])
+        _ = compute(scene.svc, snapshot: others, runningPIDs: [8500])
+        XCTAssertTrue(scene.cache.reservedHiddenWindowIDs.contains(30))
+
+        scene.access.stateAnswer = .absent
+        scene.svc.windowSpaces = { _ in SpaceAnswers() }
+        _ = compute(scene.svc, snapshot: others, runningPIDs: [8500])
+        XCTAssertTrue(scene.cache.reservedHiddenWindowIDs.contains(30))
+
+        let back = compute(scene.svc, snapshot: others + [DiscoveryFramedWindow(id: 30, frame: tileFrame)],
+                           runningPIDs: [8500])
+        XCTAssertTrue(back.reopenedAfterClose.isEmpty)
+    }
+
+    // back on the current Space and on screen, but its app did not answer
+    // for it this walk: AX cannot match it, and that is not a close
+    func testAReservedWindowBackOnScreenButUnreadableIsKept() {
+        for initialAX: AccessibilityManager.HiddenWindowState? in [.absent, nil] {
+            let scene = makeSpaceScene()
+            var now = scene.clock
+            scene.svc.now = { now }
+            let others = [31, 32, 33, 34].map { DiscoveryFramedWindow(id: CGWindowID($0), frame: parkedFrame) }
+            scene.access.stateAnswer = initialAX
+            scene.svc.windowSpaces = offDesktop([30])
+            _ = compute(scene.svc, snapshot: others, runningPIDs: [8500])
+            now += WindowDiscoveryService.listedHoldSpan + 1
+            _ = compute(scene.svc, snapshot: others, runningPIDs: [8500])
+            XCTAssertTrue(scene.cache.reservedHiddenWindowIDs.contains(30))
+
+            scene.access.stateAnswer = .absent
+            scene.svc.windowSpaces = offDesktop([])
+            _ = compute(scene.svc, snapshot: others, runningPIDs: [8500], unreadable: [30])
+            XCTAssertTrue(scene.cache.reservedHiddenWindowIDs.contains(30), "\(String(describing: initialAX))")
+
+            let back = compute(scene.svc, snapshot: others + [DiscoveryFramedWindow(id: 30, frame: tileFrame)],
+                               runningPIDs: [8500])
+            XCTAssertTrue(back.reopenedAfterClose.isEmpty, "\(String(describing: initialAX))")
+        }
+    }
+
+    // every transition of a reservation under a check. AX is asked only
+    // where the row says so
+    func testEveryReservationCheckTransition() {
+        typealias Check = ReservationCheck
+        let last = WindowDiscoveryService.maxReverifyAttempts - 1
+        let rows: [(Check, Check.SpaceRead, AccessibilityManager.HiddenWindowState?, Check.Step, Bool)] = [
+            // seen on another Space: kept as such, AX not asked
+            (.offSpace, .offSpace, .absent, .keep(.offSpace), false),
+            (.unverified(attempts: 2), .offSpace, .absent, .keep(.offSpace), false),
+            (.unverified(attempts: 2), .offSpace, nil, .keep(.offSpace), false),
+            // known on another Space, failed question: kept, AX not asked
+            (.offSpace, .noAnswer, .absent, .keep(.offSpace), false),
+            (.offSpace, .noAnswer, nil, .keep(.offSpace), false),
+            // off it now: AX decides
+            (.offSpace, .elsewhere, .absent, .release, true),
+            (.offSpace, .elsewhere, .minimized, .settled(minimizedOrAppHidden: true), true),
+            (.offSpace, .elsewhere, .appHidden, .settled(minimizedOrAppHidden: true), true),
+            (.offSpace, .elsewhere, .present, .settled(minimizedOrAppHidden: false), true),
+            (.offSpace, .elsewhere, nil, .keep(.unverified(attempts: 0)), true),
+            // an AX guess, with or without an answer: AX decides, as before
+            // Spaces were asked
+            (.unverified(attempts: 0), .elsewhere, .absent, .release, true),
+            (.unverified(attempts: 0), .noAnswer, .absent, .release, true),
+            (.unverified(attempts: 0), .noAnswer, .minimized, .settled(minimizedOrAppHidden: true), true),
+            (.unverified(attempts: 0), .elsewhere, .appHidden, .settled(minimizedOrAppHidden: true), true),
+            (.unverified(attempts: 0), .noAnswer, .present, .settled(minimizedOrAppHidden: false), true),
+            (.unverified(attempts: 0), .noAnswer, nil, .keep(.unverified(attempts: 1)), true),
+            (.unverified(attempts: last - 1), .elsewhere, nil, .keep(.unverified(attempts: last)), true),
+            (.unverified(attempts: last), .noAnswer, nil, .settled(minimizedOrAppHidden: false), true),
+        ]
+        for (check, space, ax, expected, asksAX) in rows {
+            var asked = false
+            let step = Check.step(check, space: space, ax: { asked = true; return ax })
+            let label = "\(check) \(space) \(String(describing: ax))"
+            XCTAssertEqual(step, expected, label)
+            XCTAssertEqual(asked, asksAX, label)
+        }
+        // AX cannot be asked (the walk backs off the app): the window
+        // server's word still counts, and nothing else changes
+        let backedOff: [(Check, Check.SpaceRead, Check.Step)] = [
+            (.unverified(attempts: 1), .offSpace, .keep(.offSpace)),
+            (.unverified(attempts: 1), .elsewhere, .keep(.unverified(attempts: 1))),
+            (.unverified(attempts: 1), .noAnswer, .keep(.unverified(attempts: 1))),
+            (.offSpace, .offSpace, .keep(.offSpace)),
+            (.offSpace, .elsewhere, .keep(.offSpace)),
+            (.offSpace, .noAnswer, .keep(.offSpace)),
+        ]
+        for (check, space, expected) in backedOff {
+            XCTAssertEqual(Check.step(check, space: space, ax: nil), expected, "\(check) \(space) backed off")
+        }
+    }
+
+    // poll 1: an AX guess. poll 2: the walk backs off the app, and the
+    // window server has the window on another Space. poll 3: the app
+    // answers again, AX does not list it, the Space query fails. the window
+    // server's word from poll 2 must stand
+    func testAnOffSpaceAnswerDuringAnAXBackoffIsKept() {
+        let scene = makeSpaceScene()
+        let others = [31, 32, 33, 34].map { DiscoveryFramedWindow(id: CGWindowID($0), frame: parkedFrame) }
+        scene.access.stateAnswer = nil
+        scene.svc.windowSpaces = { _ in SpaceAnswers() }
+        _ = compute(scene.svc, snapshot: others, runningPIDs: [8500])
+        XCTAssertTrue(scene.cache.reservedHiddenWindowIDs.contains(30))
+
+        scene.access.backingOff = [8500]
+        scene.svc.windowSpaces = offDesktop([30])
+        _ = compute(scene.svc, snapshot: others, runningPIDs: [8500])
+
+        scene.access.backingOff = []
+        scene.access.stateAnswer = .absent
+        scene.svc.windowSpaces = { _ in SpaceAnswers() }
+        _ = compute(scene.svc, snapshot: others, runningPIDs: [8500])
+        XCTAssertTrue(scene.cache.reservedHiddenWindowIDs.contains(30))
+    }
+
+    // one held window, no tab in sight. a poll whose Space question fails
+    // must not turn the hold into a close: AX cannot see the window there
+    func testAFailedSpaceQueryDoesNotEndAFullScreenHold() {
+        let scene = makeSpaceScene()
+        let others = [31, 32, 33, 34].map { DiscoveryFramedWindow(id: CGWindowID($0), frame: parkedFrame) }
+        scene.svc.windowSpaces = { ids in
+            SpaceAnswers(offSpace: Dictionary(uniqueKeysWithValues: ids.intersection([30]).map { ($0, .behindFullScreen) }),
+                         answered: ids)
+        }
+        _ = compute(scene.svc, snapshot: others, runningPIDs: [8500])
+        XCTAssertEqual(scene.svc.heldWindowIDs, [30])
+
+        scene.svc.windowSpaces = { _ in SpaceAnswers() }
+        let failed = compute(scene.svc, snapshot: others, runningPIDs: [8500])
+        XCTAssertTrue(failed.goneIDs.isEmpty)
+        XCTAssertEqual(scene.svc.heldWindowIDs, [30])
+
+        // the window server says it is on no Space now: AX decides again
+        scene.svc.windowSpaces = { ids in SpaceAnswers(answered: ids) }
+        XCTAssertEqual(compute(scene.svc, snapshot: others, runningPIDs: [8500]).goneIDs, [30])
+    }
+
+    // the same during the desktop Space's five-second hold: a failed poll
+    // keeps it on another Space, and it is hidden with its slot, not closed
+    func testAFailedSpaceQueryDuringTheDesktopHoldIsNotAClose() {
+        let scene = makeSpaceScene()
+        var now = scene.clock
+        scene.svc.now = { now }
+        let others = [31, 32, 33, 34].map { DiscoveryFramedWindow(id: CGWindowID($0), frame: parkedFrame) }
+        scene.svc.windowSpaces = offDesktop([30])
+        _ = compute(scene.svc, snapshot: others, runningPIDs: [8500])
+        now += 1
+        scene.svc.windowSpaces = { _ in SpaceAnswers() }
+        XCTAssertTrue(compute(scene.svc, snapshot: others, runningPIDs: [8500]).goneIDs.isEmpty, "still held")
+        now += WindowDiscoveryService.listedHoldSpan
+        _ = compute(scene.svc, snapshot: others, runningPIDs: [8500])
+        XCTAssertTrue(scene.cache.reservedHiddenWindowIDs.contains(30))
+
+        let back = compute(scene.svc, snapshot: others + [DiscoveryFramedWindow(id: 30, frame: tileFrame)],
+                           runningPIDs: [8500])
+        XCTAssertTrue(back.reopenedAfterClose.isEmpty)
+    }
+
+    // a window closed while full screen is in front is on no Space: a close
+    func testAWindowOnNoSpaceIsStillAClose() {
+        let scene = makeSpaceScene()
+        scene.svc.windowSpaces = { ids in
+            SpaceAnswers(offSpace: Dictionary(uniqueKeysWithValues: ids.intersection([32, 33, 34]).map { ($0, .behindFullScreen) }), answered: ids)
+        }
+        let video = DiscoveryFramedWindow(id: 31, frame: CGRect(x: 0, y: 0, width: 1600, height: 1000))
+
+        let changes = compute(scene.svc, snapshot: [video], runningPIDs: [8500])
+
+        XCTAssertEqual(changes.goneIDs, [30])
+        XCTAssertTrue(scene.cache.hiddenWindowIDs.contains(30))
+        XCTAssertFalse(scene.cache.reservedHiddenWindowIDs.contains(30), "a verified close")
+        XCTAssertEqual(scene.svc.heldWindowIDs, [32, 33, 34])
+
+        scene.svc.windowSpaces = { ids in SpaceAnswers(answered: ids) }
+        let desktop = [32, 33, 34].map { DiscoveryFramedWindow(id: CGWindowID($0), frame: parkedFrame) }
+        let back = compute(scene.svc, snapshot: [video, DiscoveryFramedWindow(id: 30, frame: tileFrame)] + desktop,
+                           runningPIDs: [8500])
+        XCTAssertEqual(back.reopenedAfterClose, [30])
+        XCTAssertEqual(back.screenDrift.map(\.windowID), [30], "the recycled-id reopen still lands where it opened")
+    }
+
+    /// 30 hidden on another desktop Space with its slot reserved
+    private func hideOnAnotherDesktop(_ scene: SpaceScene, advance: (TimeInterval) -> Void, others: [HyprWindow]) {
+        scene.svc.windowSpaces = { ids in
+            SpaceAnswers(offSpace: Dictionary(uniqueKeysWithValues: ids.intersection([30]).map { ($0, .onOtherDesktop) }),
+                         answered: ids)
+        }
+        _ = compute(scene.svc, snapshot: others, runningPIDs: [8500])
+        advance(WindowDiscoveryService.listedHoldSpan + 1)
+        _ = compute(scene.svc, snapshot: others, runningPIDs: [8500])
+        XCTAssertTrue(scene.cache.reservedHiddenWindowIDs.contains(30))
+    }
+
+    // closed while it sat on another Space (Teams ends a call there): the
+    // window server has it on no Space now, and AX has no word of it. the
+    // reservation goes, and a same-id return is a reopen with its rules
+    func testAWindowClosedWhileOnAnotherDesktopReleasesItsReservation() {
+        let scene = makeSpaceScene()
+        var now = scene.clock
+        scene.svc.now = { now }
+        let others = [31, 32, 33, 34].map { DiscoveryFramedWindow(id: CGWindowID($0), frame: parkedFrame) }
+        hideOnAnotherDesktop(scene, advance: { now += $0 }, others: others)
+
+        scene.svc.windowSpaces = { ids in SpaceAnswers(answered: ids) }
+        _ = compute(scene.svc, snapshot: others, runningPIDs: [8500])
+        XCTAssertFalse(scene.cache.reservedHiddenWindowIDs.contains(30), "a verified close now")
+
+        let back = compute(scene.svc, snapshot: others + [DiscoveryFramedWindow(id: 30, frame: tileFrame)],
+                           runningPIDs: [8500])
+        XCTAssertEqual(back.reopenedAfterClose, [30])
+    }
+
+    // a window-server question that fails says nothing: the window stays
+    // reserved, it is not read as closed
+    func testAnOffSpaceReservationIsKeptWhenTheWindowServerDoesNotAnswer() {
+        let scene = makeSpaceScene()
+        var now = scene.clock
+        scene.svc.now = { now }
+        let others = [31, 32, 33, 34].map { DiscoveryFramedWindow(id: CGWindowID($0), frame: parkedFrame) }
+        hideOnAnotherDesktop(scene, advance: { now += $0 }, others: others)
+
+        scene.svc.windowSpaces = { _ in SpaceAnswers() }
+        _ = compute(scene.svc, snapshot: others, runningPIDs: [8500])
+        XCTAssertTrue(scene.cache.reservedHiddenWindowIDs.contains(30))
+
+        // back on screen with no answer either: the same window, not a reopen
+        let back = compute(scene.svc, snapshot: others + [DiscoveryFramedWindow(id: 30, frame: tileFrame)],
+                           runningPIDs: [8500])
+        XCTAssertTrue(back.reopenedAfterClose.isEmpty)
+        XCTAssertTrue(back.screenDrift.isEmpty)
+    }
+
+    // with no answer at first sight, the verdict is AX's alone, as it was
+    // before the window server was asked: absent reads as a close
+    func testWithNoWindowServerAnswerAMissingWindowIsLeftToAX() {
+        let scene = makeSpaceScene()
+        scene.svc.windowSpaces = { _ in SpaceAnswers() }
+        let others = [31, 32, 33, 34].map { DiscoveryFramedWindow(id: CGWindowID($0), frame: parkedFrame) }
+
+        let changes = compute(scene.svc, snapshot: others, runningPIDs: [8500])
+
+        XCTAssertEqual(changes.goneIDs, [30])
+        XCTAssertFalse(scene.cache.reservedHiddenWindowIDs.contains(30))
+    }
+
+    // most of the desktop on another Space: the off-screen hold runs out,
+    // the mass-gone guard skips a few polls, then they are hidden with their
+    // slots. the hold must not start over after each skip
+    func testAMajorityOnAnotherDesktopIsHiddenOnceTheHoldAndGuardPass() {
+        let scene = makeSpaceScene()
+        var now = scene.clock
+        scene.svc.now = { now }
+        scene.svc.windowSpaces = { ids in
+            SpaceAnswers(offSpace: Dictionary(uniqueKeysWithValues: ids.intersection([30, 32, 33, 34]).map { ($0, .onOtherDesktop) }),
+                         answered: ids)
+        }
+        let video = DiscoveryFramedWindow(id: 31, frame: tileFrame)
+
+        for _ in 0..<12 {
+            _ = compute(scene.svc, snapshot: [video], runningPIDs: [8500])
+            now += 1
+        }
+
+        XCTAssertEqual(scene.cache.hiddenWindowIDs, [30, 32, 33, 34])
+        XCTAssertTrue(scene.cache.reservedHiddenWindowIDs.isSuperset(of: [30, 32, 33, 34]))
+        XCTAssertTrue(scene.svc.heldWindowIDs.isEmpty)
+        XCTAssertNil(scene.svc.secondsUntilAHoldEnds)
+    }
+
+    func testTheWindowServerStandingOfAWindow() {
+        let desktop = WindowSpaces.Display(current: 1, currentIsFullScreen: false, spaces: [1, 3, 1096])
+        let fullScreen = WindowSpaces.Display(current: 1096, currentIsFullScreen: true, spaces: [1, 3, 1096])
+        let other = WindowSpaces.Display(current: 7, currentIsFullScreen: false, spaces: [7])
+
+        XCTAssertNil(WindowSpaces.standing(windowSpaces: [], displays: [fullScreen]), "ordered out or closed")
+        XCTAssertNil(WindowSpaces.standing(windowSpaces: [1096], displays: [fullScreen]), "on the current Space")
+        XCTAssertNil(WindowSpaces.standing(windowSpaces: [7], displays: [fullScreen, other]), "current elsewhere")
+        XCTAssertNil(WindowSpaces.standing(windowSpaces: [42], displays: [fullScreen]), "no display has it")
+        XCTAssertEqual(WindowSpaces.standing(windowSpaces: [1], displays: [fullScreen, other]), .behindFullScreen)
+        XCTAssertEqual(WindowSpaces.standing(windowSpaces: [3], displays: [desktop]), .onOtherDesktop)
     }
 
     // MARK: - gone (dead pid → fully forgotten)

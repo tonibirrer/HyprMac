@@ -50,6 +50,34 @@ in
     assert assertEq "settings.version overrides the default"
       (hyprmacLib.buildConfigJson { version = 3; }).version
       3;
+    assert assertEq "a floating rule with match = null fails evaluation"
+      (builtins.tryEval (
+        builtins.deepSeq (hyprmacLib.buildConfigJson {
+          floatingRules = [
+            {
+              bundleID = "us.zoom.xos";
+              action = "float";
+              match = null;
+            }
+          ];
+        }) true
+      )).success
+      false;
+    assert assertEq "a floating rule with no match stays an app rule"
+      (hyprmacLib.buildConfigJson {
+        floatingRules = [
+          {
+            bundleID = "us.zoom.xos";
+            action = "float";
+          }
+        ];
+      }).floatingRules
+      [
+        {
+          bundleID = "us.zoom.xos";
+          action = "float";
+        }
+      ];
     assert assertEq "nulls stripped recursively in lists and nested attrsets"
       (hyprmacLib.filterNullsRecursive {
         items = [
@@ -67,6 +95,33 @@ in
           { keep = "yes"; }
         ];
       };
+    assert assertEq "showMenuBarIcon maps to menuBarStyle"
+      (hyprmacLib.buildUserDefaults {
+        showDockIcon = null;
+        menuBarStyle = null;
+        updatesManagedExternally = null;
+        showMenuBarIcon = false;
+      })
+      { menuBarStyle = "hidden"; };
+    assert assertEq "menuBarStyle wins over showMenuBarIcon"
+      (hyprmacLib.buildUserDefaults {
+        showDockIcon = true;
+        menuBarStyle = "compact";
+        updatesManagedExternally = null;
+        showMenuBarIcon = false;
+      })
+      {
+        showDockIcon = true;
+        menuBarStyle = "compact";
+      };
+    assert assertEq "updatesManagedExternally writes the defaults key"
+      (hyprmacLib.buildUserDefaults {
+        showDockIcon = null;
+        menuBarStyle = null;
+        updatesManagedExternally = true;
+        showMenuBarIcon = null;
+      })
+      { HyprMacUpdatesManagedExternally = true; };
     pkgs.runCommand "hyprmac-lib-json-check" { } ''
       touch "$out"
     '';

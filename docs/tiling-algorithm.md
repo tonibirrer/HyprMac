@@ -45,7 +45,9 @@ set with `togglesplit` comes back as the user's pin.
 
 A window that comes back after a verified close does not use its slot. Its app
 no longer listed it when it went, so discovery never reserved it, and some apps
-(Teams) reuse the id when the window reopens. Discovery reports it in
+(Teams) reuse the id when the window reopens. A window on a Space its display
+does not show is not a close, though its app does not list it either: the
+window server still has it on that Space (see `docs/architecture.md`). Discovery reports it in
 `WindowChanges.reopenedAfterClose`. `ActionDispatcher.applyChanges` drops the
 memory with `TilingEngine.forgetRememberedSlot` before the retile, and the
 window is placed like a new window: the focused tile first, then the walk. A
@@ -121,6 +123,36 @@ produce the characteristic dwindle spiral on wide monitors:
 `togglesplit` (`Hypr+J`) overrides the dwindle direction on the
 focused leaf's parent via `splitOverride`. The override survives
 until the next sibling restructure (insert / remove on that node).
+
+### A refused layout key
+
+`togglesplit`, the keyboard resize and the keyboard swap run the same
+verified pass as any other layout, and only an accepted pass publishes. When the pass is refused,
+the tree goes back to its snapshot and the windows to their frames (issue
+#102 asked to keep the misfit layout instead; the rollback stays). So the
+key does not look dead, `ActionDispatcher` gives the red shake once per
+press, after the pass and all of its recoveries are done
+(`ActionDispatcher.refusalTarget`):
+
+- One window refused (`geometryMismatch`, `outsideUsableFrame`, or a
+  setter it turned down, like Dia's -25205): the shake goes on that
+  window, where the rollback left it. It need not be the focused one.
+- An overlap or an eaten gap names a pair that matched their own tiles one
+  by one, so neither is the misfit: the shake goes on the focused window.
+- A timeout (`cannotComplete`, a spent deadline, readback samples run
+  out), a gone or unreadable window, or a superseded pass refused
+  nothing: no shake. The press may work the next time.
+
+A refusal the adjusted pass fixes is accepted, not refused: a resize that
+asks a window to shrink below what it takes stops at that width, with no
+shake. Background passes (discovery retiles, admissions, the recovery's
+retries, drift re-applies) never shake.
+
+The keyboard swap follows the same rule after its readback, with its own
+text ("Not enough room to swap here") and a beep. A swap the fit check
+refuses before anything moves still shakes the focused window: the known
+minima rule out the swap as a whole and name no window. A move to a
+workspace has its own red shake and is unchanged.
 
 ## Ratio memory
 
@@ -484,7 +516,10 @@ returns `cannotComplete`. That covers a setter, a frame read, or the
 enhanced-UI read that opens a window's writes. Such a call is a timeout,
 not a refusal, and gets one more try with a 0.25-second call timeout and a
 0.75-second deadline (`withTimeoutRecoveryBudget`). A verified layout takes
-that try after its rollback verifies. A tiled drag takes it straight away,
+that try after its rollback verifies. Its rollback runs on the same
+0.25-second call timeout from the start, so it can wait out the write that
+timed out (see **Restoration correspondence is not tiled validity**). A
+tiled drag takes the try straight away,
 on the settle read, the release screen's read, each candidate and each
 rollback. A `cannotComplete` that comes back at once is AX refusing, and
 gets no second try.
@@ -516,6 +551,25 @@ A position-first window whose old size, put at its target origin, would hang
 off the destination screen moves first to a staging origin where that size
 stands on the screen, is sized there, then moves to its target and is sized
 again (`stagingOrigins`).
+
+A window that stays on its screen is staged too when its target size, put
+at its current origin, would hang past the usable frame's right or bottom
+edge (`CrossScreenWriteOrder.decideInPlace`, `inPlaceStagingOrigins`).
+AppKit clamps a size written there at that edge: a 900-wide write at
+x=1300 on the hub's 1920 screen landed 620 wide, and a tall one stopped at
+the Dock. The plain order's last size then has to cross the whole gap, and
+an app that changes its own frame on that write is not corrected. Telegram
+takes 32 pt off its height when a size carries it across its layout switch,
+so every togglesplit back to a stack was refused (issue #99). Staged, the
+window moves first to its target origin pulled in until its old size
+stands inside the rect, then takes size, position and size again
+(`position0`, `size`, `position`, `size2` in the trace). The crossing write
+is then the first size, and the last one puts the height back. This is not
+position-first: there is no settle wait, and its readback still teaches the
+size memory, since the window never left its screen. The AX timeout
+recovery's retry stages the same way, from where the rollback put the
+windows. The adjusted pass, the topology recovery and the tiled drag size in
+place as before. The staging is logged at `.debug`, in the file log only.
 
 A setter can answer `attributeUnsupported` (-25205) whatever the app did with
 it. Dia gives that answer to size writes it carried out (seen live 2026-11-18:
@@ -710,10 +764,16 @@ and HyprMac's dim overlay makes that visible.
 A rollback asks every window to go back exactly where it was. It is verified
 per window against the strict one-point size and position bound. It gets
 at least the timeout recovery's 0.75-second deadline, not the candidate's
-0.36, and the attempt's pass cap never cuts it. It is the safety net: a rollback that
+0.36, and the attempt's pass cap never cuts it. Its AX calls use the
+recovery's 0.25-second timeout, not 0.1. A rollback often runs right after a
+setter that timed out, and the app is still carrying that write out. AX
+gave up on it at 100 ms, but the app applies it anyway and answers nothing
+else until it has. On a 100 ms timeout the rollback then timed out on the
+same window, before a single setter, and left the layout half-applied
+(issue #99: Telegram took 100 to 251 ms to narrow). It is the safety net: a rollback that
 fails leaves the candidate's frames under the old tree. It returns as soon
-as its frames read back stable, so the longer deadline costs a healthy
-rollback nothing. The
+as its frames read back stable, so the longer deadline and timeout cost a
+healthy rollback nothing. The
 pairwise checks are not verdicts on it: two originals that overlapped before
 the candidate ran still overlap after it, and calling that a failed rollback
 would be a lie about correspondence. The overlap is reported separately on
@@ -931,6 +991,34 @@ it. A window back on its tile ends the episode, and a window that
 drifts again long after the re-apply held gets a fresh one. Nothing runs
 while something else owns the geometry: a mouse press, a tiled drag settling,
 a display reconfiguration, or a workspace transition.
+
+### Native full screen
+
+A tiled window in native full screen (the green button, Ctrl-Cmd-F, Split
+View) is never written. It stands at the display's frame, and a size write
+takes it out of full screen (issue #104). It keeps its leaf, so its
+neighbours keep their slots, and its tile is there when it comes back.
+
+- **Drift.** A drifted reading asks `AXFullScreen` before it counts. One in
+  full screen ends its episode and asks for nothing. Only a drifted window is
+  asked, so the AX read is not spent on every tile every poll. Leaving full
+  screen starts from scratch: macOS puts the window back on its tile, and if
+  the tile moved meanwhile, the usual two polls ask for one re-apply.
+- **Passes.** `applyVerifiedLayout` asks `TilingEngine.isInNativeFullScreen`
+  of every member and leaves the ones in full screen out of the attempt
+  (`unwrittenWindowIDs`), like a held member: nothing read, nothing written.
+  It is not a hold. The walk reads the window, so no poll releases it into a
+  retile, and the next pass after it leaves writes it like any member.
+- **Parking.** A workspace switch parks the windows of the workspace it
+  leaves. `WorkspaceManager.hideInCorner` skips one in full screen: it lives
+  on its own Space, and the park write can take it out of full screen. The
+  park repair skips it too, so a full-screen window on a hidden workspace is
+  not re-parked every poll. A floater hidden in full screen keeps no saved
+  frame, and a reveal drops a saved frame instead of writing it while the
+  floater is in full screen. One that leaves full screen while its
+  workspace is hidden comes back on the desktop, and the park repair parks
+  it. With no saved frame, the repair saves the frame it reads first, so
+  the reveal brings it out of the corner. A frame already saved stays.
 
 ### Forced insertion
 
@@ -1597,7 +1685,9 @@ that display instead. The state is not saved: a restart re-tiles.
 
 While a display showing now has a maximized window, the Full menu bar label shows one
 icon in place of the workspace glyphs. Compact fills its one badge instead
-(`3.square.fill`) while the workspace it shows has one. Every start and end shows the switch HUD
+(`3.square.fill`) while the workspace it shows has one. A workspace name shown
+as text, anything but one Latin letter or digit (SF Symbols has badge symbols
+only for those), gets the icon beside it. Every start and end shows the switch HUD
 with `FULLSCREEN` and On or Off, whatever caused it (`TilingEngine.onMaximizeChanged`).
 Workspaces that aren't showing stay quiet.
 

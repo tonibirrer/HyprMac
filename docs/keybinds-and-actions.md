@@ -36,6 +36,7 @@ enum Action: Equatable {
     case saveLayout
     case restoreLayout
     case retileAll
+    case showWindowRules
 }
 ```
 
@@ -214,7 +215,8 @@ app:
   pinned to ws<N>`. Any other return keeps its workspace, including a
   reopen or flap on its own visible workspace. An unpinned app's reopen
   still drifts to the visible workspace.
-- **Never tile apps.** They stay floating and still go to their pin.
+- **Never tile apps, and windows a float rule covers.** They stay floating
+  and still go to their pin.
   `WorkspaceOrchestrator.placePinnedFloater` carries the floater to the
   workspace's display, and parks it with that frame saved when the
   workspace is hidden. A reopened one starts from the frame it reopened at,
@@ -240,6 +242,148 @@ Downgrade: an older build sharing `config.json` over iCloud ignores
 pins are lost on every machine. Keep machines that share a config on a
 build with window rules. No `ConfigMigration` step is involved.
 
+## Float and tile rules
+
+The user's word on what floats. Settings → General → "Float and tile rules"
+lists every rule, with a Float/Tile switch and a remove button on each row.
+
+- **App float** is Never tile: the app's bundle id in `excludedBundleIDs`,
+  the list that has always held it. Configs and Nix modules that set it
+  work unchanged. There is no migration.
+- **App tile and window rules** live in `floatingRules`, written only when
+  there is at least one:
+
+```
+"floatingRules": [
+  { "bundleID": "us.zoom.xos", "action": "float", "match": { "titleIs": "Zoom Meeting" } },
+  { "bundleID": "com.microsoft.teams2", "action": "tile", "match": { "titleContains": "Meeting" } },
+  { "bundleID": "com.apple.FaceTime", "action": "tile", "match": { "titleIs": "FaceTime" } }
+]
+```
+
+`action` is `float` or `tile`. `match` holds exactly one criterion: `titleIs`
+(the exact title) or `titleContains` (ignoring case). With no `match` the rule
+covers the app. There is no rule for windows above normal windows
+(picture-in-picture, call pop-ups): discovery binds only layer-0 windows, so
+those are never managed and already float.
+
+**Precedence**, highest first: Quick Look previews and windows on a disabled
+monitor (always float, outside rules); the user's own choice for that window
+(below); a window rule, the first that matches in list order; the app's rule;
+HyprMac's automatic logic (a window whose size AX can't set floats). A hand
+edit that puts an app in `excludedBundleIDs` and gives it an app tile rule
+floats it, as before tile rules existed. Settings never makes that state:
+picking one removes the other.
+
+A first Hypr+T on a window that keeps a length no slot can hold (its own
+fixed-size record, or its app's hint at the length it stands at) is refused
+with the shake before anything moves; a second within 5 s tries for real, in
+case the app let go of it.
+
+**The user wins.** A direct action on a window beats every rule for it, Never
+tile included, until the window closes: Hypr+T, tiling
+or untiling it in the scratchpad, and the dedicated workspace move
+(`FloatingWindowController.noteManualChoice`). No rule refuses those. Only a
+window that can't take a tile fails, as before: the red shake, or a float in
+place, with no retry loop. Rules then leave that window alone: a rule edit
+skips it, the late-title re-check skips it, and Retile All keeps a window the
+user tiled by hand tiled. A window floated by hand goes back to tiling on
+Retile All, as it always did. The choice is forgotten when the window closes
+(fully forgotten, its app quit, or reopened after a verified close).
+
+A tile rule never tiles a window HyprMac can't resize. At admission it stays
+floating with one `.notice` line; from the overlay or the menu it gets the red
+shake and no rule is saved. The same precedence answers at every place that
+asked about Never tile: admission (`WindowDiscoveryService.admitNew`), startup
+and Retile All (`FloatingWindowController.autoFloatReason`), a move to a
+workspace and the scratchpad (`isNeverTile`, `floatRule(for:)`).
+
+**The window rules overlay**, `showWindowRules`, default Hypr+I:
+
+```json
+{"showWindowRules":{}}
+{"action":{"showWindowRules":{}},"keyCode":34,"modifiers":1}
+```
+
+A small card over the focused window, fixed when the key is pressed. It
+shows the app, the window's title and the rule that covers it, and offers
+permanent rules only (floating or tiling one window once is Hypr+T): always
+float or always tile all of the app's windows (the one in effect is not offered again); always
+float or always tile windows whose title is, or contains, the text in an
+editable field prefilled with the window's title, which the user trims (a
+Teams chat window carries the chat's name, so "Chat |" or the app name is the
+usual edit); and forget the rule that covers it. Up and Down choose, Return
+applies, Esc closes, and a mouse works. The title field and its is/contains
+switch appear only under a picked title row; the field takes the typing and
+Tab switches is/contains. Until then, the title rows say "edit title…". A click
+on an app row or Forget applies it at once. A click on a title row picks it
+and opens the field, like the arrow keys; a second click on the row (its ↩
+chip included) or Return applies it. Hypr+I again closes it, and so does moving on: a
+click elsewhere, another app coming forward, any other HyprMac action, or the
+window going away. It is the same glass card, type and key chips as Hypr+K,
+and it never activates HyprMac: a non-activating key panel takes the keys,
+and closing hands focus back to the window. A new
+rule goes ahead of the app's older ones. Forget removes the rule that decides
+the window: a title rule, the app tile rule, or the app from Never tile. Any
+rule set here for a window also drops the user's hand choice for it: it is the
+newest word. Hypr+I is added for existing configs by `mergeNewDefaults` only
+when the chord is free; no `ConfigMigration` step is involved.
+
+**The menu bar's "Focused window" section** takes the window that had focus
+when the menu opened, and acts on it whatever hover does while the menu is up
+(hover focus is paused while a HyprMac panel is open). It shows the rule that
+covers it, "Edit rule for this window…" (the overlay), "Always float all
+<App> windows", "Always tile all <App> windows", and "Forget rule for this
+window". Rows wrap to two lines.
+
+**After a failed tile.** When HyprMac tried to tile a new window, failed, and
+floated it in place (`AdmissionRecovery`), it offers once per app, a moment
+later: "<App> window couldn't tile. Always float windows like this?" with
+"Choose…" (the overlay on that window) and "Not now". It is HyprMac's own
+panel, takes no focus, needs no notification permission, and hides after
+10 s. Not shown when the window tiled meanwhile, a rule covers it, or the user
+toggled it; not for a window that is simply not resizable. Asked apps are kept
+per Mac in UserDefaults (`FailedTilePromptedApps`), not in the config.
+
+**Live, for edits on this Mac.** A change made in Settings, the menu bar or the
+overlay (`UserConfig.floatingRulesEdited`) re-applies to open windows whose
+verdict changed (`FloatingWindowController.applyRuleChange`). A change that
+arrives by reload, from iCloud, a Nix rebuild or a hand edit, or from Reset
+all settings (`floatingRulesReloaded`), moves nothing open, as Never tile
+edits never did: it reaches new windows, Hypr+T and Retile All. Mid display
+transition a local edit waits until the screens settle, and a window it moves
+leaves any maximize first. On a local edit, one that a rule now floats
+floats, back to its pre-tile frame when that is on its screen; one that a
+tile rule now covers, or whose float rule is gone, tiles if it can. A window
+with a hand choice, scratchpad members, hidden windows and windows on a
+disabled monitor keep what they have. A window on a hidden workspace changes
+state now and shows it on reveal.
+
+**Windows that hide on close.** Mail and Teams keep a closed window's id and
+show it again on reopen, so HyprMac sees it return, not arrive. Back after a
+verified close, it gets the current rules like a new window: a rule that
+floats it floats it, a tile rule tiles it when HyprMac can resize it, and the
+late-title re-check starts again, so a rule added while it was closed counts.
+With no rule it keeps what it had: one a since-removed float rule floated
+stays floating until Hypr+T or Retile All. A window back from a minimize,
+Cmd-H, another Space or a native full-screen app in front is the same window
+and keeps its state and the user's choice. Logs: `reopen: <id> <rule> — floating it` (or `tiling it`).
+
+**Late titles.** Apps often name a window a moment after it opens. A new
+window of an app with title rules, that no window rule matched at first sight,
+is asked again at 0.5, 1, 2 and 4 s when its title has changed. The first
+match applies once, and later title changes are ignored. A window the user
+floated or tiled in between is skipped. Logs: `title rule re-check: <id> now
+matches …`.
+
+Downgrade: an older build ignores `floatingRules` and drops it on its next
+save, like `windowRules`. App floats survive, since they are
+`excludedBundleIDs`. The array decodes per element: a rule with an unknown
+action or a malformed match (including `"match": null` and an unknown key such
+as `raised`, which an unreleased build wrote) is logged and dropped alone. Nix
+strips nulls before it writes the file, so the Home Manager module stops the
+switch on a `match = null` instead (`docs/nix.md`).
+
 ## Workspace names
 
 `workspaceNames` in `config.json` gives workspaces 1–10 an optional name.
@@ -252,8 +396,13 @@ Settings → General → "Workspace names" edits it:
 A set name replaces the number in the switch HUD, the menu bar panel
 (buttons, tooltips), the workspace pickers in Settings and the
 "is full" flash. Overview cards show it after the number (the digit
-keys still switch by number) and its search matches it. The menu bar
-glyphs, the keybind list and log lines keep the number. All readers go through
+keys still switch by number) and its search matches it. The Compact
+menu bar style puts a name that is one Latin letter or digit (SF Symbols
+has badge symbols only for those) in the badge in place of the number
+(`w.square`, filled and circled as the number would be). Any other name
+replaces the badge with text, in full, beside the fullscreen icon while
+the workspace has a maximized window. The Full menu bar glyphs, the
+keybind list and log lines keep the number. All readers go through
 `UserConfig.workspaceDisplayName`; a missing or blank name falls back to
 the number. Keys other than "1"…"10" and empty names are dropped on load,
 and an unreadable value costs only the names. An older build ignores the
@@ -346,7 +495,7 @@ Malformed payloads are handled defensively rather than crashing.
   presence marks the new bracket schema.
 - **Core fields**: the `keybinds` array, `gapSize`, `outerPadding` and
   `enabled` stay strict, since every build since v0.4.2 writes them with
-  these types. `version` stays strict too, because it will pick which
+  these types. `version` stays strict too, because it picks which
   migrations run.
 
 ## Per-element tolerance
@@ -389,27 +538,36 @@ layout actions.
 
 ## Schema versioning
 
-`SavedConfig` carries an optional `version: Int?`:
+`config.json` carries a top-level `version`. The current schema is 2
+(`ConfigMigration.currentVersion`), and every save writes it:
+`UserConfig.makeSavedConfig` sets `version: ConfigMigration.currentVersion`.
 
-```swift
-struct SavedConfig: Codable {
-    let version: Int?  // nil for v1 (the implicit version)
-    // ...
-}
-```
+`SavedConfig.version` is an `Int?` so older files still decode. A file with no
+`version` key reads as version 1 (`ConfigMigration.schemaVersion(of:)`), which
+covers every config written before the bump.
 
-The field is declared but not currently emitted. `ConfigMigration.currentVersion`
-is `1`; the encoder constructs `SavedConfig(version: nil, ...)` so
-the encoded JSON does not gain a `version` key. This keeps the wire
-format byte-equal for unchanged settings — important when a user's
-config round-trips through iCloud sync between machines on
-different HyprMac versions.
+Steps gated on the version run only when the loaded file is older:
 
-The first concrete schema bump will be the moment to start
-emitting a value. The decoder already maps `nil → 1`; bumping to
-v2 means setting `version = 2` on encode, adding a v1 → v2 migration
-case in `ConfigMigration`, and updating `KeybindDecoderToleranceTests`
-to round-trip both shapes.
+- v1 → v2: Hypr+F moved from `moveToNextEmptyWorkspace` to `toggleMaximize`
+  (`ConfigMigration.migrateHyprFToMaximize`). It rewrites the bind only while
+  Hypr+F is still the shipped default and nothing else is bound to maximize.
+  The next save writes `version: 2`, so it runs once.
+
+Other keybind moves (`migrateToggleFloating`, `migrateFocusFloating`) are not
+gated on the version. They run on every load and leave a customized bind alone.
+
+A file without `version` runs the v1 → v2 step on every load until a save
+writes the key. Hand-written and Nix-managed files should set `version = 2`;
+the Nix module adds it when `settings` leaves it out.
+
+An older build that predates the bump reads `version` as an unknown key and
+drops it on its next save, so the file reads as v1 again. That is safe: the
+new build runs the v1 → v2 step again, and it changes only a Hypr+F that is
+still the old default.
+
+A future bump raises `currentVersion`, adds a step in `ConfigMigration` gated
+on the old version, and updates `ConfigMigrationTests` and
+`KeybindDecoderToleranceTests` for both shapes.
 
 ## Monitor-config split
 
@@ -429,17 +587,19 @@ Two on-disk files:
   through iCloud Drive clobbered each machine's setup. The status bar
   export keys `statusExportEnabled` and `statusHookCommand` live here
   too, set by hand with no Settings UI (see [status-bar.md](status-bar.md)).
-  So does `externalControlEnabled` (see [external-control.md](external-control.md)).
+  So does `externalControlEnabled`, which Settings → General → System turns
+  on and off (see [external-control.md](external-control.md)).
   HyprMac watches this file too and reloads it on change.
 
 A file HyprMac can't decode is copied to `<name>.unreadable` before a save
 overwrites it. A file that exists but won't open is not overwritten at all: the
 save is skipped until it opens again. `<name>.replaced` holds
-what iCloud set up or a reset replaced. Reading never touches the file: HyprMac
+what iCloud set up or a reset replaced, including Keys → Reset to defaults. Reading never touches the file: HyprMac
 runs on defaults until a save would replace it. With iCloud sync on, a launch
 that can't read the linked file holds `config.json` saves instead. A launch can
 also replace a regular local file with the link, keeping it as `<name>.replaced`.
-If the `.unreadable` copy fails, the save is skipped. A copy
+If the `.unreadable` copy fails, the save is skipped. If a reset can't keep its
+`.replaced` copy, it changes nothing. A copy
 never overwrites an older one. Different content goes to `<name>.unreadable.2`,
 then `.3`, and identical content is not copied twice. See Persistence in [architecture.md](architecture.md).
 
@@ -633,6 +793,90 @@ Pinned by the double tap tests in `PhysicalCapsLockTests`.
 `.warning`. Invalid color strings fall back to the system default
 silently rather than crashing.
 
+## Config key reference
+
+Every key HyprMac reads from its two config files. "Range" is what Settings
+offers; a hand-edited value outside it is noted where HyprMac treats it
+differently. A missing optional key uses its default. "File only" means no
+Settings control writes it. Tabs and panels are named as Settings shows them.
+
+### `config.json`
+
+Synced over iCloud when sync is on.
+
+| Key | Type | Range | Default | Changed in Settings |
+| --- | --- | --- | --- | --- |
+| `version` | integer | 2 | written as 2; missing reads as 1 | File only (see "Schema versioning") |
+| `keybinds` | array of keybinds | — | required; missing built-in binds are added at load | Keys |
+| `gapSize` | number (px) | 0–32, step 2 | required; 8 | Layout → Gaps → Inner gap |
+| `outerPadding` | number (px) | 0–32, step 2 | required; 8 | Layout → Gaps → Outer padding |
+| `enabled` | boolean | — | required; `true` | General → Status, the menu bar, Hypr+P |
+| `hyprKey` | string | `capsLock`, `backslash`, `f13`…`f20`, `leftOption`, `rightOption`, `leftCommand`, `rightCommand`; also `tab`, `grave`, `leftShift`, `rightShift`, `leftControl`, `rightControl` (not recommended) | `capsLock` | Keys → Hypr key |
+| `doubleTapHyprTogglesCapsLock` | boolean | — | `false` | Keys → Hypr key |
+| `focusFollowsMouse` | boolean | — | `true` | General → Mouse |
+| `mouseHoverPollHz` | integer (Hz) | 60, 120, 240; other values show as Custom, below 30 runs at 30 | 120 | General → Mouse → Hover response |
+| `keepCursorOnWorkspaceSwitch` | boolean | — | `false` | General → Mouse |
+| `excludedBundleIDs` | array of bundle IDs | — | `com.apple.FaceTime`, `com.apple.systempreferences` | General → Float and tile rules (Never tile) |
+| `floatingRules` | array of rules | see "Float and tile rules" | none | General → Float and tile rules, the menu bar, Hypr+I |
+| `windowRules` | array of rules | see "Window rules" | none | General → Pin apps |
+| `workspaceNames` | object, `"1"`…`"10"` → name | non-empty names | none | General → Workspace names |
+| `restoreLayoutOnLaunch` | boolean | — | `false` | General → Layouts |
+| `overlayAppearance` | string | `system`, `light`, `dark` | `system` | General → System |
+| `overlayAccentHex` | hex color | — | none (cyan and magenta) | Layout → Focus appearance |
+| `showFocusBorder` | boolean | — | `false` | Layout → Focus appearance → Focus indicator |
+| `focusBracketStyle` | string | `rounded`, `off` | `rounded` | Layout → Focus appearance → Focus indicator |
+| `focusBracketColorHex` | hex color | — | none (black) | Layout → Focus appearance |
+| `focusBracketRadius` | number (pt) | 0–32 | 20 | Layout → Focus appearance → Mark roundness |
+| `focusBracketThickness` | number (pt) | 1–6, step 0.5 | 4.5 | Layout → Focus appearance → Mark thickness |
+| `focusBracketLength` | number (pt) | 4–40; a file value is clamped to it | 15 | Layout → Focus appearance → Mark length |
+| `focusBorderColorHex` | hex color | — | none (cyan) | Layout → Focus appearance → Tiled window color |
+| `floatingBorderColorHex` | hex color | — | none (magenta) | Layout → Focus appearance → Floating window color |
+| `focusBorderFlash` | boolean | — | `true` | Layout → Focus appearance → Flash on focus change |
+| `animateFocusIndicator` | boolean | — | `true` | Layout → Focus appearance → Animate focus moves |
+| `dimInactiveWindows` | boolean | — | `true` | Layout → Focus appearance |
+| `dimIntensity` | number, 0–1 | 0–0.27; higher is file only | 0.135 | Layout → Focus appearance |
+| `chromeFadeDurationSec` | number (s) | 0–1 | 0.13 | Layout → Focus appearance → Fade duration |
+| `windowCornerRadius` | number (pt) | 0–32 | none (16 on macOS 26 and later, 10 before) | Layout → Focus appearance |
+| `scratchpadTileByDefault` | boolean | — | `true` | Layout → Scratchpad |
+| `scratchpadRegionInset` | number, fraction | 0–0.15 | 0.06 | Layout → Scratchpad → Layer padding |
+| `showMenuBarIndicator` | boolean | — | `true` | Legacy. File only; read once to pick the first menu bar style, then ignored |
+
+Corners and window borders at once (`focusBracketStyle` `rounded` with
+`showFocusBorder` `true`) is file only. Settings keeps it and shows it as
+"Both (saved)".
+
+### `monitor-config.json`
+
+Per Mac, never synced. Monitor names are `NSScreen.localizedName`, as
+Settings shows them.
+
+| Key | Type | Range | Default | Changed in Settings |
+| --- | --- | --- | --- | --- |
+| `maxSplitsPerMonitor` | object, name → integer | 1–7 | 3 | Layout → Per-Monitor Settings → Max splits |
+| `disabledMonitors` | array of names | — | none | Layout → Per-Monitor Settings (the switch by each name) |
+| `outerPaddingPerMonitor` | object, name → `top`/`left`/`bottom`/`right` | each side optional | none (`outerPadding`) | Layout → Per-Monitor Settings → Edge padding |
+| `workspaceMonitorsPerDisplaySet` | array of `{displays, workspaceMonitors}` | workspaces 1–10 | none | Layout → Per-Monitor Settings → Workspaces |
+| `workspaceMonitors` | object, name → workspaces | 1–10 | none (formula homes) | File only; the fallback for display sets with no entry |
+| `externalControlEnabled` | boolean | — | `false` | General → System → Allow other apps to control HyprMac |
+| `statusExportEnabled` | boolean | — | `false` | File only (see [status-bar.md](status-bar.md)) |
+| `statusHookCommand` | string | — | none | File only (see [status-bar.md](status-bar.md)) |
+
+Legacy keys, read for a one-time migration and never written:
+`maxSplitsPerMonitor` and `disabledMonitors` in `config.json` (see
+"Monitor-config split"), and `topPaddingPerMonitor` in `monitor-config.json`.
+
+### Per-Mac preferences
+
+Per-Mac options that are not in either file live in HyprMac's preferences
+(`com.zachgray.HyprMac`), never synced. iCloud sync and the update switches
+live there too.
+
+| Key | Type | Range | Default | Changed in Settings |
+| --- | --- | --- | --- | --- |
+| `showDockIcon` | boolean | — | `false` | General → System → Show in Dock |
+| `menuBarStyle` | string | `full`, `compact`, `hidden` | `full` | General → System → Menu bar |
+| `HyprMacUpdatesManagedExternally` | boolean | — | `false` | `defaults` only; read at launch. `true` turns off the in-app updater for a copy something else updates (see README) |
+
 ## Hand-editing config.json
 
 Config lives at `~/Library/Application Support/HyprMacExperiments/config.json`
@@ -690,9 +934,12 @@ every JSON example in this file.
 - Numbers: 1=18, 2=19, 3=20, 4=21, 5=23, 6=22, 7=26, 8=28, 9=25, 0=29
 - Return=36, Space=49, Tab=48, Delete=51, Escape=53, Grave/Backtick=50
 
-**Other config fields**: `gapSize`, `outerPadding`, `enabled`,
-`focusFollowsMouse`, `excludedBundleIDs` (bundle IDs that never
-tile — auto-float on discovery, and Hypr+T refuses to tile them),
+**Other config fields** (all keys, with types and defaults, are in
+"Config key reference" above): `gapSize`, `outerPadding`, `enabled`,
+`focusFollowsMouse`, `excludedBundleIDs` (Never tile: bundle IDs that
+always float — auto-float on discovery; Hypr+T still tiles one by hand, and
+a window tile rule can take one window out, see "Float and tile rules"),
+`floatingRules` (app tile and window rules, see "Float and tile rules"),
 `windowRules` (per-app workspace pins, see "Window rules"), `disabledMonitors` (in `monitor-config.json`: monitor names
 matching `NSScreen.localizedName`, excluded from tiling entirely),
 `outerPaddingPerMonitor` (in `monitor-config.json`: per-side outer

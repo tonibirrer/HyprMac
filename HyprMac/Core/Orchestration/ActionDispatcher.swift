@@ -221,6 +221,8 @@ final class ActionDispatcher {
     var saveLayout: () -> Void = {}
     var restoreLayout: () -> Void = {}
     var retileAll: () -> Void = {}
+    // the window rules overlay on the focused window; WindowManager owns it
+    var showWindowRules: () -> Void = {}
     // switch to a pinned new window's workspace and focus it
     var followPinnedWindow: (CGWindowID, Int) -> Void = { _, _ in }
     // keep drift off a window sent to the cursor's monitor, and end that
@@ -228,6 +230,9 @@ final class ActionDispatcher {
     var endDriftExemption: (CGWindowID) -> Void = { _ in }
     // drop a window's admission retry
     var cancelAdmissionRecovery: (CGWindowID, String) -> Void = { _, _ in }
+    // a layout key was refused: the window to shake, where it stands, the
+    // text. nil flashes through the focus border; tests replace it
+    var layoutRefused: ((CGWindowID, CGRect, String) -> Void)?
 
     /// A window this discovery pass sends to the cursor's monitor.
     struct CursorMove: Equatable {
@@ -342,6 +347,9 @@ final class ActionDispatcher {
         // no remembered slot, so smart insert tries the focused tile first
         for id in changes.reopenedAfterClose {
             tilingEngine.forgetRememberedSlot(id)
+            // closed and opened again: a hand choice belonged to its last
+            // life. discovery already applied the current rules to it
+            floatingController.forgetManualChoice(id)
         }
         // the workspace retile below skips the scratchpad's tree, so the layer
         // re-lays its own members here
@@ -365,6 +373,7 @@ final class ActionDispatcher {
                 changes.returned.isEmpty ? nil : "returned=\(changes.returned.map(\.windowID).sorted())",
                 changes.screenDrift.isEmpty ? nil : "drift=\(changes.screenDrift.map(\.windowID).sorted())",
                 changes.unfloated.isEmpty ? nil : "unfloated=\(changes.unfloated.sorted())",
+                changes.ruleFloated.isEmpty ? nil : "ruleFloated=\(changes.ruleFloated.sorted())",
                 changes.tabSwitches.allSatisfy(\.keepsFrame) ? nil
                     : "tab=\(changes.tabSwitches.filter { !$0.keepsFrame }.map(\.shown.windowID).sorted())",
             ].compactMap { $0 }.joined(separator: " ")
@@ -745,6 +754,8 @@ final class ActionDispatcher {
             restoreLayout()
         case .retileAll:
             retileAll()
+        case .showWindowRules:
+            showWindowRules()
         }
 
         // let the Tour try-it hint (and any future observers) react. cheap —
@@ -786,6 +797,7 @@ final class ActionDispatcher {
         case .saveLayout:          return "saveLayout"
         case .restoreLayout:       return "restoreLayout"
         case .retileAll:           return "retileAll"
+        case .showWindowRules:     return "showWindowRules"
         }
     }
 
@@ -932,8 +944,9 @@ final class ActionDispatcher {
                     let homeName = workspaceManager.homeScreenForWorkspace(workspace)?.localizedName ?? "nil"
                     hyprLog(.notice, .orchestration, "assignNewWindow: '\(window.title ?? "?")' (\(window.windowID)) frame=\(frameDesc) physical=\(physicalName) cursor=\(cursor.localizedName) → ws\(workspace) home=\(homeName)")
                     // measurement only, see DeclaredSizeLimits
-                    let limits = DeclaredSizeLimits.read(windowID)?.logText ?? "none"
-                    hyprLog(.notice, .tiling, "declared limits: wid=\(windowID) bundle=\(window.bundleID ?? "none") \(limits)")
+                    let declared = DeclaredSizeLimits.read(windowID)
+                    hyprLog(.notice, .tiling, "declared limits: wid=\(windowID) bundle=\(window.bundleID ?? "none") \(declared?.logText ?? "none")")
+                    tilingEngine.watchDeclaredLimits(window, readAtAssign: declared)
                 }
                 workspaceManager.assignWindow(windowID, toWorkspace: workspace)
             },
@@ -1200,8 +1213,9 @@ final class ActionDispatcher {
     /// Candidates are pre-filtered to the focused window's own screen so
     /// a tied directional pick cannot drift across monitors. Rejected
     /// before any mutation when `canSwapWindows` reports a min-size
-    /// violation. `swapWindows` owns its own snapshot and revert, and a
-    /// refusal surfaces a `flashError`.
+    /// violation, with the red shake on the focused window. A swap refused
+    /// after the readback shakes the window the failure names, and one
+    /// rolled back for a timeout shakes nothing (`showRefusal`).
     private func swapInDirection(_ direction: Direction) {
         guard let focused = currentFocusedWindow() else { return }
         guard !stateCache.floatingWindowIDs.contains(focused.windowID) else { return }
@@ -1251,13 +1265,19 @@ final class ActionDispatcher {
             return
         }
 
-        // swapWindows handles its own snapshot/revert. flashError on false.
-        let ok = tilingEngine.swapWindows(focused, target, onWorkspace: workspace, screen: screen)
-        if !ok {
-            rejectSwap(focused, reason: "swap overflows min-size constraints (post-readback)")
+        // the engine owns the snapshot and revert. a refusal shakes the
+        // window the failure names, a timeout nothing (see showRefusal)
+        guard let outcome = tilingEngine.swapWindowsOutcome(focused, target,
+                                                            onWorkspace: workspace, screen: screen) else {
+            rejectSwap(focused, reason: "swap would violate min-size constraints")
+            return
+        }
+        if case .accepted = outcome {} else {
             // the revert retiled — sync the cache, but don't warp the
             // cursor: nothing moved from the user's point of view.
             updatePositionCache()
+            showRefusal(outcome, focused: focused, action: "swapDirection",
+                        message: Self.swapRefusedMessage, beep: true)
             return
         }
         if layer != nil { scratchpadLayoutChanged() }
@@ -1279,14 +1299,16 @@ final class ActionDispatcher {
         return (workspaceManager.workspaceForScreen(screen), screen)
     }
 
-    /// Beep and flash a red border around `window` when a keyboard swap is
-    /// rejected.
+    private static let swapRefusedMessage = "Not enough room to swap here"
+
+    /// Beep and flash a red border around `window` when the fit check
+    /// refuses a keyboard swap before anything moves. The known minima
+    /// rule the swap out as a whole, so the focused window takes it.
     func rejectSwap(_ window: HyprWindow, reason: String) {
         hyprLog(.debug, .orchestration, "\(reason) — rejected swap")
         NSSound.beep()
         if let frame = window.frame {
-            focusBorder.flashError(around: frame, windowID: window.windowID,
-                                   message: "Not enough room to swap here")
+            shake(window.windowID, frame: frame, message: Self.swapRefusedMessage)
         }
     }
 
@@ -1464,9 +1486,11 @@ final class ActionDispatcher {
               !stateCache.floatingWindowIDs.contains(focused.windowID),
               let (workspace, screen) = tilingContext(for: focused) else { return }
 
-        tilingEngine.resizeInDirection(focused, direction: direction, onWorkspace: workspace, screen: screen)
+        let outcome = tilingEngine.resizeInDirection(focused, direction: direction,
+                                                     onWorkspace: workspace, screen: screen)
         if workspace == ScratchpadController.workspace { scratchpadLayoutChanged() }
         updatePositionCache()
+        showRefusal(outcome, focused: focused, action: "resizeDirection", message: Self.layoutRefusedMessage)
     }
 
     /// Toggle the BSP split direction at the focused leaf's parent.
@@ -1476,9 +1500,77 @@ final class ActionDispatcher {
 
         hyprLog(.debug, .orchestration, "toggleSplit on '\(focused.title ?? "?")'")
 
-        tilingEngine.toggleSplit(focused, onWorkspace: workspace, screen: screen)
+        let outcome = tilingEngine.toggleSplit(focused, onWorkspace: workspace, screen: screen)
         if workspace == ScratchpadController.workspace { scratchpadLayoutChanged() }
         updatePositionCache()
+        showRefusal(outcome, focused: focused, action: "toggleSplit", message: Self.layoutRefusedMessage)
+    }
+
+    // MARK: - refused layout keys
+
+    /// The window to shake when a layout key's pass was refused, or nil.
+    ///
+    /// The window the failure names, when one window turned the layout
+    /// down. A pair that only failed together (an overlap, an eaten gap)
+    /// matched its own tiles one by one, so neither is the misfit: the
+    /// shake goes on the window the key acted on. Nothing for a timeout, a
+    /// gone or unreadable window, or a superseded pass: none of those is a
+    /// refusal, and the key may work on the next press. A rollback that
+    /// did not verify (`degraded`) still shakes; the layout was refused
+    /// all the same.
+    static func refusalTarget(_ outcome: TilingEngine.LayoutApplicationOutcome?,
+                              _ focusedID: CGWindowID) -> CGWindowID? {
+        let reason: FrameSizingFailure
+        switch outcome {
+        case nil, .accepted: return nil
+        case let .rejectedRestored(r, _, _): reason = r
+        case let .degraded(r, _, _, _, progress):
+            // an admission's timed-out pass kept in place. never a key's,
+            // but it refused nothing either
+            if progress.keptWithoutRollback { return nil }
+            reason = r
+        }
+        let named = reason.refusingWindowIDs
+        switch named.count {
+        case 0: return nil
+        case 1: return named[0]
+        default: return focusedID
+        }
+    }
+
+    private static let layoutRefusedMessage = "Won't fit this layout"
+
+    /// One red shake for a layout key the engine refused and rolled back
+    /// (#102), on the window that did not fit, where it stands now. Only
+    /// the keys call this: background passes stay quiet. `beep` only
+    /// sounds with a shake.
+    private func showRefusal(_ outcome: TilingEngine.LayoutApplicationOutcome?,
+                             focused: HyprWindow, action: String, message: String,
+                             beep: Bool = false) {
+        guard let outcome, let reason = TilingEngine.failure(of: outcome) else { return }
+        guard let id = Self.refusalTarget(outcome, focused.windowID) else {
+            hyprLog(.notice, .orchestration, "\(action) refused without a shake: reason=\(reason.trace)"
+                    + " — nothing turned the layout down")
+            return
+        }
+        let frame = outcome.actualFrames[id]
+            ?? stateCache.cachedWindows[id]?.frame
+            ?? (id == focused.windowID ? focused.frame : nil)
+        guard let frame else {
+            hyprLog(.notice, .orchestration, "\(action) refused: wid=\(id) reason=\(reason.trace) — no frame to shake")
+            return
+        }
+        hyprLog(.notice, .orchestration, "\(action) refused: shaking wid=\(id) reason=\(reason.trace)")
+        if beep { NSSound.beep() }
+        shake(id, frame: frame, message: message)
+    }
+
+    private func shake(_ id: CGWindowID, frame: CGRect, message: String) {
+        if let layoutRefused {
+            layoutRefused(id, frame, message)
+        } else {
+            focusBorder.flashError(around: frame, windowID: id, message: message)
+        }
     }
 }
 

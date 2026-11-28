@@ -71,6 +71,10 @@ struct WindowChanges {
     /// resizable. The service cleared their floating flag; the retile
     /// tiles them like any other member of their workspace.
     var unfloated: Set<CGWindowID> = []
+    /// Windows a title-decided rule floated once their title arrived. The
+    /// service set their floating flag; the retile takes them out of their
+    /// tree where they stand.
+    var ruleFloated: Set<CGWindowID> = []
     /// Subset of `returned` that came back after a verified close: hidden
     /// as absent from its app's list, so never reserved (Teams keeps the id
     /// across a close and reopen). The caller places it like a new window.
@@ -88,7 +92,7 @@ struct WindowChanges {
     /// when the shown tab does not stand in the frame the hidden one had.
     var needsRetile: Bool {
         !newWindows.isEmpty || !goneIDs.isEmpty || !returned.isEmpty || !screenDrift.isEmpty
-            || !unfloated.isEmpty || tabSwitches.contains { !$0.keepsFrame }
+            || !unfloated.isEmpty || !ruleFloated.isEmpty || tabSwitches.contains { !$0.keepsFrame }
     }
 }
 
@@ -142,12 +146,15 @@ final class WindowDiscoveryService {
     /// not pull the user to its workspace.
     private var minimizedOrAppHiddenIDs: Set<CGWindowID> = []
 
-    /// Reserved hidden ids where AX could not answer when they vanished,
-    /// so the reservation is a guess, with the cycles spent asking. Re-checked
-    /// until AX gives a real answer or the budget runs out (then it stays
-    /// reserved — the safe side).
-    private var unverifiedReservedIDs: [CGWindowID: Int] = [:]
-    private static let maxReverifyAttempts = 5
+    /// Reserved hidden ids still asked about each cycle, one check per id.
+    /// A reservation not in here is settled: AX said minimized, Cmd-H'd or
+    /// listed. See `ReservationCheck.step` for every transition.
+    private var reservationChecks: [CGWindowID: ReservationCheck] = [:]
+    /// Where the window server last placed each known missing window that it
+    /// had on another Space. Sticky: a failed or missing answer keeps it, and
+    /// only a positive answer elsewhere, or the window's return, ends it.
+    private var offSpaceSeen: [CGWindowID: OffSpaceStanding] = [:]
+    static let maxReverifyAttempts = 5
 
     /// When each id went gone-but-pid-alive. A return within seconds is a
     /// flap — a stale/partial AX snapshot, not a real minimize — and each
@@ -213,7 +220,8 @@ final class WindowDiscoveryService {
          workspaceManager: WorkspaceManager,
          bundleIDForPID: @escaping (pid_t) -> String? = { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier },
          isWindowSizeSettable: @escaping (HyprWindow) -> Bool? = { $0.isSizeSettable },
-         isWindowFullscreen: @escaping (HyprWindow) -> Bool = { $0.isFullscreen }) {
+         isWindowFullscreen: @escaping (HyprWindow) -> Bool = { $0.isFullscreen },
+         windowTitle: @escaping (HyprWindow) -> String? = { $0.title }) {
         self.stateCache = stateCache
         self.accessibility = accessibility
         self.displayManager = displayManager
@@ -221,7 +229,10 @@ final class WindowDiscoveryService {
         self.bundleIDForPID = bundleIDForPID
         self.isWindowSizeSettable = isWindowSizeSettable
         self.isWindowFullscreen = isWindowFullscreen
+        self.windowTitle = windowTitle
     }
+
+    private let windowTitle: (HyprWindow) -> String?
 
     /// Known windows the last cycle held because AX could not read them.
     /// Kept so the outage is logged at its edges rather than every cycle.
@@ -232,6 +243,14 @@ final class WindowDiscoveryService {
     /// When each listed-but-off-screen window was first missed, for the
     /// hold's span.
     private var listedSince: [CGWindowID: Date] = [:]
+    /// Known windows the last cycle held because a native full-screen Space
+    /// is in front of their display. Held for as long as it is.
+    private var heldBehindFullScreenIDs: Set<CGWindowID> = []
+    /// Known windows the last cycle read on a native full-screen Space a
+    /// display shows, kept while they are missing. Leaving full screen, the
+    /// app lists none of its windows for a moment (#104), and this is how
+    /// that gap is told from a close.
+    private var inFullScreenIDs: Set<CGWindowID> = []
 
     /// How long a window its app still lists is held after it leaves the
     /// screen. Long enough for a native full-screen excursion that lasts a
@@ -241,7 +260,9 @@ final class WindowDiscoveryService {
 
     /// Every known window the last cycle held, for whatever reason. A tile
     /// pass between polls keeps their leaves and writes them nothing.
-    var heldWindowIDs: Set<CGWindowID> { heldUnreadableIDs.union(heldListedIDs).union(tabHolds.keys) }
+    var heldWindowIDs: Set<CGWindowID> {
+        heldUnreadableIDs.union(heldListedIDs).union(heldBehindFullScreenIDs).union(tabHolds.keys)
+    }
 
     /// How long until the earliest off-screen or tab hold runs out, so the
     /// caller can poll then rather than at the next reconcile. nil without
@@ -249,6 +270,7 @@ final class WindowDiscoveryService {
     var secondsUntilAHoldEnds: TimeInterval? {
         let now = self.now()
         let ends = listedSince.values.map { $0.addingTimeInterval(Self.listedHoldSpan) }
+            .filter { $0 > now }
             + tabHolds.values.map { $0.since.addingTimeInterval($0.reason.span) }
         return ends.min().map { max(0.1, $0.timeIntervalSince(now)) }
     }
@@ -287,6 +309,14 @@ final class WindowDiscoveryService {
     /// What the window server shows on screen, front to back. Asked only
     /// when a window left with nothing read in its frame.
     var onScreenWindows: () -> [StackedWindow] = { WindowStacking.onScreen() ?? [] }
+    /// What the window server says of the given missing windows: which are
+    /// on a Space their display does not show (`WindowSpaces.answers` in the
+    /// app). Tests script it; the default answers nothing.
+    var windowSpaces: (Set<CGWindowID>) -> SpaceAnswers = { _ in SpaceAnswers() }
+    /// Which of the given windows the window server has on a native
+    /// full-screen Space a display shows now (`WindowSpaces.onShownFullScreenSpace`
+    /// in the app). Tests script it; the default answers none.
+    var windowsOnFullScreenSpaces: (Set<CGWindowID>) -> Set<CGWindowID> = { _ in [] }
     /// Whether the window server still has the window, off screen, while
     /// its app has another ordinary window off screen: what a background
     /// tab looks like. A window its app destroyed is a close.
@@ -383,6 +413,7 @@ final class WindowDiscoveryService {
         stateCache.windowOwners[id] = shown.ownerPID
         hiddenAt.removeValue(forKey: id)
         fixedSizeRechecks[id] = nil
+        titleRuleRechecks[id] = nil
         stateCache.setFloating(stateCache.floatingWindowIDs.contains(hiddenID), window: shown)
         if let original = stateCache.originalFrames[hiddenID] { stateCache.originalFrames[id] = original }
 
@@ -393,7 +424,7 @@ final class WindowDiscoveryService {
         stateCache.cachedWindows.removeValue(forKey: hiddenID)
         userHiddenIDs.remove(hiddenID)
         minimizedOrAppHiddenIDs.remove(hiddenID)
-        unverifiedReservedIDs[hiddenID] = nil
+        reservationChecks[hiddenID] = nil
         hiddenAt.removeValue(forKey: hiddenID)
         hyprLog(.debug, .discovery, "native tab switch: \(hiddenID) → \(id) — the shown tab takes its place")
     }
@@ -412,6 +443,19 @@ final class WindowDiscoveryService {
     private var fixedSizeRechecks: [CGWindowID: (attempts: Int, due: Date)] = [:]
     static let fixedSizeRecheckDelays: [TimeInterval] = [0.5, 1, 2]
 
+    /// New windows of an app with title rules that no window-kind rule
+    /// matched at first sight, and the title and floating state they had
+    /// then. Apps often name a window a moment after it opens, so the rules
+    /// are asked again when the title changes, until one matches or the
+    /// delays run out.
+    private var titleRuleRechecks: [CGWindowID: (attempts: Int, due: Date, title: String?, floating: Bool)] = [:]
+    static let titleRuleRecheckDelays: [TimeInterval] = [0.5, 1, 2, 4]
+    /// The rules in force this cycle, for the re-check.
+    private var ruleBook = FloatingRuleBook.empty
+    /// The user floated or tiled the window by hand; no rule touches it.
+    /// FloatingWindowController's manual choices.
+    var hasManualChoice: (CGWindowID) -> Bool = { _ in false }
+
     /// How long until discovery wants another poll for something no event
     /// will report: a window not ready yet, a fixed-size re-check, or an
     /// app the walk is skipping (stalled, or left out by its budget) whose
@@ -420,6 +464,7 @@ final class WindowDiscoveryService {
     var secondsUntilARetryIsDue: TimeInterval? {
         let now = self.now()
         let dues = readinessRetries.values.map(\.due) + fixedSizeRechecks.values.map(\.due)
+            + titleRuleRechecks.values.map(\.due)
         // a look still due after the cycle means the cycle was guarded
         // (mass-gone) and checked nothing; give the guard its own pace
         let ours = dues.filter { $0 != .distantFuture }.min()
@@ -456,7 +501,21 @@ final class WindowDiscoveryService {
         }
     }
 
-    private func noteHeld(unreadable: Set<CGWindowID>, listed: Set<CGWindowID>) {
+    private func noteHeld(unreadable: Set<CGWindowID>, listed: Set<CGWindowID>,
+                          behindFullScreen: Set<CGWindowID>) {
+        if behindFullScreen != heldBehindFullScreenIDs {
+            let began = behindFullScreen.subtracting(heldBehindFullScreenIDs)
+            let ended = heldBehindFullScreenIDs.subtracting(behindFullScreen)
+            heldBehindFullScreenIDs = behindFullScreen
+            if !began.isEmpty {
+                hyprLog(.notice, .discovery, "holding \(began.count) window(s) behind a full-screen Space in"
+                        + " place: \(began.sorted()) — on a desktop Space their display does not show;"
+                        + " held until it does")
+            }
+            if !ended.isEmpty {
+                hyprLog(.notice, .discovery, "full-screen hold ended: \(ended.sorted())")
+            }
+        }
         if unreadable != heldUnreadableIDs {
             let began = unreadable.subtracting(heldUnreadableIDs)
             let ended = heldUnreadableIDs.subtracting(unreadable)
@@ -493,8 +552,11 @@ final class WindowDiscoveryService {
     /// taken out of its tree meanwhile expands its neighbour over the slot
     /// and comes back somewhere else. Held for `listedHoldSpan`; one still
     /// missing after that is hidden like any other gone window, with its reservation.
+    /// A window `leavingFullScreen` is held whatever AX says: it was on a
+    /// shown full-screen Space at the last cycle.
     private func listedButOffScreen(_ candidates: Set<CGWindowID>, runningPIDs: Set<pid_t>,
-                                    state: (CGWindowID, pid_t) -> AccessibilityManager.HiddenWindowState?)
+                                    state: (CGWindowID, pid_t) -> AccessibilityManager.HiddenWindowState?,
+                                    leavingFullScreen: Set<CGWindowID> = [])
         -> Set<CGWindowID> {
         let now = self.now()
         var held: Set<CGWindowID> = []
@@ -505,16 +567,16 @@ final class WindowDiscoveryService {
             guard let pid = stateCache.windowOwners[id], runningPIDs.contains(pid),
                   !quickLookPanelIDs.contains(id),
                   stateCache.cachedWindows[id]?.isQuickLookPanel != true,
-                  state(id, pid) == .present else {
+                  leavingFullScreen.contains(id) || state(id, pid) == .present else {
                 listedSince.removeValue(forKey: id)
                 continue
             }
+            // an expired hold keeps its start: a mass-gone skip of the poll
+            // that would hide it must not start it over
             let since = listedSince[id] ?? now
+            listedSince[id] = since
             if now.timeIntervalSince(since) < Self.listedHoldSpan {
-                listedSince[id] = since
                 held.insert(id)
-            } else {
-                listedSince.removeValue(forKey: id)
             }
         }
         return held
@@ -586,8 +648,10 @@ final class WindowDiscoveryService {
     func computeChanges(snapshot: [HyprWindow],
                         runningPIDs: Set<pid_t>,
                         excludedBundleIDs: Set<String>,
+                        floatingRules: [FloatingRule] = [],
                         focusedWindowID: CGWindowID,
                         unreadableWindowIDs: Set<CGWindowID> = []) -> WindowChanges {
+        ruleBook = FloatingRuleBook(rules: floatingRules, excludedBundleIDs: excludedBundleIDs)
         let currentIDs = Set(snapshot.map { $0.windowID })
 
         // a known window missing from the snapshot is gone only when AX
@@ -598,12 +662,35 @@ final class WindowDiscoveryService {
         // re-insert it somewhere else on the next poll.
         let missing = stateCache.knownWindowIDs.subtracting(currentIDs)
         let unreadable = missing.intersection(unreadableWindowIDs)
+        // an app lists only the windows on the current Space, so AX reads a
+        // window on a Space its display does not show as closed. the window
+        // server knows better: one question per missing window per cycle
+        let spaceAsked = missing.subtracting(unreadable)
+            .union(Set(reservationChecks.keys).subtracting(currentIDs))
+        let spaces = spaceAsked.isEmpty ? SpaceAnswers() : windowSpaces(spaceAsked)
+        // a window once seen on another Space stays so until the window
+        // server places it elsewhere: one failed question is not a close
+        offSpaceSeen = offSpaceSeen.filter { missing.contains($0.key) }
+        for id in missing {
+            if let standing = spaces.offSpace[id] {
+                offSpaceSeen[id] = standing
+            } else if spaces.answered.contains(id) {
+                offSpaceSeen[id] = nil
+            }
+        }
+        let offSpace = offSpaceSeen
+        // a native full-screen Space in front: the whole desktop behind it is
+        // off the screen, held where it is until the display shows it again
+        let behindFullScreen = Set(offSpace.filter { $0.value == .behindFullScreen }.keys)
+            .intersection(missing)
         // one AX question per missing window per cycle, shared between the
         // holds and the hidden classification below
         var states: [CGWindowID: AccessibilityManager.HiddenWindowState?] = [:]
         func hiddenState(_ id: CGWindowID, pid: pid_t) -> AccessibilityManager.HiddenWindowState? {
             if let asked = states[id] { return asked }
-            let state = accessibility.hiddenWindowState(windowID: id, pid: pid)
+            var state = accessibility.hiddenWindowState(windowID: id, pid: pid)
+            // on another Space: still there, whatever AX says
+            if state == .absent, offSpace[id] != nil { state = .present }
             states[id] = state
             return state
         }
@@ -611,7 +698,9 @@ final class WindowDiscoveryService {
         // its app, and a window of the same app the walk read in its frame
         // are one tile changing its tab
         let arrivals = self.arrivals(in: snapshot)
-        let leavers = missing.subtracting(unreadable).sorted().compactMap { id -> TabSwitchPairing.Leaver? in
+        // a window on another Space is not a tab sent to the background
+        let leavers = missing.subtracting(unreadable).subtracting(offSpace.keys).sorted()
+            .compactMap { id -> TabSwitchPairing.Leaver? in
             guard let leaver = leaver(id, runningPIDs: runningPIDs) else { return nil }
             let state = hiddenState(id, pid: leaver.pid)
             return state == .minimized || state == .appHidden ? nil : leaver
@@ -626,13 +715,24 @@ final class WindowDiscoveryService {
             }
             .sorted { $0.hiddenID < $1.hiddenID }
         let switched = Set(pairs.map(\.hiddenID))
-        let listed = listedButOffScreen(missing.subtracting(unreadable).subtracting(switched),
-                                        runningPIDs: runningPIDs, state: hiddenState)
+        // the full-screen window itself, leaving full screen: its app lists
+        // nothing for a moment and AX reads it as closed. held like a window
+        // its app still lists, so a close still ends after the hold
+        let leavingFullScreen = missing.intersection(inFullScreenIDs)
+        let listed = listedButOffScreen(missing.subtracting(unreadable).subtracting(switched)
+                                            .subtracting(behindFullScreen),
+                                        runningPIDs: runningPIDs, state: hiddenState,
+                                        leavingFullScreen: leavingFullScreen)
+        let leaving = listed.intersection(leavingFullScreen).subtracting(heldListedIDs)
+        if !leaving.isEmpty {
+            hyprLog(.notice, .discovery, "leaving native full screen: \(leaving.sorted()) — not listed by their app"
+                    + " for a moment; held in place, not a close")
+        }
         let tabs = tabHolds(for: leavers.filter { !switched.contains($0.windowID) && !listed.contains($0.windowID) },
                             arrivals: arrivals.filter { arrival in !pairs.contains { $0.shown.windowID == arrival.windowID } },
                             currentIDs: currentIDs, state: hiddenState)
-        let held = unreadable.union(listed).union(tabs.held)
-        noteHeld(unreadable: unreadable, listed: listed)
+        let held = unreadable.union(listed).union(tabs.held).union(behindFullScreen)
+        noteHeld(unreadable: unreadable, listed: listed, behindFullScreen: behindFullScreen)
         // a window the walk saw but could not use gets a few quick looks:
         // one on screen whose app or frame did not answer, a new one its
         // app lists before the window server shows it, and whatever a tab
@@ -669,12 +769,15 @@ final class WindowDiscoveryService {
         }
         massGoneSkips = 0
 
-        reverifyUnresolvedReservations(currentIDs: currentIDs, runningPIDs: runningPIDs)
+        recheckReservations(currentIDs: currentIDs, unreadable: unreadableWindowIDs,
+                            runningPIDs: runningPIDs, spaces: spaces)
 
         var newWindows: [HyprWindow] = []
         var newOnDisabled: Set<CGWindowID> = []
         var returned: [HyprWindow] = []
         var reopenedAfterClose: Set<CGWindowID> = []
+        var reopenFloated: Set<CGWindowID> = []
+        var reopenTiled: Set<CGWindowID> = []
         var goneIDs: Set<CGWindowID> = []
         var fullyForgotten: Set<CGWindowID> = []
 
@@ -695,9 +798,16 @@ final class WindowDiscoveryService {
             }
             // not reserved while hidden: a verified close, not a hide
             let afterClose = !stateCache.reservedHiddenWindowIDs.contains(w.windowID)
-            if afterClose { reopenedAfterClose.insert(w.windowID) }
             hyprLog(.notice, .discovery, "window returned: '\(w.title ?? "?")' (\(w.windowID))"
                     + (afterClose ? " — reopened after a close" : ""))
+            if afterClose {
+                reopenedAfterClose.insert(w.windowID)
+                switch reapplyRules(toReopened: w) {
+                case .float?: reopenFloated.insert(w.windowID)
+                case .tile?: reopenTiled.insert(w.windowID)
+                case nil: break
+                }
+            }
         }
 
         // new
@@ -715,11 +825,13 @@ final class WindowDiscoveryService {
                 }
                 continue
             }
-            admitNew(w, excludedBundleIDs: excludedBundleIDs, newOnDisabled: &newOnDisabled)
+            admitNew(w, newOnDisabled: &newOnDisabled)
             newWindows.append(w)
         }
 
-        let unfloated = recheckFixedSize(snapshot)
+        let unfloatedForSize = recheckFixedSize(snapshot)
+        let titled = recheckTitleRules(snapshot)
+        let unfloated = unfloatedForSize.union(titled.tiled).union(reopenTiled)
 
         // gone. the held ids stay out of this: they are still known
         let gone = apparentlyGone
@@ -754,19 +866,26 @@ final class WindowDiscoveryService {
                 let state = hiddenState(id, pid: pid)
                 if state != .absent {
                     stateCache.reservedHiddenWindowIDs.insert(id)
-                    if state == nil { unverifiedReservedIDs[id] = 0 }
+                    // the window server's word beats an AX guess
+                    if offSpace[id] != nil {
+                        reservationChecks[id] = .offSpace
+                    } else if state == nil {
+                        reservationChecks[id] = .unverified(attempts: 0)
+                    }
                 }
-                if state == nil || state == .minimized || state == .appHidden {
+                // on another Space keeps its workspace on return, as a hide does
+                if state == nil || state == .minimized || state == .appHidden || offSpace[id] != nil {
                     userHiddenIDs.insert(id)
                 }
                 if state == .minimized || state == .appHidden {
                     minimizedOrAppHiddenIDs.insert(id)
                 }
                 let bundle = bundleIDForPID(pid) ?? "pid \(pid)"
+                let onSpace = offSpace[id] != nil ? " — on another Space, reserved" : ""
                 if workspaceManager.isWindowVisible(id) {
-                    hyprLog(.notice, .discovery, "window hidden: \(id) (\(bundle))")
+                    hyprLog(.notice, .discovery, "window hidden: \(id) (\(bundle))\(onSpace)")
                 } else {
-                    hyprLog(.notice, .discovery, "window hidden (inactive ws): \(id) (\(bundle))")
+                    hyprLog(.notice, .discovery, "window hidden (inactive ws): \(id) (\(bundle))\(onSpace)")
                 }
             } else {
                 stateCache.forget(id)
@@ -794,7 +913,7 @@ final class WindowDiscoveryService {
         minimizedOrAppHiddenIDs.formIntersection(stateCache.hiddenWindowIDs)
         stateCache.reservedHiddenWindowIDs.subtract(returned.map { $0.windowID })
         stateCache.reservedHiddenWindowIDs.formIntersection(stateCache.hiddenWindowIDs)
-        unverifiedReservedIDs = unverifiedReservedIDs.filter { stateCache.hiddenWindowIDs.contains($0.key) }
+        reservationChecks = reservationChecks.filter { stateCache.reservedHiddenWindowIDs.contains($0.key) }
         // a shown tab has no workspace of its own until the caller hands it
         // the hidden one's; a ghost's stale one says nothing
         let shownTabs = Set(pairs.map(\.shown.windowID))
@@ -802,6 +921,11 @@ final class WindowDiscoveryService {
             snapshot.filter { !shownTabs.contains($0.windowID) }, justReturned: reopened)
 
         quickLookPanelIDs = Set(snapshot.lazy.filter(\.isQuickLookPanel).map(\.windowID))
+        // one window-server question per cycle unless a full-screen Space is
+        // shown. a held window keeps its standing until it is back or gone
+        let readKnown = currentIDs.intersection(stateCache.knownWindowIDs)
+        inFullScreenIDs = (readKnown.isEmpty ? [] : windowsOnFullScreenSpaces(readKnown))
+            .union(inFullScreenIDs.intersection(stateCache.knownWindowIDs).subtracting(currentIDs))
         lastWalkFrames = lastWalkFrames.filter { stateCache.knownWindowIDs.contains($0.key) }
         for w in snapshot where stateCache.knownWindowIDs.contains(w.windowID) {
             if let frame = w.cachedFrame ?? w.frame { lastWalkFrames[w.windowID] = frame }
@@ -822,6 +946,7 @@ final class WindowDiscoveryService {
             reopenedOntoHiddenWorkspace: reopenedOntoHidden,
             unfloated: unfloated
         )
+        changes.ruleFloated = titled.floated.union(reopenFloated)
         changes.reopenedAfterClose = reopenedAfterClose
         changes.tabSwitches = pairs
         return changes
@@ -830,8 +955,7 @@ final class WindowDiscoveryService {
     /// First sight of `w`: the cache half of admitting it. Known from now
     /// on, its owner and on-screen frame kept, auto-floated when policy or a
     /// disabled monitor says so (then in `newOnDisabled`).
-    private func admitNew(_ w: HyprWindow, excludedBundleIDs: Set<String>,
-                          newOnDisabled: inout Set<CGWindowID>) {
+    private func admitNew(_ w: HyprWindow, newOnDisabled: inout Set<CGWindowID>) {
         if let frame = w.frame {
             let onScreen = displayManager.screens.contains { screen in
                 frame.isSubstantiallyVisible(on: displayManager.cgRect(for: screen))
@@ -843,11 +967,13 @@ final class WindowDiscoveryService {
         stateCache.knownWindowIDs.insert(w.windowID)
         stateCache.windowOwners[w.windowID] = w.ownerPID
 
-        // auto-float excluded apps, explicitly fixed-size windows and
-        // quick look previews
-        let excluded = bundleIDForPID(w.ownerPID).map(excludedBundleIDs.contains) ?? false
+        // auto-float excluded apps, float rules, explicitly fixed-size
+        // windows and quick look previews. a tile rule beats Never tile
+        // but not a size HyprMac can't set
+        let bundleID = bundleIDForPID(w.ownerPID) ?? w.bundleID
+        let verdict = ruleBook.verdict(bundleID: bundleID, title: { self.windowTitle(w) })
         if let reason = FloatingAdmissionPolicy.reason(
-            isExcluded: excluded,
+            rule: verdict,
             isSizeSettable: isWindowSizeSettable(w),
             isQuickLookPanel: w.isQuickLookPanel
         ) {
@@ -860,9 +986,19 @@ final class WindowDiscoveryService {
                         + " \(bundleIDForPID(w.ownerPID) ?? "pid \(w.ownerPID)") — re-checked"
                         + " \(Self.fixedSizeRecheckDelays.count) times over"
                         + " \(Self.fixedSizeRecheckDelays.reduce(0, +))s")
+            } else if reason == .floatRule, let rule = verdict?.rule {
+                hyprLog(.notice, .discovery, "auto-float float rule: \(w.windowID) \(rule.bundleID)"
+                        + " \(rule.matchDescription)")
             } else {
                 hyprLog(.debug, .discovery, "auto-float \(reason.rawValue): '\(w.title ?? "?")'")
             }
+        } else if case let .tile(rule)? = verdict, rule.match != nil {
+            hyprLog(.notice, .discovery, "tile rule: \(w.windowID) \(rule.bundleID) \(rule.matchDescription)")
+        }
+        // a title that arrives late can still meet a title rule
+        if verdict?.isWindowKind != true, !w.isQuickLookPanel, ruleBook.hasTitleRules(bundleID: bundleID) {
+            titleRuleRechecks[w.windowID] = (0, now().addingTimeInterval(Self.titleRuleRecheckDelays[0]),
+                                             windowTitle(w), stateCache.floatingWindowIDs.contains(w.windowID))
         }
 
         // auto-float on disabled monitors — surface so caller skips workspace
@@ -874,12 +1010,56 @@ final class WindowDiscoveryService {
                 hyprLog(.debug, .discovery, "auto-float on disabled monitor: '\(w.title ?? "?")'")
             }
             newOnDisabled.insert(w.windowID)
-            // it floats for the monitor, whatever its size says
+            // it floats for the monitor, whatever its size or title says
             fixedSizeRechecks[w.windowID] = nil
+            titleRuleRechecks[w.windowID] = nil
             hyprLog(.debug, .discovery, "new window (disabled monitor): '\(w.title ?? "?")' (\(w.windowID))")
         } else {
             hyprLog(.debug, .discovery, "new window: '\(w.title ?? "?")' (\(w.windowID))")
         }
+    }
+
+    /// A window back after a verified close starts a new life, so the rules
+    /// it missed while closed apply now, as at admission: a rule that
+    /// floats it floats it, a tile rule tiles it if HyprMac can resize it,
+    /// and the late-title re-check starts again. With no rule it keeps what
+    /// it had. Its hand choice belonged to the last life (the caller forgets
+    /// it), so it is not asked. The scratchpad and a disabled monitor keep
+    /// their own.
+    /// - Returns: the move it made, nil for none.
+    private func reapplyRules(toReopened w: HyprWindow) -> FloatingAdmissionPolicy.RuleStep? {
+        let id = w.windowID
+        guard !w.isQuickLookPanel, workspaceManager.workspaceFor(id) != ScratchpadController.workspace,
+              !(displayManager.screen(for: w).map(workspaceManager.isMonitorDisabled) ?? false)
+        else { return nil }
+        let bundleID = bundleIDForPID(w.ownerPID) ?? w.bundleID
+        let verdict = ruleBook.verdict(bundleID: bundleID, title: { self.windowTitle(w) })
+        let floating = stateCache.floatingWindowIDs.contains(id)
+        var step: FloatingAdmissionPolicy.RuleStep?
+        if let verdict, verdict.floats, !floating {
+            stateCache.setFloating(true, window: w)
+            step = .float
+        } else if let verdict, !verdict.floats, floating {
+            if FloatingAdmissionPolicy.reason(rule: verdict, isSizeSettable: isWindowSizeSettable(w)) == nil {
+                stateCache.setFloating(false, window: w)
+                step = .tile
+            } else {
+                // as at admission: some apps make a window resizable a
+                // moment after it shows
+                fixedSizeRechecks[id] = (0, now().addingTimeInterval(Self.fixedSizeRecheckDelays[0]))
+                hyprLog(.notice, .discovery, "reopen: \(id) a tile rule covers it but it is not resizable"
+                        + " — stays floating, re-checked")
+            }
+        }
+        if let step, let verdict {
+            let rule = verdict.rule.map { "\($0.bundleID) \($0.matchDescription)" } ?? "Never tile"
+            hyprLog(.notice, .discovery, "reopen: \(id) \(rule) — \(step == .float ? "floating" : "tiling") it")
+        }
+        if verdict?.isWindowKind != true, ruleBook.hasTitleRules(bundleID: bundleID) {
+            titleRuleRechecks[id] = (0, now().addingTimeInterval(Self.titleRuleRecheckDelays[0]),
+                                     windowTitle(w), stateCache.floatingWindowIDs.contains(id))
+        }
+        return step
     }
 
     /// The admit-only diff a workspace switch's transition hold allows once
@@ -891,7 +1071,9 @@ final class WindowDiscoveryService {
     /// gone, hidden, returned or held bookkeeping, no fixed-size re-check,
     /// no screen drift. The full poll after the hold does all of that.
     func computeAdmissions(snapshot: [HyprWindow], excludedBundleIDs: Set<String>,
+                           floatingRules: [FloatingRule] = [],
                            unreadableWindowIDs: Set<CGWindowID> = []) -> WindowChanges {
+        ruleBook = FloatingRuleBook(rules: floatingRules, excludedBundleIDs: excludedBundleIDs)
         var newWindows: [HyprWindow] = []
         var newOnDisabled: Set<CGWindowID> = []
         // a locked or asleep session's walk is not the desktop
@@ -907,7 +1089,7 @@ final class WindowDiscoveryService {
                 && !leavers.contains(where: {
                     $0.pid == w.ownerPID && TabSwitchPairing.stands(w.cachedFrame ?? w.frame, inPlaceOf: $0)
                 }) {
-                admitNew(w, excludedBundleIDs: excludedBundleIDs, newOnDisabled: &newOnDisabled)
+                admitNew(w, newOnDisabled: &newOnDisabled)
                 if w.isQuickLookPanel { quickLookPanelIDs.insert(w.windowID) }
                 newWindows.append(w)
             }
@@ -955,8 +1137,18 @@ final class WindowDiscoveryService {
             }
             if isWindowSizeSettable(w) == true {
                 fixedSizeRechecks[id] = nil
+                // resizable now, but a float rule that matches it keeps it floating
+                if ruleBook.verdict(bundleID: bundleIDForPID(w.ownerPID) ?? w.bundleID,
+                                    title: { self.windowTitle(w) })?
+                    .floats == true {
+                    hyprLog(.notice, .discovery, "auto-float re-check: \(id) is resizable now"
+                            + " but a float rule covers it — stays floating")
+                    continue
+                }
                 stateCache.setFloating(false, window: w)
                 unfloated.insert(id)
+                // this is not the user tiling it: a title rule still gets its turn
+                titleRuleRechecks[id]?.floating = false
                 hyprLog(.notice, .discovery, "auto-float re-check: '\(w.title ?? "?")' (\(id)) is resizable now"
                         + " — handing it back to tiling")
                 continue
@@ -970,6 +1162,78 @@ final class WindowDiscoveryService {
             }
         }
         return unfloated
+    }
+
+    /// Ask the rules again about new windows whose title may have arrived
+    /// since first sight. A window whose title changed and now meets a
+    /// window-kind rule is floated or handed back to tiling once, and its
+    /// re-check ends. One the user (or anything else) floated or tiled
+    /// since, one that left, and one on the scratchpad or a disabled
+    /// monitor are dropped. A tile rule doesn't tile a window HyprMac can't
+    /// resize.
+    private func recheckTitleRules(_ snapshot: [HyprWindow]) -> (floated: Set<CGWindowID>, tiled: Set<CGWindowID>) {
+        guard !titleRuleRechecks.isEmpty else { return ([], []) }
+        let now = self.now()
+        let byID = Dictionary(snapshot.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
+        var floated: Set<CGWindowID> = []
+        var tiled: Set<CGWindowID> = []
+        for (id, entry) in titleRuleRechecks.sorted(by: { $0.key < $1.key }) {
+            guard let w = byID[id] else {
+                if !stateCache.knownWindowIDs.contains(id) {
+                    titleRuleRechecks[id] = nil
+                } else if now >= entry.due {
+                    // held this cycle: same turn, asked after the same gap
+                    titleRuleRechecks[id] = (entry.attempts,
+                                             now.addingTimeInterval(Self.titleRuleRecheckDelays[entry.attempts]),
+                                             entry.title, entry.floating)
+                }
+                continue
+            }
+            guard now >= entry.due else { continue }
+            let floating = stateCache.floatingWindowIDs.contains(id)
+            let workspace = workspaceManager.workspaceFor(id)
+            guard floating == entry.floating, !hasManualChoice(id),
+                  workspace != ScratchpadController.workspace,
+                  !(displayManager.screen(for: w).map(workspaceManager.isMonitorDisabled) ?? false) else {
+                titleRuleRechecks[id] = nil
+                continue
+            }
+            // no workspace yet: this tick counts, the window waits for the next
+            let title = workspace == nil ? entry.title : windowTitle(w)
+            if workspace != nil, title != entry.title {
+                let verdict = ruleBook.verdict(bundleID: bundleIDForPID(w.ownerPID) ?? w.bundleID,
+                                               title: { title })
+                if let verdict, verdict.isWindowKind {
+                    titleRuleRechecks[id] = nil
+                    let description = verdict.rule?.matchDescription ?? ""
+                    if verdict.floats, !floating {
+                        stateCache.setFloating(true, window: w)
+                        floated.insert(id)
+                        hyprLog(.notice, .discovery, "title rule re-check: \(id) now matches \(description)"
+                                + " — floating it")
+                    } else if !verdict.floats, floating {
+                        if isWindowSizeSettable(w) == false {
+                            hyprLog(.notice, .discovery, "title rule re-check: \(id) matches \(description)"
+                                    + " but is not resizable — stays floating")
+                        } else {
+                            stateCache.setFloating(false, window: w)
+                            tiled.insert(id)
+                            hyprLog(.notice, .discovery, "title rule re-check: \(id) now matches \(description)"
+                                    + " — handing it to tiling")
+                        }
+                    }
+                    continue
+                }
+            }
+            let next = entry.attempts + 1
+            if next < Self.titleRuleRecheckDelays.count {
+                titleRuleRechecks[id] = (next, now.addingTimeInterval(Self.titleRuleRecheckDelays[next]),
+                                         title, entry.floating)
+            } else {
+                titleRuleRechecks[id] = nil
+            }
+        }
+        return (floated, tiled)
     }
 
     /// Fully forget every window owned by `pid`.
@@ -991,44 +1255,45 @@ final class WindowDiscoveryService {
 
     // MARK: - private helpers
 
-    /// Re-ask AX about hidden ids whose reservation was a guess (the query
-    /// returned nil when they vanished). A window the user actually closed
-    /// would otherwise hold its workspace slot until the app quits.
-    ///
-    /// Ids back in this cycle's snapshot are left alone: the returned pass
-    /// in `computeChanges` owns them, and AX would answer "not minimized" for a window
-    /// that is plainly on screen — stripping the reservation and misfiling
-    /// the return as a recycled-id reopen.
-    private func reverifyUnresolvedReservations(currentIDs: Set<CGWindowID>, runningPIDs: Set<pid_t>) {
-        for (id, attempts) in unverifiedReservedIDs {
-            guard stateCache.hiddenWindowIDs.contains(id) else {
-                unverifiedReservedIDs[id] = nil
+    /// Ask again about each reserved hidden id under a check, and apply
+    /// `ReservationCheck.step`. A window back in this cycle's snapshot is the
+    /// returned pass's. One the window server shows on screen that the walk
+    /// could not read is not judged either: AX could not match it, and a
+    /// failed match reads as absent.
+    private func recheckReservations(currentIDs: Set<CGWindowID>, unreadable: Set<CGWindowID>,
+                                     runningPIDs: Set<pid_t>, spaces: SpaceAnswers) {
+        for (id, check) in reservationChecks.sorted(by: { $0.key < $1.key }) {
+            guard stateCache.hiddenWindowIDs.contains(id), stateCache.reservedHiddenWindowIDs.contains(id) else {
+                reservationChecks[id] = nil
                 continue
             }
-            guard !currentIDs.contains(id) else { continue }
-            guard let pid = stateCache.windowOwners[id], runningPIDs.contains(pid) else { continue }
+            guard !currentIDs.contains(id), !unreadable.contains(id),
+                  let pid = stateCache.windowOwners[id], runningPIDs.contains(pid) else { continue }
+            let space: ReservationCheck.SpaceRead = spaces.offSpace[id] != nil ? .offSpace
+                : spaces.answered.contains(id) ? .elsewhere : .noAnswer
             // an app the walk is backing off from would answer nil without
-            // being asked; that is not one of the few asks this gets
-            guard !accessibility.isBackingOff(pid: pid) else { continue }
-            switch accessibility.hiddenWindowState(windowID: id, pid: pid) {
-            case .absent:
+            // being asked; that is not one of the few asks. the window
+            // server's answer still counts
+            let ax: (() -> AccessibilityManager.HiddenWindowState?)? = accessibility.isBackingOff(pid: pid)
+                ? nil : { self.accessibility.hiddenWindowState(windowID: id, pid: pid) }
+            let step = ReservationCheck.step(check, space: space, ax: ax)
+            switch step {
+            case .keep(let next):
+                reservationChecks[id] = next
+            case .release:
+                reservationChecks[id] = nil
                 stateCache.reservedHiddenWindowIDs.remove(id)
-                unverifiedReservedIDs[id] = nil
                 userHiddenIDs.remove(id)
                 minimizedOrAppHiddenIDs.remove(id)
-                hyprLog(.debug, .discovery, "hidden window \(id) verified closed — releasing its workspace reservation")
-            case .minimized, .appHidden:
-                unverifiedReservedIDs[id] = nil
-                minimizedOrAppHiddenIDs.insert(id)
-            case .present:
-                unverifiedReservedIDs[id] = nil
-            case nil:
-                // one AX round trip per cycle; stop asking after a few
-                if attempts + 1 >= Self.maxReverifyAttempts {
-                    unverifiedReservedIDs[id] = nil
+                if check == .offSpace {
+                    hyprLog(.notice, .discovery, "hidden window \(id) is on no hidden Space and its app no longer"
+                            + " lists it — verified closed, releasing its workspace reservation")
                 } else {
-                    unverifiedReservedIDs[id] = attempts + 1
+                    hyprLog(.debug, .discovery, "hidden window \(id) verified closed — releasing its workspace reservation")
                 }
+            case .settled(let minimizedOrAppHidden):
+                reservationChecks[id] = nil
+                if minimizedOrAppHidden { minimizedOrAppHiddenIDs.insert(id) }
             }
         }
     }
@@ -1187,4 +1452,55 @@ final class WindowDiscoveryService {
         return visibleArea / frameArea > 0.5
     }
 
+}
+
+/// Why a reserved hidden window is still asked about. One per id, so a
+/// window is never under two checks that disagree.
+enum ReservationCheck: Equatable {
+    /// AX could not answer when it went: asked again a few times
+    case unverified(attempts: Int)
+    /// the window server had it on a Space its display does not show, where
+    /// AX cannot see it
+    case offSpace
+
+    /// What the window server said of the window this cycle.
+    enum SpaceRead: Equatable {
+        /// on a Space its display does not show
+        case offSpace
+        /// answered: on a current Space, or on none
+        case elsewhere
+        /// the question failed
+        case noAnswer
+    }
+
+    enum Step: Equatable {
+        case keep(ReservationCheck)
+        /// a verified close: the reservation goes
+        case release
+        /// AX gave a real answer that keeps the reservation, or the asks ran
+        /// out; asked no more
+        case settled(minimizedOrAppHidden: Bool)
+    }
+
+    /// The one transition. Seen on another Space, it stays so whatever AX
+    /// says. Known to be on another Space with no answer now: kept, never
+    /// closed on a failed question. Otherwise AX decides as it always has,
+    /// and is asked only then; `ax` is nil when AX cannot be asked this
+    /// cycle, and nothing changes.
+    static func step(_ check: ReservationCheck, space: SpaceRead,
+                     ax: (() -> AccessibilityManager.HiddenWindowState?)?) -> Step {
+        if space == .offSpace { return .keep(.offSpace) }
+        if check == .offSpace, space == .noAnswer { return .keep(.offSpace) }
+        guard let ax else { return .keep(check) }
+        switch ax() {
+        case .absent?: return .release
+        case .minimized?, .appHidden?: return .settled(minimizedOrAppHidden: true)
+        case .present?: return .settled(minimizedOrAppHidden: false)
+        case nil:
+            guard case let .unverified(attempts) = check else { return .keep(.unverified(attempts: 0)) }
+            // one AX round trip per cycle; stop asking after a few, still reserved
+            return attempts + 1 >= WindowDiscoveryService.maxReverifyAttempts
+                ? .settled(minimizedOrAppHidden: false) : .keep(.unverified(attempts: attempts + 1))
+        }
+    }
 }
