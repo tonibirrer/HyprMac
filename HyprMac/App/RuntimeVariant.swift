@@ -1,5 +1,12 @@
 import Foundation
 
+/// What a launch shows after access: onboarding on a fresh install, What's
+/// New after an update.
+enum WelcomeMode {
+    case onboarding
+    case whatsNew
+}
+
 enum RuntimeVariant {
     static let releaseBundleIdentifier = "com.zachgray.HyprMac"
 
@@ -49,11 +56,30 @@ enum RuntimeVariant {
             || folders.contains("Nix Apps") || folders.contains("Home Manager Apps")
     }
 
-    static func shouldShowWelcome(hasSeenOnboarding: Bool,
+    /// A Mac that ran HyprMac before is already set up: it has access, a
+    /// Hypr key and its settings. Any one sign counts: the old welcome's
+    /// `hasSeenOnboarding`, a `lastSeenVersion` from any earlier launch, or
+    /// a config.json that was there when this launch loaded it.
+    static func alreadyOnboarded(hasSeenOnboarding: Bool,
+                                 lastVersion: String?,
+                                 hadConfigFile: Bool) -> Bool {
+        hasSeenOnboarding || lastVersion != nil || hadConfigFile
+    }
+
+    /// No sign in defaults of an earlier launch. A missing config.json
+    /// alone isn't one: it's only written on a change, so an upgrader who
+    /// never changed a setting has none.
+    static func looksLikeFreshInstall(standard: UserDefaults = .standard,
+                                      debugApp: Bool = isDebugApp) -> Bool {
+        !inheritedBool(forKey: "hasSeenOnboarding", standard: standard, debugApp: debugApp)
+            && standard.string(forKey: "lastSeenVersion") == nil
+    }
+
+    static func shouldShowWelcome(alreadyOnboarded: Bool,
                                   lastVersion: String?,
                                   currentVersion: String?,
                                   debugApp: Bool = isDebugApp) -> WelcomeMode? {
-        if !hasSeenOnboarding { return .firstRun }
+        if !alreadyOnboarded { return .onboarding }
         if debugApp { return nil }
         if lastVersion == nil || lastVersion != currentVersion { return .whatsNew }
         return nil

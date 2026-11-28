@@ -109,6 +109,32 @@ final class ConfigStoreSafetyTests: XCTestCase {
         XCTAssertEqual(store.loadSavedConfig()?.gapSize, 23)
     }
 
+    // MARK: onboarding sign
+
+    // any config.json, even one that can't be read, means this Mac ran
+    // HyprMac before, so onboarding stays away
+    func testAConfigFileAtLoadMarksTheMacAsSetUp() throws {
+        XCTAssertFalse(UserConfig(store: store, iCloudSyncEnabled: false).hadConfigFileAtLoad)
+        try good.write(to: local)
+        XCTAssertTrue(UserConfig(store: store, iCloudSyncEnabled: false).hadConfigFileAtLoad)
+        try garbage.write(to: local)
+        XCTAssertTrue(UserConfig(store: store, iCloudSyncEnabled: false).hadConfigFileAtLoad)
+    }
+
+    // a new Mac with iCloud sync on links to another Mac's config: set up
+    func testAConfigTheICloudRelinkBringsInMarksTheMacAsSetUp() throws {
+        try putInICloud(good)
+        let config = UserConfig(store: store, iCloudSyncEnabled: true)
+        XCTAssertTrue(isLink(local))
+        XCTAssertTrue(config.hadConfigFileAtLoad)
+    }
+
+    // sync on with nothing in iCloud yet: the fresh copy HyprMac writes there
+    // isn't a sign of an earlier launch
+    func testAFreshICloudCopyIsNotASignOfAnEarlierLaunch() {
+        XCTAssertFalse(UserConfig(store: store, iCloudSyncEnabled: true).hadConfigFileAtLoad)
+    }
+
     // MARK: unreadable at launch
 
     func testUnreadableConfigIsLeftAloneUntilTheFirstSaveThenCopied() throws {
@@ -662,12 +688,30 @@ final class ConfigStoreSafetyTests: XCTestCase {
         XCTAssertEqual(copy(local, "replaced"), withLauncher)
         XCTAssertNil(copy(monitor, "replaced"), "the keybind reset leaves the monitor file alone")
         XCTAssertEqual(config.gapSize, 23, "only the keybinds reset")
+        XCTAssertTrue(config.doubleTapHyprTogglesCapsLock, "double tap is on, as on a new install")
+    }
+
+    // What's New and the notes promise every reset keeps a copy first
+    func testAppearanceResetKeepsCopiesFirst() throws {
+        try good.write(to: local)
+        try Data(#"{"maxSplitsPerMonitor":{"DELL":2}}"#.utf8).write(to: monitor)
+        let config = UserConfig(store: store, iCloudSyncEnabled: false)
+        config.dimIntensity = 0.2
+        let before = try Data(contentsOf: local)
+        let monitorBefore = try Data(contentsOf: monitor)
+
+        config.resetAppearanceToDefaults()
+
+        XCTAssertEqual(config.dimIntensity, UserConfigDefaults.dimIntensity)
+        XCTAssertEqual(copy(local, "replaced"), before)
+        XCTAssertEqual(copy(monitor, "replaced"), monitorBefore)
     }
 
     func testKeybindResetOnDefaultsKeepsNoCopy() throws {
         try good.write(to: local)
         let config = UserConfig(store: store, iCloudSyncEnabled: false)
         config.keybinds = Keybind.defaults
+        config.doubleTapHyprTogglesCapsLock = UserConfigDefaults.freshInstallDoubleTapHyprTogglesCapsLock
         config.resetKeybindsToDefaults()
         XCTAssertNil(copy(local, "replaced"))
     }

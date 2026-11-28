@@ -3,12 +3,12 @@
 // and is served over IPC so status bars (sketchybar) can color-match.
 // Switching to a workspace swaps its monitor's wallpaper; workspaces
 // without an image keep whatever is currently set. "Sticky" opts the
-// workspace into showing sticky-ruled apps (App Rules panel).
+// workspace into showing sticky-ruled apps (Settings → Tiling → App Rules).
 
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Per-workspace color + wallpaper list, shown on the Layout tab.
+/// Per-workspace color + wallpaper list, shown in Settings → Workspaces.
 struct WallpapersPanel: View {
     @ObservedObject var config = UserConfig.shared
 

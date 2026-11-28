@@ -364,6 +364,10 @@ class UserConfig: ObservableObject {
     private var isReloading = false
 
     private let store: ConfigStore
+    /// config.json was there (readable or not) when this launch loaded it,
+    /// or the iCloud relink brought in one from another Mac. Onboarding shows
+    /// only when it wasn't, among other signs.
+    private(set) var hadConfigFileAtLoad: Bool
 
     var configURL: URL { store.localConfigURL }
 
@@ -382,13 +386,17 @@ class UserConfig: ObservableObject {
     init(store: ConfigStore = ConfigStore(),
          iCloudSyncEnabled: Bool = RuntimeVariant.inheritedBool(forKey: "iCloudSyncEnabled"),
          showDockIcon: Bool = RuntimeVariant.inheritedBool(forKey: UserConfig.showDockIconKey),
-         repairsOnLaunch: Bool = true) {
+         repairsOnLaunch: Bool = true,
+         freshInstall: Bool = RuntimeVariant.looksLikeFreshInstall()) {
         self.store = store
         self.iCloudSyncEnabled = iCloudSyncEnabled && !store.isLinkedByAnotherTool
         self.showDockIcon = showDockIcon
 
         let monitorConfig = store.loadSavedMonitorConfig()
-        let savedConfig = store.loadSavedConfig()
+        let savedRead = store.readSavedConfig()
+        let savedConfig = savedRead.value
+        // an unreadable file still means this Mac ran HyprMac before
+        if case .missing = savedRead { self.hadConfigFileAtLoad = false } else { self.hadConfigFileAtLoad = true }
         // local-only from the start, so the synced config has nothing to migrate.
         // set before the other stored properties: once init is complete, the
         // optional hook command goes through its setter and didSet saves
@@ -444,7 +452,11 @@ class UserConfig: ObservableObject {
             self.enabled = UserConfigDefaults.enabled
             self.focusFollowsMouse = UserConfigDefaults.focusFollowsMouse
             self.keepCursorOnWorkspaceSwitch = UserConfigDefaults.keepCursorOnWorkspaceSwitch
-            self.doubleTapHyprTogglesCapsLock = UserConfigDefaults.doubleTapHyprTogglesCapsLock
+            // no config.json: a new install, or an upgrader who never changed
+            // a setting and so never had one. only the new install gets it on
+            self.doubleTapHyprTogglesCapsLock = freshInstall
+                ? UserConfigDefaults.freshInstallDoubleTapHyprTogglesCapsLock
+                : UserConfigDefaults.doubleTapHyprTogglesCapsLock
             self.animateFocusIndicator = UserConfigDefaults.animateFocusIndicator
             self.mouseHoverPollHz = UserConfigDefaults.mouseHoverPollHz
             self.hyprKey = UserConfigDefaults.hyprKey
@@ -526,6 +538,8 @@ class UserConfig: ObservableObject {
         // the values above came from the local file the link just replaced.
         // saving them would write old settings over iCloud
         if relinked {
+            // the link only lands on a copy already in iCloud: another Mac's
+            hadConfigFileAtLoad = true
             reloadFromDisk()
         }
 
@@ -703,7 +717,8 @@ class UserConfig: ObservableObject {
         enabled = UserConfigDefaults.enabled
         focusFollowsMouse = UserConfigDefaults.focusFollowsMouse
         keepCursorOnWorkspaceSwitch = UserConfigDefaults.keepCursorOnWorkspaceSwitch
-        doubleTapHyprTogglesCapsLock = UserConfigDefaults.doubleTapHyprTogglesCapsLock
+        // a reset matches a new install
+        doubleTapHyprTogglesCapsLock = UserConfigDefaults.freshInstallDoubleTapHyprTogglesCapsLock
         animateFocusIndicator = UserConfigDefaults.animateFocusIndicator
         mouseHoverPollHz = UserConfigDefaults.mouseHoverPollHz
         hyprKey = UserConfigDefaults.hyprKey
@@ -755,19 +770,24 @@ class UserConfig: ObservableObject {
         floatingRulesReloaded.send()
     }
 
-    // Keys → Reset to defaults. it drops every launcher and command bind with
-    // no confirmation, so keep config.json.replaced first, like resetToDefaults
+    // Keys → Reset keybinds. it drops every launcher and command bind, so
+    // keep config.json.replaced first, like resetToDefaults. double tap goes
+    // back on, as on a new install
     func resetKeybindsToDefaults() {
-        guard keybinds != Keybind.defaults,
+        let doubleTap = UserConfigDefaults.freshInstallDoubleTapHyprTogglesCapsLock
+        guard keybinds != Keybind.defaults || doubleTapHyprTogglesCapsLock != doubleTap,
               store.keepCopiesBeforeReset(includingMonitorConfig: false) else { return }
         keybinds = Keybind.defaults
+        doubleTapHyprTogglesCapsLock = doubleTap
     }
 
-    /// Restore the controls in Layout → Focus appearance without changing
-    /// layout, keybind, monitor, or scratchpad preferences. Overlay
-    /// appearance is in General → System, so it stays.
+    /// Restore everything in Settings → Appearance, overlays included,
+    /// without changing layout, keybind, monitor, or scratchpad preferences.
     func resetAppearanceToDefaults() {
+        // copies of both files first, like every other reset
+        guard store.keepCopiesBeforeReset() else { return }
         isReloading = true
+        overlayAppearance = UserConfigDefaults.overlayAppearance
         animateFocusIndicator = UserConfigDefaults.animateFocusIndicator
         dimInactiveWindows = UserConfigDefaults.dimInactiveWindows
         dimIntensity = UserConfigDefaults.dimIntensity
@@ -786,6 +806,50 @@ class UserConfig: ObservableObject {
         isReloading = false
         save()
         didApplyRuntimeChange.send()
+    }
+
+    /// Settings sections with their own reset. Keys and Appearance have
+    /// theirs above; Advanced has Reset all.
+    enum ResetScope: CaseIterable {
+        case general, tiling, workspaces, monitors, mouse
+    }
+
+    /// Reset one Settings section. Per-Mac settings in UserDefaults (Dock,
+    /// menu bar, login item, iCloud, updates, logging) are never touched.
+    /// Copies of both files are kept first, as for Reset all, since a
+    /// section can hold lists the user built by hand.
+    func resetToDefaults(_ scope: ResetScope) {
+        guard store.keepCopiesBeforeReset() else { return }
+        isReloading = true
+        switch scope {
+        case .general:
+            enabled = UserConfigDefaults.enabled
+            restoreLayoutOnLaunch = UserConfigDefaults.restoreLayoutOnLaunch
+        case .tiling:
+            gapSize = UserConfigDefaults.gapSize
+            outerPadding = UserConfigDefaults.outerPadding
+            excludedBundleIDs = Set(Self.defaultExcludedBundleIDs)
+            floatingRules = []
+        case .workspaces:
+            workspaceNames = [:]
+            windowRules = []
+            scratchpadTileByDefault = UserConfigDefaults.scratchpadTileByDefault
+            scratchpadRegionInset = UserConfigDefaults.scratchpadRegionInset
+        case .monitors:
+            maxSplitsPerMonitor = [:]
+            disabledMonitors = []
+            outerPaddingPerMonitor = [:]
+            workspaceMonitors = [:]
+            workspaceMonitorsPerDisplaySet = []
+        case .mouse:
+            focusFollowsMouse = UserConfigDefaults.focusFollowsMouse
+            mouseHoverPollHz = UserConfigDefaults.mouseHoverPollHz
+            keepCursorOnWorkspaceSwitch = UserConfigDefaults.keepCursorOnWorkspaceSwitch
+        }
+        isReloading = false
+        save()
+        didApplyRuntimeChange.send()
+        if scope == .tiling { floatingRulesReloaded.send() }
     }
 
     func setFocusIndicators(showCorners: Bool, showBorders: Bool) {

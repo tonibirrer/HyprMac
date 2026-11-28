@@ -44,6 +44,12 @@ targets:
       - HyprMac
     dependencies:
       - package: Sparkle
+      - target: HyprMac Practice
+        embed: true
+        codeSign: true
+        copy:
+          destination: wrapper
+          subpath: Contents/Helpers
     settings:
       base:
         INFOPLIST_FILE: HyprMac/Info.plist
@@ -52,8 +58,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: pl.birrer.HyprMacExperiments
         # its own link scheme: the stock app in /Applications registers hyprmac://
         HYPRMAC_URL_SCHEME: hyprmac-experiments
-        MARKETING_VERSION: "0.27.1"
-        CURRENT_PROJECT_VERSION: "115"
+        MARKETING_VERSION: "0.28.0"
+        CURRENT_PROJECT_VERSION: "116"
         CODE_SIGN_IDENTITY: "HyprMac Dev Signing"
         CODE_SIGN_STYLE: Manual
         DEVELOPMENT_TEAM: ""
@@ -71,6 +77,12 @@ targets:
       - HyprMac
     dependencies:
       - package: Sparkle
+      - target: HyprMac Practice
+        embed: true
+        codeSign: true
+        copy:
+          destination: wrapper
+          subpath: Contents/Helpers
     settings:
       base:
         INFOPLIST_FILE: HyprMac/Info.plist
@@ -78,8 +90,8 @@ targets:
         PRODUCT_MODULE_NAME: HyprMac
         PRODUCT_BUNDLE_IDENTIFIER: pl.birrer.HyprMacExperiments.debug
         HYPRMAC_URL_SCHEME: hyprmac-experiments-debug
-        MARKETING_VERSION: "0.27.1"
-        CURRENT_PROJECT_VERSION: "115.1"
+        MARKETING_VERSION: "0.28.0"
+        CURRENT_PROJECT_VERSION: "116.1"
         HYPRMAC_SOURCE_REVISION: unknown
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DEBUG HYPRMAC_DEBUG_VARIANT"
         CODE_SIGN_IDENTITY: "HyprMac Dev Signing"
@@ -91,6 +103,29 @@ targets:
           - "-F/System/Library/PrivateFrameworks"
           - "-framework"
           - "SkyLight"
+
+  # the tutorial's practice windows, embedded in Contents/Helpers
+  HyprMac Practice:
+    type: application
+    platform: macOS
+    sources:
+      - HyprMacPractice
+    settings:
+      base:
+        PRODUCT_NAME: HyprMac Practice
+        # the fork's own id, so it never shares an identity with the stock app's helper
+        PRODUCT_BUNDLE_IDENTIFIER: pl.birrer.HyprMacExperiments.practice
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: HyprMac Practice
+        INFOPLIST_KEY_NSPrincipalClass: NSApplication
+        MARKETING_VERSION: "0.28.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_OBJC_BRIDGING_HEADER: ""
+        SKIP_INSTALL: YES
+        CODE_SIGN_IDENTITY: "HyprMac Dev Signing"
+        CODE_SIGN_STYLE: Manual
+        DEVELOPMENT_TEAM: ""
+        ENABLE_HARDENED_RUNTIME: false
 
   HyprMacTests:
     type: bundle.unit-test

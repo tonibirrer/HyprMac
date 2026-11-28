@@ -275,9 +275,13 @@ class WindowManager {
     /// notification of a transition files the departing layout under this
     /// key — by then `displayManager.screens` already reflects the new one.
     private var settledDisplayKey = ""
-    /// the launch restore runs once per process; resuming from pause
-    /// restarts the manager but is not a launch
-    private var didRunLaunchRestore = false
+    /// the first start in a process lays the desk out from scratch and runs
+    /// the launch restore. resuming from pause restarts the manager but is
+    /// not a launch: it keeps every window where it was
+    private var didRunInitialTile = false
+    /// set by a resume: the poll that follows it retiles every visible
+    /// workspace even when it finds nothing new
+    private var retileAfterNextPoll = false
     private let layoutStore = LayoutSnapshotStore.shared
     private let relaunchHandoffStore = RelaunchHandoffStore.shared
 
@@ -527,11 +531,13 @@ class WindowManager {
             // window so the user sees which window the next Hypr action
             // will target. shown regardless of focus-border setting.
             self.showFocusBracketsForCurrentFocus()
+            NotificationCenter.default.post(name: .hyprMacHyprKeyChanged, object: nil, userInfo: ["down": true])
         }
         hotkeyManager.onHyprKeyUp = { [weak self] in
             self?.hyprHeld = false
             self?.focusBrackets.hide()
             self?.reassertFocusBorderAfterHyprRelease()
+            NotificationCenter.default.post(name: .hyprMacHyprKeyChanged, object: nil, userInfo: ["down": false])
         }
 
         // wire up mouse tracker dependencies
@@ -1091,6 +1097,11 @@ class WindowManager {
     /// initial tile so its discovery diff cannot race the snapshot and claim
     /// every window as new.
     ///
+    /// The first start in a process runs `snapshotAndTile` (a full
+    /// redistribute) and the launch restore. A later start is a resume from
+    /// Pause and runs `reconcileAfterResume` instead, which keeps every
+    /// workspace assignment and floating choice.
+    ///
     /// Side effects: subscribes to `NSWorkspace` activation/launch/terminate
     /// notifications, the `HIToolbox` menu-tracking notifications, screen
     /// parameter changes. Configuration observation is installed once in init.
@@ -1271,9 +1282,10 @@ class WindowManager {
             guard let self, self.isRunning else { return }
             self.workspaceManager.initializeMonitors()
             self.settledDisplayKey = LayoutSnapshotStore.displayKey(screens: self.displayManager.screens)
-            let initialWindows = self.snapshotAndTile()
-            if !self.didRunLaunchRestore {
-                self.didRunLaunchRestore = true
+            let resuming = self.didRunInitialTile
+            let initialWindows = resuming ? self.reconcileAfterResume() : self.snapshotAndTile()
+            if !resuming {
+                self.didRunInitialTile = true
                 // an update relaunch puts the desk back as it was. any
                 // other launch follows the Restore at launch setting
                 let key = LayoutSnapshotStore.displayKey(screens: self.displayManager.screens)
@@ -1298,7 +1310,15 @@ class WindowManager {
             // initial distribution. the timer is now a slow (10s) safety net;
             // AX notifications above are the primary trigger.
             self.pollingScheduler.start()
-            self.statusPresenter.dumpState(reason: "startup")
+            if resuming {
+                // the ordinary poll diffs against the desk as it was at the
+                // pause: windows opened meanwhile are admitted, closed ones
+                // dropped, and ones behind a full-screen Space held in place.
+                // its retile then lays out every visible workspace
+                self.retileAfterNextPoll = true
+                self.pollingScheduler.reconcileTick()
+            }
+            self.statusPresenter.dumpState(reason: resuming ? "resume" : "startup")
         }
 
         // SIGUSR1 dumps state on demand over ssh. the default handler
@@ -1551,8 +1571,13 @@ class WindowManager {
             guard let window = allWindows.first(where: { $0.windowID == wid }) else { continue }
 
             // once HyprMac stops every window is a free window, so these
-            // go through the same clamp as a floater
-            if let original = stateCache.originalFrames[wid] {
+            // go through the same clamp as a floater. a floater goes back to
+            // the frame it had before its workspace was hidden
+            if stateCache.floatingWindowIDs.contains(wid),
+               let saved = workspaceManager.savedFloatingFrame(for: wid) {
+                window.placeFloating(saved, reason: "stop, floating frame",
+                                     displayManager: displayManager)
+            } else if let original = stateCache.originalFrames[wid] {
                 window.placeFloating(original, reason: "stop, original frame",
                                      displayManager: displayManager)
             } else {
@@ -1710,6 +1735,10 @@ class WindowManager {
                         + "threshold=\(String(format: "%g", Double(TilingConfig.dragThresholdPx))) "
                         + "drag=\(isDrag)")
                 floaterDragged = isDrag && draggedFloatingID != 0
+                // a window dragged by hand during the tutorial stays where it's put
+                if isDrag {
+                    self.noteTutorialTouch(draggedFloatingID != 0 ? draggedFloatingID : self.focusController.lastFocusedID)
+                }
                 let release = TiledDragEvent.release(
                     event: event,
                     primaryHeight: primaryHeight,
@@ -2445,6 +2474,10 @@ class WindowManager {
     func handleAction(_ action: Action) {
         // the menu bar calls in here too, and nobody reaches it while locked
         discovery.endSessionInterruption(evidence: "action")
+        // the tutorial's desk restore leaves alone a window the user acted on
+        if tutorialTouched != nil, Self.actionTouchesWindow(action) {
+            noteTutorialTouch(focusController.lastFocusedID)
+        }
         // any other action moves on from the window the overlay is about
         if action != .showWindowRules { windowRulesOverlay.noteOtherAction() }
         let decision = ActionPolicy.decide(action,
@@ -2663,10 +2696,11 @@ class WindowManager {
     ///    workspace.
     /// 5. Distribute and tile.
     ///
-    /// Called from `start()` after the initial AX-settle delay, from
-    /// menu-driven "Retile All", and on max-splits config changes. NOT
-    /// called on screen parameter changes — `reconcileAfterDisplayChange`
-    /// handles those without rewriting workspace assignments.
+    /// Called from the first `start()` in a process after the initial
+    /// AX-settle delay, from "Retile All" (menu and Hypr+R), and on
+    /// max-splits config changes. NOT called on a resume from Pause
+    /// (`reconcileAfterResume`) or on screen parameter changes
+    /// (`reconcileAfterDisplayChange`); both keep workspace assignments.
     @discardableResult
     func snapshotAndTile() -> [HyprWindow] {
         let allWindows = accessibility.getAllWindows()
@@ -2751,6 +2785,33 @@ class WindowManager {
         }
     }
 
+    /// Resume from Pause without rewriting the desk.
+    ///
+    /// `stop()` put every window of a hidden workspace on screen and left
+    /// workspace assignments, the floating set, the scratchpad and the
+    /// trees as they were. This re-parks those windows (and migrates trees
+    /// if the displays changed while paused), and nothing else. The
+    /// ordinary poll `start()` runs next does the rest: a window opened
+    /// while paused is admitted on its screen's active workspace, a closed
+    /// one is dropped, and one behind a native full-screen Space is held in
+    /// place on its own workspace. A full redistribute here moved those
+    /// off-Space windows onto the visible workspace.
+    ///
+    /// - Returns: the walk, for the initial AX subscriptions.
+    private func reconcileAfterResume() -> [HyprWindow] {
+        tilingEngine.handleDisplayChange(
+            currentScreens: displayManager.screens,
+            homeScreensForWorkspace: { [weak self] ws in
+                self?.workspaceManager.homeScreensForWorkspace(ws) ?? []
+            }
+        )
+        let allWindows = accessibility.getAllWindows()
+        placement.prepareResume(allWindows)
+        hyprLog(.notice, .lifecycle, "resume: \(allWindows.count) windows listed, workspaces kept"
+                + " — the next poll admits, drops and holds, then retiles")
+        return allWindows
+    }
+
     // MARK: - layout snapshots
 
     /// Serialise every regular workspace's tree under `displayKey`
@@ -2831,6 +2892,131 @@ class WindowManager {
     /// workspaces and trees are still live.
     func saveRelaunchHandoff() {
         guard isRunning else { return }
+        let handoff = currentDesk()
+        do {
+            try relaunchHandoffStore.write(handoff)
+            let tiled = handoff.workspaces.reduce(0) { $0 + $1.refs.count }
+            hyprLog(.notice, .lifecycle, "relaunch handoff saved: \(tiled) tiled on \(handoff.workspaces.count) workspaces,"
+                    + " \(handoff.floaters.count) floating, \(handoff.scratchpad.count) in the scratchpad,"
+                    + " showing \(handoff.visibleWorkspaces)")
+        } catch {
+            hyprLog(.warning, .lifecycle, "relaunch handoff not written: \(error)")
+        }
+    }
+
+    // MARK: - the tutorial's desk
+
+    /// windows the user moved, resized, floated, sent or dragged during the
+    /// tutorial; nil when none runs. The desk restore leaves these alone.
+    private var tutorialTouched: Set<CGWindowID>?
+
+    private func noteTutorialTouch(_ id: CGWindowID?) {
+        guard let id, tutorialTouched != nil else { return }
+        tutorialTouched?.insert(id)
+    }
+
+    /// Whether `action` acts on the focused window itself. Retile All, a
+    /// switch, focus moves, Pause and HyprMac's panels don't: what they
+    /// move is HyprMac's doing, which the restore undoes.
+    static func actionTouchesWindow(_ action: Action) -> Bool {
+        !untouchingActions.contains(ActionDispatcher.discriminator(for: action))
+    }
+
+    /// The windows the tutorial's restore may move: not one the user acted
+    /// on, not one in native full screen.
+    static func restorableIDs(_ ids: [CGWindowID], touched: Set<CGWindowID>,
+                              fullScreen: Set<CGWindowID>) -> [CGWindowID] {
+        ids.filter { !touched.contains($0) && !fullScreen.contains($0) }
+    }
+
+    private static let untouchingActions: Set<String> = [
+        "switchWorkspace", "cycleWorkspace", "focusDirection", "focusFloating", "focusMenuBar",
+        "showKeybinds", "showWorkspaceOverview", "showWindowRules", "toggleTiling", "retileAll",
+        "saveLayout", "restoreLayout", "toggleScratchpad", "launchApp", "runCommand",
+    ]
+
+    /// The tutorial ended: HyprMac's own panels it may have opened close
+    /// with it (the Hypr+K list, the Hypr+I rules, the workspace overview).
+    func closeOwnPanels() {
+        keybindOverlay.close()
+        windowRulesOverlay.close(restoringFocus: false)
+        workspaceOverview.close()
+    }
+
+    /// The tutorial is about to start: write down the user's desk, as an
+    /// update relaunch does, so every way out of the tutorial puts it back.
+    func snapshotDeskForTutorial() {
+        guard isRunning else { return }
+        tutorialTouched = []
+        let desk = currentDesk()
+        do {
+            try RelaunchHandoffStore.tutorialDesk.write(desk)
+            hyprLog(.notice, .lifecycle, "tutorial desk saved: \(desk.workspaces.reduce(0) { $0 + $1.refs.count }) tiled,"
+                    + " \(desk.floaters.count) floating, \(desk.scratchpad.count) in the scratchpad, showing \(desk.visibleWorkspaces)")
+        } catch {
+            hyprLog(.warning, .lifecycle, "tutorial desk not written: \(error)")
+        }
+    }
+
+    /// The tutorial ended (Done, Skip Tutorial, Leave, or HyprMac quitting),
+    /// after its practice cleanup: windows that still exist go back to their
+    /// workspace, tree place, float and frame; each screen shows its
+    /// workspace again; the focused window gets focus. Windows opened since
+    /// stay where they are, closed ones are skipped. An unchanged desk isn't
+    /// touched, so nothing flickers. Only placement: settings stay as picked.
+    func restoreDeskAfterTutorial() {
+        let key = LayoutSnapshotStore.displayKey(screens: displayManager.screens)
+        let touched = tutorialTouched ?? []
+        tutorialTouched = nil
+        guard let saved = RelaunchHandoffStore.tutorialDesk.take(displayKey: key, maxAge: nil) else { return }
+        guard isRunning else { return }
+        if Self.sameDesk(saved, currentDesk()) {
+            hyprLog(.notice, .lifecycle, "tutorial desk unchanged, nothing to put back")
+            return
+        }
+        hyprLog(.notice, .lifecycle, "tutorial desk: putting the user's windows back")
+        // never undo the user: a window they moved, sent, floated or
+        // dragged on purpose stays; only what HyprMac moved goes back
+        // and a window in native full screen (or its Space) gets no write:
+        // one would take it out of full screen (#104)
+        let all = accessibility.getAllWindows()
+        let fullScreen = Set(all.filter { workspaceManager.isInNativeFullScreen($0) }.map(\.windowID))
+        let keep = Set(Self.restorableIDs(all.map(\.windowID), touched: touched, fullScreen: fullScreen))
+        let windows = all.filter { keep.contains($0.windowID) }
+        if !fullScreen.isEmpty { hyprLog(.notice, .lifecycle, "tutorial desk: leaving \(fullScreen.count) full-screen window(s) alone") }
+        if !touched.isEmpty { hyprLog(.notice, .lifecycle, "tutorial desk: leaving \(touched.count) window(s) the user moved") }
+        // a tiled window that floats now (Hypr+R pushed it onto a full
+        // workspace, where it floated in place) tiles again, so the restore
+        // can put it back in its tree
+        let savedFloaters = Set(saved.floaters.map(\.window.id))
+        let savedTiles = Set(saved.workspaces.flatMap(\.refs).compactMap(RelaunchHandoff.windowID))
+        for window in windows where savedTiles.contains(window.windowID)
+            && !savedFloaters.contains(window.windowID) && stateCache.floatingWindowIDs.contains(window.windowID) {
+            stateCache.setFloating(false, window: window)
+            floatingController.noteManualChoice(window.windowID, floating: false)
+        }
+        // window ids hold for a tutorial: a window that closed is skipped,
+        // never stood in for by another window of its app
+        restoreRelaunchHandoff(saved, windows: windows, exactOnly: true, keepFloatersInPlace: true)
+    }
+
+    /// A tutorial cut short by a crash: its desk is dropped at the next
+    /// launch rather than restored, since the windows may have moved since.
+    func discardTutorialDesk() {
+        RelaunchHandoffStore.tutorialDesk.discard()
+    }
+
+    /// Same desk apart from when each was written.
+    static func sameDesk(_ a: RelaunchHandoff, _ b: RelaunchHandoff) -> Bool {
+        var b = b
+        b = RelaunchHandoff(savedAt: a.savedAt, displayKey: b.displayKey, visibleWorkspaces: b.visibleWorkspaces,
+                            focused: b.focused, workspaces: b.workspaces, floaters: b.floaters, scratchpad: b.scratchpad)
+        return a == b
+    }
+
+    /// Where every window is now: trees, floaters and their frames, the
+    /// scratchpad, the workspace each screen shows, the focused window.
+    private func currentDesk() -> RelaunchHandoff {
         let ghosts = stateCache.hiddenWindowIDs
         let exact = layoutRestorer(ref: { RelaunchHandoff.ref(id: $0.windowID, pid: $0.ownerPID) })
         func key(_ id: CGWindowID) -> RelaunchHandoff.WindowKey? {
@@ -2854,20 +3040,16 @@ class WindowManager {
             workspaces: exact.capture(),
             floaters: floaters,
             scratchpad: scratchpad.members.subtracting(ghosts).sorted().compactMap(key))
-        do {
-            try relaunchHandoffStore.write(handoff)
-            let tiled = handoff.workspaces.reduce(0) { $0 + $1.refs.count }
-            hyprLog(.notice, .lifecycle, "relaunch handoff saved: \(tiled) tiled on \(handoff.workspaces.count) workspaces,"
-                    + " \(floaters.count) floating, \(handoff.scratchpad.count) in the scratchpad,"
-                    + " showing \(handoff.visibleWorkspaces)")
-        } catch {
-            hyprLog(.warning, .lifecycle, "relaunch handoff not written: \(error)")
-        }
+        return handoff
     }
 
     /// Put the desk back the way `saveRelaunchHandoff` found it. Runs once,
     /// right after the launch tile has spread the windows out on its own.
-    private func restoreRelaunchHandoff(_ handoff: RelaunchHandoff, windows allWindows: [HyprWindow]) {
+    /// `exactOnly`: the tutorial's restore, where a leaf takes only its own window.
+    /// `keepFloatersInPlace`: a floater still floating on its workspace keeps
+    /// its frame (the tutorial's restore; the user may have moved it).
+    private func restoreRelaunchHandoff(_ handoff: RelaunchHandoff, windows allWindows: [HyprWindow],
+                                        exactOnly: Bool = false, keepFloatersInPlace: Bool = false) {
         let live = Dictionary(allWindows.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
         // a window counts only if the same process still owns that id
         func window(_ key: RelaunchHandoff.WindowKey) -> HyprWindow? {
@@ -2894,8 +3076,13 @@ class WindowManager {
         // the launch tile put every floater in a tree. take them out again
         // before the trees are rebuilt, then send each to its workspace
         var floated: [(floater: RelaunchHandoff.Floater, window: HyprWindow)] = []
+        var inPlace = Set<CGWindowID>()
         for floater in handoff.floaters {
             guard let w = window(floater.window), !scratchpad.contains(w.windowID) else { continue }
+            if keepFloatersInPlace, stateCache.floatingWindowIDs.contains(w.windowID),
+               workspaceManager.workspaceFor(w.windowID) == floater.workspace {
+                inPlace.insert(w.windowID)
+            }
             if !stateCache.floatingWindowIDs.contains(w.windowID) {
                 if let workspace = workspaceManager.workspaceFor(w.windowID) {
                     tilingEngine.removeWindow(w, fromWorkspace: workspace)
@@ -2907,7 +3094,7 @@ class WindowManager {
         workspaceOrchestrator.moveWindows(floated.map { ($0.window, $0.floater.workspace) })
         for (floater, w) in floated {
             guard workspaceManager.workspaceFor(w.windowID) == floater.workspace,
-                  let frame = floater.frame else { continue }
+                  !inPlace.contains(w.windowID), let frame = floater.frame else { continue }
             if workspaceManager.isWorkspaceVisible(floater.workspace) {
                 w.placeFloating(frame, reason: "update relaunch, saved frame", displayManager: displayManager)
             } else {
@@ -2918,7 +3105,7 @@ class WindowManager {
 
         // tiled windows: back to their workspaces, in the saved tree shapes
         let exact = layoutRestorer(ref: { RelaunchHandoff.ref(id: $0.windowID, pid: $0.ownerPID) })
-        let outcome = exact.restore(handoff.layoutSnapshot, windows: allWindows)
+        let outcome = exact.restore(handoff.layoutSnapshot, windows: allWindows, exactOnly: exactOnly)
         tileAllVisibleSpaces()
         updatePositionCache()
 
@@ -3083,6 +3270,14 @@ class WindowManager {
         return results
     }
 
+    /// The tutorial's lesson card: tiles on `workspace` end `inset` points
+    /// higher, so the card covers none. nil takes it away.
+    func setTutorialBottomInset(_ inset: CGFloat?, workspace: Int) {
+        guard tilingEngine.workspaceBottomInsets[workspace] != inset else { return }
+        tilingEngine.workspaceBottomInsets[workspace] = inset
+        if isRunning { retile() }
+    }
+
     /// Run `prepare`, retile every visible workspace, run `completion`.
     @discardableResult
     private func retile(
@@ -3173,6 +3368,8 @@ class WindowManager {
     /// Takes the event's click location so a fast post-click drag can't
     /// move the hit test off the clicked window, and the window-list hit at
     /// that point, which knows when a tile has buried a floater.
+    /// When the click changes focus it also redraws the border and dim on
+    /// the clicked window.
     private func syncFocusTrackerToCursor(at mouseNS: NSPoint, hit: WindowStacking.Hit) {
         let cgPoint = displayManager.flippedY(mouseNS)
 
@@ -3203,7 +3400,14 @@ class WindowManager {
                                                  tiledPositions: stateCache.tiledPositions,
                                                  recoveryIDs: admissionRecovery.pendingWindowIDs,
                                                  stackHit: stackHit) else { return }
+        let changed = focusController.lastFocusedID != target.id
         focusController.recordFocus(target.id, reason: target.reason)
+        // the mouse-up redraw skips workspaces without a visible floater.
+        // a click outside the scratchpad layer dismisses it, so no chrome there.
+        if changed, !scratchpad.isVisible || scratchpad.isSummoned(target.id),
+           let window = stateCache.cachedWindows[target.id] {
+            updateFocusBorder(for: window)
+        }
     }
 
     /// Engine/workspace/focus half of forgetting an id. Drops engine
@@ -3660,6 +3864,13 @@ class WindowManager {
         }
         // a tile a workspace switch dropped comes back with the window list
         workspaceOrchestrator.retileDroppedTiles("poll")
+        if retileAfterNextPoll {
+            retileAfterNextPoll = false
+            if !retiled {
+                retile(windows: allWindows)
+                retiled = true
+            }
+        }
         // a poll is the real event that says a window came back, became
         // readable, or went away — the only thing that can unblock a
         // recovery waiting on evidence

@@ -784,8 +784,8 @@ Two screens on one x, a stacked desk, keep the order `NSScreen.screens`
 lists them in, which puts the primary display first, so a stacked desk
 keeps the homes it had. Retile All fills the screens in the same order.
 
-The user can put workspaces on monitors by name (Settings → Layout →
-Workspaces). The mapping is saved per set of connected displays
+The user can put workspaces on monitors by name (Settings → Monitors →
+Workspaces on this display). The mapping is saved per set of connected displays
 (`workspaceMonitorsPerDisplaySet` in `monitor-config.json`), so a laptop
 keeps one mapping docked and another on the road. A set is every connected
 display by name, disabled ones too, in any order; two displays of one model
@@ -883,8 +883,8 @@ first three failures in a row only; after that the ordinary poll retries.
 
 Workspace assignments and the floating set are preserved across a display
 change. Full redistribution (`distributeWindowsAcrossWorkspaces`) runs on
-every `start()`, which includes resuming from pause, on a Max Splits change,
-and on "Retile All". Discovery polling is
+the first `start()` of the process, on a Max Splits change, and on "Retile
+All". Discovery polling is
 suppressed through the settle window so drift detection cannot
 reassign windows from their OS-shuffled mid-transition positions.
 
@@ -902,6 +902,17 @@ switch's `toHide` / into its `toShow` set before the park pass. The
 retile that follows inserts the tile into the target tree.
 `WindowManager.reconcileStickyWindows` runs the same carry in bulk for
 startup, Retile All, rule / opt-in edits, and display reconciles.
+
+Resuming from pause keeps the desk too. `stop()` puts every window of a
+hidden workspace on screen (a floater at its saved frame) and leaves
+assignments, floating and hand choices, the scratchpad and the trees in
+place. `reconcileAfterResume` re-parks those windows on their workspaces
+and migrates trees if the displays changed while paused. Then one ordinary
+reconcile poll diffs the walk against the desk as it was at the pause: a
+window opened meanwhile is admitted on its screen's active workspace, a
+closed one is dropped, and one behind a native full-screen Space is held on
+its own workspace until the Space leaves. That poll always retiles the
+visible workspaces. The launch restore does not run on a resume.
 
 See `docs/desktop-switching-notes.md` for the deeper implementation
 notes on workspace switching.
@@ -1064,8 +1075,9 @@ Config safety, all in `ConfigStore`:
 | Enable sync that sets nothing up (an iCloud copy not downloaded, a write that fails) | The switch and its preference go back off |
 | Enable sync over an iCloud file that doesn't decode, or choosing this Mac's settings | The local file goes up. The bad iCloud file is copied to `config.json.replaced` first, and the local file goes only after iCloud holds its data |
 | Toggle sync on a private file | The mode carries across, so a 0600 file stays 0600 in iCloud and back |
-| Reset all settings | One update. The button has no confirmation, so both files are copied to `<name>.replaced` first. When a file is there and no copy can be kept, nothing resets and the log says why |
-| Keys → Reset to defaults | Replaces every keybind, launchers and commands too, with no confirmation. `config.json` is copied to `config.json.replaced` first; nothing is copied when the keybinds are already the defaults. No copy, no reset, as above |
+| Reset all settings | One update, after a confirmation in Settings → Advanced. Both files are copied to `<name>.replaced` first. When a file is there and no copy can be kept, nothing resets and the log says why. Double tap goes on, as on a new install |
+| Keys → Reset keybinds | Asks first, then replaces every keybind, launchers and commands too, and turns double tap on. `config.json` is copied to `config.json.replaced` first; nothing is copied when both are already the defaults. No copy, no reset, as above |
+| A section's reset (General, Tiling, Workspaces, Monitors, Mouse, Appearance) | Asks first. `UserConfig.resetToDefaults(_:)` (Appearance: `resetAppearanceToDefaults`) resets only that section's keys, after copying both files like Reset all. Per-Mac preferences (Dock, menu bar, login item, iCloud, updates, logging) are never reset |
 
 Copies live beside the local path and never sync. Each takes the mode of the
 file it copies, so a 0600 file gives a 0600 copy. An older copy is never
@@ -1157,7 +1169,8 @@ launch could not be turned off otherwise. An install that writes nothing
 leaves the lock alone.
 
 While HyprMac is active the only way to Caps Lock is the optional double
-tap of the Hypr key (`doubleTapHyprTogglesCapsLock`, off by default; see
+tap of the Hypr key (`doubleTapHyprTogglesCapsLock`, on for new installs, off for configs saved
+before it existed; see
 "Hypr key" in `keybinds-and-actions.md`).
 
 While paused the event tap also stops swallowing the Hypr key.
@@ -1342,8 +1355,32 @@ on one Mac each run their own copy.
 - **Accessibility** (System Settings → Privacy → Accessibility) —
   required for AX queries and CGEventTap.
   `AppDelegate.applicationDidFinishLaunching` checks it. Without it, the
-  non-modal permissions gate (`App/PermissionsGate.swift`) opens and polls
-  once a second, and a grant starts HyprMac with no relaunch.
+  stage opens at its Access step (`Welcome/AccessStep.swift`, see "First
+  launch, updates and the tutorial") and AppDelegate polls once a second;
+  a grant starts HyprMac with no relaunch.
+  Grant, on the Access step or in Settings → General, never fires the
+  system prompt:
+  `AccessibilityDragHelper` (`App/AccessibilityDragHelper.swift`) opens the
+  Accessibility list and floats a small panel under the System Settings
+  window, with the panel's icon in line with the icons in the list. That
+  window is the largest one of System Settings in the window list, so the
+  password dialog doesn't pull the panel away. The link is sent
+  again when that window first shows, since a System Settings still
+  launching can drop it and open on Wi-Fi. The panel's HyprMac icon drags
+  the app bundle's file URL, so dropping it on the list adds HyprMac
+  switched on. It follows the window while System Settings is in front.
+  The flow ends on the grant, or gives up on the panel's ×, when System
+  Settings quits, or after 15 s with no System Settings window on screen.
+  The panel flies in from the Grant click on its first show. The window
+  that pressed Grant stays on screen, moved beside System
+  Settings when its window first shows, and says it is waiting, with Open
+  Again in place of Grant: a user who looked away comes back to it. On the
+  grant the panel goes at once, and the rest waits 1 s so HyprMac can be
+  seen landing in the list: then that window comes to the front with the
+  check, and System Settings quits if Grant launched it; a second Grant
+  after × still counts that launch. The Access step's own poll leaves the
+  check alone while the flow runs. The panel is navy in light and dark,
+  for every caller.
   Accessibility also covers the physical Caps Lock read above: macOS
   treats an app with Accessibility as having Input Monitoring, so there is
   no second permission to grant.
@@ -1357,8 +1394,8 @@ on one Mac each run their own copy.
   `docs/keybinds-and-actions.md`). Shift, Tab, backtick, backslash and
   F13–F20 are not in that pane. macOS exposes no supported way to read or change this,
   so HyprMac never claims it is verified: `HyprKeySystemGuidance`
-  supplies the copy and the deep link shown in the permissions gate,
-  the tour, and Settings → Keys.
+  supplies the copy and the deep link shown in onboarding's Hypr key step,
+  the tutorial's first lesson, and Settings → Keys.
 
 HyprMac runs without disabling SIP, but is not App Store compatible —
 it uses private SkyLight APIs (`_SLPSSetFrontProcessWithOptions`,
@@ -1366,6 +1403,65 @@ it uses private SkyLight APIs (`_SLPSSetFrontProcessWithOptions`,
 `DeclaredSizeLimits`, which only feed logs), a private AX API
 (`_AXUIElementGetWindow`), and runs `hidutil` as a process. The public API replacements do not exist.
 Only the standalone `tools/space-test.swift` probe calls the CGS Space functions.
+
+## First launch, updates and the tutorial
+
+`AppDelegate` decides once per launch, before it writes its own flags,
+whether this Mac is already set up (`RuntimeVariant.alreadyOnboarded`).
+Any one sign counts: `hasSeenOnboarding` (the Debug app also reads the
+release domain's), a `lastSeenVersion` from any earlier launch, or a
+config.json that was there when `UserConfig` loaded it
+(`UserConfig.hadConfigFileAtLoad`, true even for an unreadable file).
+
+| Launch | What shows |
+| --- | --- |
+| Fresh install, no access | The stage: onboarding from Access, then Hypr key, Make it yours, and the tutorial offer |
+| Fresh install, access already there | Onboarding from Hypr key |
+| Set up, no access (revoked, or a new copy) | The Access step alone (`StageSession.accessOnly`), with Done, then nothing else |
+| Set up, new version | What's New (`Welcome/WhatsNewView.swift`), release app only |
+| Set up, same version | Nothing |
+
+Upgraders never see Hypr key or Make it yours, so onboarding can't change
+their settings. Every launch then writes `hasSeenOnboarding` and
+`lastSeenVersion`. The tutorial (`StageSession.tutorial`) opens from the
+menu bar, Hypr+K's Tutorial button and Settings → General's Replay the
+tutorial, all through `AppDelegate.showTutorial`. It runs on the HyprMac
+Practice helper's windows (`Contents/Helpers`) and leaves the user's own
+windows alone. Practice starts only on an empty workspace of the pointer's
+screen that tiles at least four windows (Max splits, and the display tiling
+at all), and only once the switch there has landed. Lesson 3 sends to a
+second empty workspace, picked when lesson 3 opens. Without them, lessons 2
+to 5 show why in place of their tasks, and each later lesson tries again.
+Lesson 4 starts from three tiled practice windows: one away on lesson 3's
+other workspace, or floating, closes and opens again tiled. It teaches that
+floating windows tuck behind the tile you go back to, and that
+Hypr+Shift+T brings each one forward.
+When the tutorial starts (a replay, or onboarding leading into it),
+`WindowManager.snapshotDeskForTutorial` writes the user's desk the way an
+update relaunch does (`tutorial-desk.json` in Application Support): trees,
+floaters and their frames, the scratchpad, each screen's workspace and the
+focused window. Every way out (Done, Skip Tutorial, Leave, quitting)
+puts it back after the practice cleanup (`restoreDeskAfterTutorial`).
+Windows opened since stay put, closed ones are skipped, an unchanged desk
+is left alone, and settings picked in Make it yours stay. A desk left by a
+crash is dropped at the next launch.
+Esc on a lesson asks first, in the card: "Leave the tutorial? You can pick
+up here later." Keep Going (Return) or Esc again carries on; Leave exits.
+Esc in Hypr+K or Hypr+I only closes that panel. Leaving early (Leave, Skip
+Tutorial, or HyprMac quitting mid-lesson) keeps the lesson in local
+defaults (`tutorialResumeLesson`, never the synced config), and the
+tutorial opens there next time with a Start over link. Done clears it.
+Each lesson can start on its own: practice opens its windows, and a
+practice window the user closes opens again (window 4 floating, in
+lesson 5).
+Lesson 7 records whether tiling was on when it opened. Only an on-to-off
+change during it is its own, kept in local defaults
+(`tutorialPausedTiling`, never the synced config). Ending the tutorial,
+or the next launch after a crash, turns tiling back on only then.
+The stage fills the screen, but its bars and the lesson bar inset by the
+visible frame, so the Dock never covers them. In the Debug app, `--force-onboarding` runs onboarding on a
+Mac that's set up; Make it yours then writes real settings, so back up
+the config first.
 
 ## Known limitations
 

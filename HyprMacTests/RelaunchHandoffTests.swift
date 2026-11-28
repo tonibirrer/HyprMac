@@ -85,6 +85,46 @@ final class RelaunchHandoffTests: XCTestCase {
         store.discard()
     }
 
+    // the tutorial's desk has no age limit: a tutorial takes minutes
+    func testTheTutorialDeskIsKeptAtAnyAge() throws {
+        let old = RelaunchHandoff(savedAt: Date(timeIntervalSince1970: 1000), displayKey: "k", visibleWorkspaces: [1],
+                                  focused: nil, workspaces: [], floaters: [], scratchpad: [])
+        XCTAssertFalse(old.isUsable(now: Date(timeIntervalSince1970: 1000 + 3600), displayKey: "k"))
+        XCTAssertTrue(old.isUsable(now: Date(timeIntervalSince1970: 1000 + 3600), displayKey: "k", maxAge: nil))
+        XCTAssertFalse(old.isUsable(now: Date(timeIntervalSince1970: 1000 + 3600), displayKey: "other", maxAge: nil))
+        // only when it was written differs: the same desk, nothing to put back
+        let later = RelaunchHandoff(savedAt: Date(timeIntervalSince1970: 5000), displayKey: "k", visibleWorkspaces: [1],
+                                    focused: nil, workspaces: [], floaters: [], scratchpad: [])
+        XCTAssertTrue(WindowManager.sameDesk(old, later))
+        let moved = RelaunchHandoff(savedAt: Date(timeIntervalSince1970: 5000), displayKey: "k", visibleWorkspaces: [2],
+                                    focused: nil, workspaces: [], floaters: [], scratchpad: [])
+        XCTAssertFalse(WindowManager.sameDesk(old, moved))
+    }
+
+    // the restore reads back the window id each tiled leaf names
+    func testALeafGivesBackItsWindowID() {
+        XCTAssertEqual(RelaunchHandoff.windowID(RelaunchHandoff.ref(id: 8670, pid: 77)), 8670)
+        XCTAssertNil(RelaunchHandoff.windowID(SavedWindowRef(bundleID: "com.apple.Safari", title: "Start Page")))
+    }
+
+    // the desk restore never undoes the user: a key that acts on the
+    // focused window marks it; HyprMac's bulk moves and views don't
+    func testOnlyActionsOnTheWindowMarkItAsTheUsers() {
+        for action in [Action.moveToWorkspace(3), .toggleFloating, .swapDirection(.left), .resizeDirection(.right),
+                       .moveWindowToMonitor(.right), .toggleMaximize, .moveToScratchpad] {
+            XCTAssertTrue(WindowManager.actionTouchesWindow(action), "\(action)")
+        }
+        for action in [Action.retileAll, .switchWorkspace(2), .focusDirection(.left), .toggleTiling, .showKeybinds,
+                       .showWindowRules, .focusFloating] {
+            XCTAssertFalse(WindowManager.actionTouchesWindow(action), "\(action)")
+        }
+    }
+
+    // full-screen windows and the user's own get no restore write
+    func testTheRestoreSkipsFullScreenAndTheUsersWindows() {
+        XCTAssertEqual(WindowManager.restorableIDs([1, 2, 3, 4], touched: [2], fullScreen: [3]), [1, 4])
+    }
+
     func testNoFileMeansNoHandoff() {
         XCTAssertNil(store.take(now: saved, displayKey: "Built-in:1512x982"))
     }
