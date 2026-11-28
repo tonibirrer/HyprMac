@@ -38,6 +38,13 @@ final class WorkspaceOrchestrator {
     var currentFocusedWindow: () -> HyprWindow? = { nil }
     var actualFocusedWindow: () -> HyprWindow? = { nil }
     var focusTransferredWindow: (HyprWindow) -> Void = { $0.focusWithoutRaise() }
+    /// a switch put the incoming floaters back, before the retile brings
+    /// the tiles back over them
+    var didRevealFloaters: (Set<CGWindowID>) -> Void = { _ in }
+    /// right before the outgoing windows park: their chrome goes now
+    var willParkOutgoing: (Set<CGWindowID>) -> Void = { _ in }
+    /// right before a switch focuses (and raises) its pick
+    var willFocusSwitchPick: (HyprWindow) -> Void = { _ in }
     var warpToWindow: (HyprWindow) -> Void = { _ in }
     var warpCursor: (CGPoint) -> Void = { _ in }
     /// Settings: leave the cursor alone on a workspace switch.
@@ -104,6 +111,10 @@ final class WorkspaceOrchestrator {
     /// could not reveal is still being retried. A brand-new window may be
     /// tiled during the switch's transition hold only then.
     var isSwitchSettled: Bool { switchesInFlight == 0 && revealRetryPending.isEmpty }
+    /// Per workspace, the floater that had focus when a switch hid it. Coming
+    /// back focuses it again, in front, the way the user left it. A tile
+    /// focused at the switch clears the entry: the switch's usual pick stands.
+    private(set) var departedFocusedFloater: [Int: CGWindowID] = [:]
     // the rule that keeps a window floating (Never tile or a float rule),
     // nil when none does. FloatingWindowController.floatRule(for:)
     var floatRule: (HyprWindow) -> FloatingRuleVerdict? = { _ in nil }
@@ -364,6 +375,14 @@ final class WorkspaceOrchestrator {
         // earliest point the switch is certain here — every guard above can
         // still reject the move, and a rejected move must not flash the HUD.
         onWillSwitch(destination, physicalScreen)
+        // the parked source windows lose their dim at once, like a switch
+        dimmingOverlay.beginInstantSwitch(incoming: [focused.windowID],
+                                          outgoing: sourceIDs.subtracting([focused.windowID]))
+        focusBorder.beginInstantSwitch(outgoing: sourceIDs.subtracting([focused.windowID]))
+        defer { dimmingOverlay.endInstantSwitch(); focusBorder.endInstantSwitch() }
+        for window in parked { focusBorder.dropFloatingBorder(for: window.windowID) }
+        willParkOutgoing(Set(parked.map(\.windowID)))
+        CATransaction.flush()
 
         focusTransferredWindow(focused)
         warpToWindow(focused)
@@ -373,6 +392,21 @@ final class WorkspaceOrchestrator {
         updateFocusBorder(focused)
         NotificationCenter.default.post(name: .hyprMacWorkspaceChanged, object: nil)
         onDidSwitch(destination, physicalScreen)
+    }
+
+    /// A switch is hiding `hiding`. When the focused window is among them,
+    /// remember it for that workspace if it floats, and forget any earlier
+    /// floater if a tile has focus. Focus on another screen says nothing
+    /// about this workspace, so the entry stays.
+    private func noteDepartedFocus(hiding: Set<CGWindowID>) {
+        let focused = focusController.lastFocusedID
+        guard focused != 0, hiding.contains(focused),
+              let workspace = workspaceManager.workspaceFor(focused) else { return }
+        if stateCache.floatingWindowIDs.contains(focused) {
+            departedFocusedFloater[workspace] = focused
+        } else {
+            departedFocusedFloater.removeValue(forKey: workspace)
+        }
     }
 
     private func rejectTransfer(_ window: HyprWindow, message: String) {
@@ -436,6 +470,8 @@ final class WorkspaceOrchestrator {
         var allWindows = self.allWindows()
         let walkMS = Self.ms(since: switchStart)
         let result = workspaceManager.switchWorkspace(number, cursorScreen: currentScreen)
+        // floaters are back on screen; the tiles come back with the retile below
+        if !result.alreadyVisible { didRevealFloaters(result.toShow) }
         // focusing another tile would raise it over the maximized one and end it
         let maximizedHere = tilingEngine.maximizedWindowID(onWorkspace: number)
 
@@ -462,6 +498,7 @@ final class WorkspaceOrchestrator {
             if fullscreenUp {
                 focusBorder.hide(); dimmingOverlay.hideAll()
             } else if let best {
+                willFocusSwitchPick(best)
                 best.focus()
                 warp(toSwitchPick: best, preferredWindowID: preferredWindowID,
                      placedFrame: preferredFrame, workspace: number, screen: result.screen,
@@ -509,11 +546,17 @@ final class WorkspaceOrchestrator {
         // total). Left in place it stays painted at the old rect on top of
         // the windows arriving there. No fade — a fade would play over the
         // incoming layout too. The border comes back on the new focus
-        // target after the retile.
+        // target after the retile. The outgoing floaters' outlines go with
+        // upstream's instant switch below.
         focusBorder.hide(fade: false)
-        for wid in toHide where stateCache.floatingWindowIDs.contains(wid) {
-            focusBorder.hideFloatingBorder(for: wid, animated: false)
-        }
+        noteDepartedFocus(hiding: toHide)
+
+        // the outgoing dim goes at once, so it never fades over the incoming
+        // windows; theirs fades in once the switch's focus lands
+        dimmingOverlay.beginInstantSwitch(incoming: toShow, outgoing: toHide)
+        // the outgoing floaters' outlines go with them, also at once
+        focusBorder.beginInstantSwitch(outgoing: toHide)
+        defer { dimmingOverlay.endInstantSwitch(); focusBorder.endInstantSwitch() }
 
         // a park is one position write that lands at once. the reveal moves,
         // resizes and verifies each window in turn, so parking first showed
@@ -531,10 +574,19 @@ final class WorkspaceOrchestrator {
             allWindows.first(where: { $0.windowID == wid }) ?? stateCache.cachedWindows[wid]
         }
         func parkOutgoing() {
+            // the outgoing chrome (outlines, stand-ins) goes in the same
+            // frame as the windows: off screen before the parks land, and
+            // flushed, since the main thread stays busy (focus, warp, the
+            // refresh) until the switch ends and nothing would draw it away
+            for w in outgoing { focusBorder.dropFloatingBorder(for: w.windowID) }
+            willParkOutgoing(result.toHide)
+            CATransaction.flush()
             parkStart = Date()
             for w in outgoing {
                 if stateCache.floatingWindowIDs.contains(w.windowID) { workspaceManager.saveFloatingFrame(w) }
                 workspaceManager.hideInCorner(w, on: result.screen)
+                // a switch to an empty workspace refreshes no outlines
+                focusBorder.dropFloatingBorder(for: w.windowID)
             }
             parkEnd = Date()
             // a window list read before this still has them on screen
@@ -574,7 +626,15 @@ final class WorkspaceOrchestrator {
         let remembered = workspaceManager.lastFocusedWindow(onWorkspace: number)
         // a maximized window beats the memory: focusing another tile would
         // raise it over the maximized one and end it
+        // the floater focused when this workspace was left, still floating
+        // here, and back on screen: a reveal that kept its saved frame (its
+        // app could not say whether it is in full screen) left it parked
+        let departed = departedFocusedFloater.removeValue(forKey: number).flatMap { id in
+            newWorkspaceWindows.first { $0.windowID == id && stateCache.floatingWindowIDs.contains(id)
+                && workspaceManager.savedFloatingFrame(for: id) == nil }
+        }
         let recalled = newWorkspaceWindows.first { $0.windowID == preferredWindowID }
+            ?? departed
             ?? newWorkspaceWindows.first { $0.windowID == maximizedHere }
             ?? own.first { $0.windowID == remembered }
         let tiled = own.first { !stateCache.floatingWindowIDs.contains($0.windowID) }
@@ -624,6 +684,7 @@ final class WorkspaceOrchestrator {
         if fullscreenUp {
             focusBorder.hide(); dimmingOverlay.hideAll()
         } else if let best {
+            willFocusSwitchPick(best)
             best.focus()
             warp(toSwitchPick: best, preferredWindowID: preferredWindowID,
                  placedFrame: preferredFrame, workspace: number, screen: result.screen,
@@ -632,7 +693,8 @@ final class WorkspaceOrchestrator {
             updateFocusBorder(best)
         } else {
             warpToEmptyScreen(result.screen, cursorScreen: currentScreen)
-            focusBorder.hide(); dimmingOverlay.hideAll()
+            // the outgoing windows are parked: their dim goes at once
+            focusBorder.hide(); dimmingOverlay.hideImmediately()
         }
 
         leaveForeignFullscreen(number, focused: fullscreenUp ? nil : best)

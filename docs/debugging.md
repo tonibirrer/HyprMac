@@ -984,6 +984,8 @@ The rule, decided November 2: the focused window sits above a floater wherever t
 overlap, and a floater is on top of every other tile. It applies to hover and click
 alike. True always-on-top isn't available: a window level needs SIP off, and raising
 the floater after each click blinked on every click and took the keyboard for a moment.
+With "Keep floating windows in front" on, the raises described below are off and
+stand-ins keep covered floaters visible instead (see the next section).
 
 Tried on 2026-11-22 and not shipped: keeping floaters that float on their own (fixed
 size, a float rule, Never tile) above tiles. Skipping the lift on hover and Hypr+Arrow
@@ -1042,7 +1044,7 @@ Log lines, all at notice level:
 |---|---|---|
 | `ffm paused: popup wid=<id> pid=<pid> layer=<n> bounds=<rect>` | mouse | hover focus stopped for an open menu |
 | `ffm resumed: popup <id> gone` | mouse | hover focus back |
-| `ffm blocked <n>s: <reason>` | mouse | hover refused for one reason for 5 s. The reason is a held button, a menu, the Dock, a HyprMac panel (the menu bar panel or an overlay, which the hit test sees through), the quiet window after an action, a raised window of the front app, or an unmanaged window on top |
+| `ffm blocked <n>s: <reason>` | mouse | hover refused for one reason for 5 s. The reason is a held button, a menu, the Dock, a HyprMac panel (the menu bar panel or an overlay, which the hit test sees through), the quiet window after an action, a raised window of the front app, an unmanaged window on top, or an app's pop-up on top (`pop-up <id> on top`) |
 | `ffm unblocked after <n>s: <reason>` | mouse | that reason ended |
 | `screenshot picker open\|closed: <reason>` | lifecycle | the dim comes down while macOS's picker is up. The picker stops at the dim panel over an inactive window, whatever its `ignoresMouseEvents` and `sharingType` say |
 | `press state stuck with no button held — clearing` | mouse | a mouse-up never arrived. Hover and window polling would have stood down until the next real click |
@@ -1069,6 +1071,210 @@ layer 0 when the app deactivates. A window HyprMac manages as a floater counts o
 so its cutout is whole. Unmanaged layer-3 windows are still ignored, and a raised window
 of the front app that we do not manage still blocks hover. Hovering a managed floater at
 layer 3 is a hit on that floater, and so is a click on it.
+
+### Keep floating windows in front (the floater stand-in)
+
+A clicked tile always rises over a floater, and HyprMac can't keep another app's window
+on top (see the section above). Settings → Tiling → "Keep floating windows in front"
+(`keepFloatingWindowsInFront`, off by default, on from onboarding) hides that with a stand-in. While a tile
+covers a floater, `FloaterStandIn` puts a HyprMac panel on the floater's frame at the
+`.floating` level, above the tiles and the dim, just below the floater's outline. The
+floater looks like it stayed on top. `FloaterStandInPlan` decides which floaters get one:
+managed floaters on a visible workspace, not scratchpad members, not an app's pop-up
+(#114), with a tile stacked above them where they overlap. With the switch off there are no
+panels, no streams and no mouse-down tap.
+
+**The panel goes up before the tile rises, never after.** Every way a tile can rise has a
+hook that runs first:
+
+- HyprMac's own focus (hover, refocus under the cursor, Hypr+Arrow, the focus invariant)
+  goes through `TiledFocusRouter`, whose `raiseFloatersBeforeFocus` hook now puts up the
+  stand-ins of the floaters the tile overlaps first (`trigger=pre-raise`). On macOS 27 the
+  tile rises from `focusViaSyntheticClick`, 20 to 110 ms after the focus starts; the panel
+  is up before either goes out.
+- A real click: the NSEvent global monitor hears a mouse-down only after the clicked app
+  has it. `StandInPressTap` is an active event tap on its own thread that hears it first. It
+  hit-tests the press against a snapshot of tiles and ready panels, sets the panel's alpha
+  in the window server (`SLSSetWindowAlpha`), then hands the event on. The main thread
+  shows the panel properly right after (`trigger=mouseDown on tile N`). The monitor path
+  stays as a fallback (`trigger=press monitor`).
+- A workspace switch puts the floaters back before its retile brings the tiles back, so
+  their kept pictures go up right then (`trigger=workspace reveal`), and the switch's own
+  focus pick gets `trigger=switch focus`.
+
+A guess only goes up when the panel already has a real picture. It stays up while the
+button is down and for at least 250 ms, then the next refresh decides.
+
+**The panel comes down only once the real floater is on top.** Every hide that isn't
+forced (switch, full screen, closed) reads the window list each frame and needs two reads
+in a row with the floater above every tile it overlaps (`trigger=confirmed-on-top after
+…`). A cover seen in between keeps it up, so show, hide, show within a few frames can't
+happen. Hover onto the panel and a focus of the floater go through the same confirm.
+
+**Overlapping floaters follow the real order.** `FloaterStandInPlan.chromeCuts` decides what
+each floater's outline and picture leave out: the tiles above it (unless it stands in) and
+every floater above it, cut by its rounded frame, so no corner of a back outline shows around
+a rounded front window. `refreshFloaterChrome` applies the cuts from one fresh window-list
+read and stacks the panels back to front: back picture, back outline, front picture, front
+outline. A stand-in never goes over a floater that is really on top; where a picture is cut
+for a real window in front, a click passes through to that window. A floater changing place
+(a press on it, a focus, Hypr+Shift+T, a hand-off) and the real floaters it overlaps cut each
+other until the window list shows where it landed (`floater order unsettled` / `settled` in
+the log), so no frame draws the old order or the new one ahead of the windows.
+
+**One gate for every stand-in.** `FloaterStandInPlan.standInBlock` decides whether a floater
+may have a stand-in right now, and every path asks it: the refresh, the workspace reveal, the
+pre-raise show, the press monitor and the mouse-down tap (against the window list it hit-tests
+with). HyprMac's floater list alone can hold a closed window: Teams hides a closed window and
+keeps its id, and a ghost keeps its workspace, while discovery may call it hidden only seconds
+later. So the window list must show the floater on screen. A floater parked for a hidden
+workspace still is (in the hide corner, full size), so it keeps its picture for the return; a
+closed, minimized or app-hidden one is ordered out and is not. A reveal shows a kept picture
+only for a floater the gate lets through that a tile of the incoming workspace will cover
+(`intendedTileRects`). The AX destroyed and miniaturized events, an app hide and every refresh
+drop the panel and picture of a floater the gate stops (`stand-in dropped wid=… reason=…`).
+
+**A switch takes the outgoing chrome down with its windows.** Right before the park writes,
+the outgoing outlines are dropped and the outgoing stand-ins go, flushed: the main thread
+stays busy until the switch ends, and an outline dropped without a flush stayed on the new
+workspace that long. The incoming kept pictures still go up at the reveal.
+
+**No window churn.** Each floater's panel is made once, the first time a tile overlaps it,
+stays ordered in at the floating level, and is shown and hidden with its alpha and
+`ignoresMouseEvents`. It goes for good only when the window stops being a managed floater
+or the switch goes off. The stream's surfaces are reused, so when a stream stops the view
+keeps a copy of the last picture as a `CGImage`. A return to a workspace shows that
+picture at once, then the stream takes over. The picture keeps its shape during a resize
+(`contentsGravity = .resizeAspect`) until a frame of the new size arrives.
+
+**The old z-order repairs are off while the switch is on.** `raiseBehind`,
+`raiseFloatersBeforeFocus` and `liftOverFloaters` front the floater's app for a moment to
+restack the real windows. With stand-ins they only churned the stack: on the hub the same
+scripted session fronted the floater's app 20 times with them and 7 times without (6 of
+those 7 are hand-offs), and the floater stayed visible either way. Switch off, they run as
+before. Debug builds can keep them on to compare:
+
+```bash
+defaults write com.zachgray.HyprMac.debug floaterStandInKeepRepairs -bool YES
+defaults delete com.zachgray.HyprMac.debug floaterStandInKeepRepairs
+```
+
+The panel sets `ignoresMouseEvents = false` outright when shown. A clear window otherwise
+lets a click through wherever its backing is clear, and the live picture is a layer.
+
+Touching the panel hands off to the real window. A click focuses the floater the way the
+floater cycle does, waits up to 400 ms for two window-list reads with the floater on top,
+takes the panel down, then posts the click at the same point 20 ms later. With the button
+still held only the mouse-down is posted, so a drag that started on the panel drags the
+window. A scroll or a right click brings the floater up without passing anything on. With
+focus follows mouse on, hovering the panel focuses the floater like hovering it does.
+
+The panel also comes down when the floater is closed, minimized, hidden, parked or starts a
+tile attempt, on a workspace switch, when the scratchpad comes up, in native full screen,
+when displays change, and when HyprMac pauses or quits. It follows moves through the
+outline's hooks (`followMovedWindows`). While it shows, the dim keeps the floater's whole
+cutout and the outline draws whole.
+
+Two looks. Screen Recording picks one; turning the switch on asks for it
+(`CGRequestScreenCaptureAccess`), and so does a launch with the switch on. macOS shows its
+prompt only once.
+
+- `live`: a ScreenCaptureKit picture of the floater, with Screen Recording. A stream runs
+  for each floater a tile overlaps, in front or behind, because the first picture takes
+  150 to 375 ms after a stream starts. A floater on a hidden workspace has no stream but
+  keeps its last picture. macOS marks a captured window (a purple badge in its title bar)
+  and shows its recording indicator while streams run.
+- `card`: the app icon and the window title on a quiet background tinted with the
+  floater color. No permission. In `live` it shows only before a floater's first picture.
+
+The permission is read again at most every 2 s, so a grant switches to `live` without a
+restart when macOS reports it to the running app. If it does not, quit and reopen.
+
+Where the switch gets turned on, and what each place shows (`ScreenRecordingAccess`):
+
+- Onboarding's Make it yours has it preselected on, marked Recommended. It writes the
+  config only when the step ends, so macOS asks for Screen Recording then. Without a
+  usable grant the step turns into "One more step: Screen Recording" (the stage drops to
+  the normal level so System Settings shows), with Back, Continue Without It, and Reopen
+  HyprMac. Picking the tutorial sets `openTutorialAfterReopen` in local defaults, so a
+  reopen, ours or macOS's own Quit & Reopen, lands in it.
+- Settings → Tiling shows the state under the switch while it's on.
+- What's New has a Turn On button for upgraders, who never see onboarding.
+
+The three states are `granted` (this copy reads yes), `notGranted`, and `needsReopen`.
+A running copy can keep reading no after the grant, so on a no HyprMac runs its own
+binary again with `--check-screen-recording`. That copy exits 0 or 1 in
+`HyprMacApp.init`, before the single-instance lock or anything else starts, and its
+answer is fresh. Yes there and no here is `needsReopen`. The views ask again every 2 s
+while shown and whenever HyprMac comes to the front. Reopen HyprMac writes the relaunch
+handoff, as an update does, and a `/bin/sh` child waits for this pid to end before it
+runs `open` on the bundle. From the shell:
+
+```bash
+"/Applications/HyprMac Debug.app/Contents/MacOS/HyprMac Debug" --check-screen-recording; echo $?
+```
+
+Debug builds only, to see each state on a Mac that granted it (the stand-in still reads
+the real answer):
+
+```bash
+defaults write com.zachgray.HyprMac.debug screenRecordingPretend notGranted   # or needsReopen, granted
+defaults delete com.zachgray.HyprMac.debug screenRecordingPretend
+```
+
+macOS answers Screen Recording for the responsible process. A binary started from a
+shell inherits the terminal's grant, so it reads granted even when HyprMac has none; a
+copy opened through LaunchServices (Finder, `open`, Reopen HyprMac) reads its own and
+asks for itself at launch with the switch on. Check the real grant flow on an `open`ed
+copy.
+
+Log lines: `screen recording state granted|notGranted|needsReopen` (`floating`),
+`onboarding: floaters in front on, waiting on screen recording`,
+`what's new: keep floating windows in front turned on`,
+`reopen: quitting, <path> opens once this copy is gone`, and
+`tutorial after reopen: opening, settled after 1.0 s` (`lifecycle`). The tutorial after a
+reopen waits for the first tile and the relaunch handoff; before that every workspace
+looks empty and practice could take one the user's windows come back to.
+
+Debug builds only, to see the card on a Mac that granted Screen Recording:
+
+```bash
+defaults write com.zachgray.HyprMac.debug floaterStandInLook card
+defaults delete com.zachgray.HyprMac.debug floaterStandInLook
+```
+
+Log lines, all `.notice` in the `floating` category:
+
+```text
+stand-in switch on
+stand-in mode live
+stand-in screen recording granted
+stand-in mouse-down tap on
+stand-in shown wid=1234 trigger=pre-raise of tile 567 look=live frame=(100,200 300x400)
+stand-in shown wid=1234 trigger=mouseDown on tile 567 look=live frame=...
+stand-in shown wid=1234 trigger=workspace reveal look=live frame=...
+stand-in shown wid=1234 trigger=covered look=card frame=...
+stand-in hidden wid=1234 trigger=confirmed-on-top after pre-raise of the floater, 111 ms
+stand-in hidden wid=1234 trigger=workspace switch     # or full screen, closed, ...
+stand-in stream started wid=1234 in 120 ms 600x800
+stand-in stream first picture wid=1234 after 310 ms
+stand-in stream stopped wid=1234 reason=no overlap, picture kept
+stand-in hand-off wid=1234 touch=click at=(150,260)
+stand-in hidden wid=1234 trigger=confirmed-on-top after hand-off, 60 ms
+stand-in hand-off wid=1234 real window up after 60 ms; click passed on to wid=1234
+```
+
+```bash
+/usr/bin/log show --last 10m --info --predicate \
+  'subsystem BEGINSWITH "com.zachgray.HyprMac" AND eventMessage CONTAINS "stand-in"'
+```
+
+How it was measured (hub, 2026-11-24): `~/Scratch/hyprmac-floaters-on-top/standin/measure.sh`
+runs one scripted session with solid-color test windows and focus follows mouse on, and a
+ScreenCaptureKit stream of a 4×4 region inside the floater logs its color with wall-clock
+times (`tools/scpix`). `analyze2.py` sums, per event, the time the tile's color showed
+where the floater should be. ffmpeg on the hub captures only about 25 fps, so it is for
+looking, not counting.
 
 ### A floater changed size or left the screen
 
@@ -1180,8 +1386,10 @@ An app that refuses them logs, after five tries:
 ```
 
 To measure, sample the window list from outside: HyprMac's floater panel
-sits 9.75 pt outside the window on every side (`floaterPanelExpansion`), so
-its bounds minus that should equal the window's. On the hub, 2026-11-23, with
+sits 10 pt outside the window on every side (`floaterPanelExpansion`: half the
+1.5 pt stroke plus 9 pt of glow room, up to a whole point so AppKit never snaps
+the panel to the pixel grid), so its bounds minus that should equal the
+window's. The outline layer sits 9.25 pt in, 0.75 pt past the window edge. On the hub, 2026-11-23, with
 a test window: an app's own jump and another tool's AX write were followed
 within one 25–40 ms sample (before: not until the next unrelated refresh,
 seconds later), and the outline was off the window for 0 samples during a
@@ -1676,6 +1884,24 @@ the next retile. Its `discovery retile:` line names it as `unfloated=[…]`.
 ```
 auto-float window is not resizable: 'Untitled' (4630) com.example.App — re-checked 3 times over 3.5s
 auto-float re-check: 'Untitled' (4630) is resizable now — handing it back to tiling
+```
+
+A floater whose size is not settable and that has no title and no close
+button is marked as one of its app's pop-ups, such as Outlook's text color
+grid (#114). It stays managed: outline and workspace hiding. Hover
+does not focus it, because the AX main write and the synthetic click close
+it. Hover over it is blocked as for an unmanaged popover, and the refocus
+after a click leaves it alone as for any floater on top. A click on it still
+records focus. The mark is made at first sight and asked again on the
+fixed-size re-checks (0.5, 1 and 2 s later), for any floating reason, Never
+tile included. Apps often set a window's title or add its close button a
+moment after it opens, and such a window loses the mark. The mark also
+clears when the window becomes resizable.
+
+```
+auto-float window is not resizable: '' (9354) com.example.App — re-checked 3 times over 3.5s; a pop-up, hover leaves it alone
+auto-float excluded app: 9354 is a pop-up, hover leaves it alone
+pop-up re-check: 9354 has a title or close button now — hover focuses it again
 ```
 
 The observer side retries each registration on its own. Every poll asks

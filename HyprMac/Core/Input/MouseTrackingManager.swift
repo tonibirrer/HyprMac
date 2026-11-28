@@ -148,6 +148,8 @@ class MouseTrackingManager {
     // the window the window server would give a click at a CG point
     var mouseTargetAt: ((CGPoint) -> CGWindowID)?
     var floatingWindowIDs: () -> Set<CGWindowID> = { [] }
+    // floaters that are an app's pop-up (WindowStateCache.popupWindowIDs)
+    var isPopupWindow: (CGWindowID) -> Bool = { _ in false }
     var isWindowVisible: (CGWindowID) -> Bool = { _ in false }
     var cachedWindow: (CGWindowID) -> HyprWindow? = { _ in nil }
     var tiledPositions: () -> [CGWindowID: CGRect] = { [:] }
@@ -159,6 +161,9 @@ class MouseTrackingManager {
     /// there (`WindowManager.syncFocusTrackerToCursor`).
     var isAccordionAt: (CGPoint) -> Bool = { _ in false }
     var onFocusForFFM: (HyprWindow) -> Void = { _ in }
+    // the floater whose stand-in panel is under a CG point. the hit test
+    // skips our own windows, so without this hover reaches the tile below
+    var standInFloaterAt: (CGPoint) -> CGWindowID? = { _ in nil }
     var onUpdateFocusBorder: (HyprWindow) -> Void = { _ in }
     // routed to `SuppressionKey.mouseFocus` by WindowManager
     var isMouseFocusSuppressed: () -> Bool = { false }
@@ -336,6 +341,12 @@ class MouseTrackingManager {
         let floating = floatingWindowIDs()
         let managed = tiledPositions()
 
+        // over a stand-in: hovering it is hovering its floater
+        if let stoodIn = standInFloaterAt(cgPoint) {
+            guard stoodIn != lastFocusedID(), let target = cachedWindow(stoodIn) else { return nil }
+            return FocusTarget(windowID: stoodIn, window: target, reason: "ffm-stand-in")
+        }
+
         let hit = hover(at: cgPoint)
         switch hit {
         case .blocked(let raised):
@@ -345,6 +356,14 @@ class MouseTrackingManager {
             hyprLog(.debug, .mouse, "ffm-bail: over raised window \(raised.windowID) layer=\(raised.layer)")
             return nil
         case .window(let topmostID):
+            // an app's pop-up, such as Outlook's color grid: focusing it
+            // closes it (#114). like an unmanaged popover, it blocks the
+            // window below and takes no focus
+            if floating.contains(topmostID), isPopupWindow(topmostID) {
+                noteBlocked("pop-up \(topmostID) on top")
+                hyprLog(.debug, .mouse, "ffm-bail: topmost \(topmostID) is a pop-up")
+                return nil
+            }
             // focus the physical floater, including a sibling of the current tile
             if floating.contains(topmostID), isWindowVisible(topmostID) {
                 guard topmostID != lastFocusedID(), let target = cachedWindow(topmostID) else { return nil }
@@ -430,6 +449,8 @@ class MouseTrackingManager {
         let cgY = primaryScreenHeight() - mouseNS.y
         let cgPoint = CGPoint(x: mouseNS.x, y: cgY)
         let lastID = lastFocusedID()
+        // a stand-in covers the tile below; only hovering it moves focus
+        if standInFloaterAt(cgPoint) != nil { return }
 
         // the window list first, as hover does. the cached rects below can
         // be stale, and a refocus from them fought hover over two tiles on
@@ -439,7 +460,9 @@ class MouseTrackingManager {
             // a panel of the frontmost app. the window below is not the target
             return
         case .window(let topmostID):
-            // a floater on top: refocusing the tile below would pull it above
+            // a floater on top: refocusing the tile below would pull it above.
+            // an app's pop-up stops here too, not at the unmanaged branch
+            // below: refocusing the tile under it would close it (#114)
             if floatingWindowIDs().contains(topmostID), isWindowVisible(topmostID) { return }
             let cached = tiledPositions()
             if let rect = cached[topmostID] {

@@ -1,20 +1,23 @@
-// "Tiling" section of Settings: the gaps with a live preview, and the
-// float and tile rules. Also the dwindle preview Monitors shares.
+// "Tiling" section of Settings: the gaps with a live preview, Keep floating
+// windows in front with its Screen Recording state, and the float and tile
+// rules. Also the dwindle preview Monitors shares.
 
 import SwiftUI
 
 /// "Tiling": space between tiles, and which apps float or tile.
 struct TilingSettingsView: View {
     @ObservedObject var config = UserConfig.shared
+    var screenRecording: ScreenRecordingAccess = .shared
 
     var body: some View {
         VStack(spacing: HyprSpacing.lg) {
             gapsCard
+            floatingCard
             rulesCard
             // fork: per-app sort, full height, sticky, activation, click rules
             AppRulesPanel()
             SectionResetFooter(title: "Reset Tiling to defaults",
-                               message: "Sets both gaps to \(Int(UserConfigDefaults.gapSize)) px and puts the rules back to the two defaults, FaceTime and System Settings floating. Rules you added are removed; a copy of your settings is kept beside config.json.") {
+                               message: "Sets both gaps to \(Int(UserConfigDefaults.gapSize)) px, turns off Keep floating windows in front, and puts the rules back to the two defaults, FaceTime and System Settings floating. Rules you added are removed; a copy of your settings is kept beside config.json.") {
                 config.resetToDefaults(.tiling)
             }
         }
@@ -62,6 +65,25 @@ struct TilingSettingsView: View {
                                           set: { value.wrappedValue = CGFloat($0) }),
                            range: 0...32, step: 2, label: { "\(Int($0)) px" }, width: 150)
                 .padding(.leading, 18 + HyprSpacing.sm)
+        }
+    }
+
+    // MARK: floating windows in front
+
+    private var floatingCard: some View {
+        SettingsCard("Floating windows") {
+            SettingsRow("Keep floating windows in front", icon: "square.stack.3d.up",
+                        subtitle: "Recommended for a better experience. Needs Screen Recording, because macOS has no other way to do this. Turn it off to keep the old behavior.",
+                        divider: false) {
+                Toggle("", isOn: $config.keepFloatingWindowsInFront)
+                    .toggleStyle(HyprToggleStyle())
+                    .labelsHidden()
+            } detail: {
+                if config.keepFloatingWindowsInFront {
+                    ScreenRecordingStatusRow(access: screenRecording)
+                        .padding(.top, 4)
+                }
+            }
         }
     }
 
@@ -149,6 +171,49 @@ struct DwindlePreview: View {
                     .frame(width: rect.width, height: rect.height)
                     .position(x: rect.midX, y: rect.midY)
             }
+        }
+    }
+}
+
+// MARK: - screen recording state
+
+/// Under Keep floating windows in front: whether Screen Recording is on,
+/// with the one button each state needs.
+struct ScreenRecordingStatusRow: View {
+    @ObservedObject var access: ScreenRecordingAccess
+
+    var body: some View {
+        // a stack even with no state yet: an empty view never appears, so it
+        // would never ask for one
+        VStack(alignment: .leading, spacing: 6) {
+            if let state = access.state {
+                Group {
+                    Label(state.message, systemImage: icon(state))
+                        .font(.hyprCaption)
+                        .foregroundStyle(state == .granted ? Color.settingsTextMuted : Color.settingsText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    switch state {
+                    case .granted:
+                        EmptyView()
+                    case .notGranted:
+                        Button("Open Screen Recording Settings") { access.openSettings() }
+                            .buttonStyle(.settings)
+                    case .needsReopen:
+                        Button("Reopen HyprMac") { access.reopen() }
+                            .buttonStyle(.settings)
+                    }
+                }
+            }
+        }
+        .onAppear { access.startWatching() }
+        .onDisappear { access.stopWatching() }
+    }
+
+    private func icon(_ state: ScreenRecordingAccess.State) -> String {
+        switch state {
+        case .granted: return "checkmark.circle"
+        case .notGranted: return "exclamationmark.circle"
+        case .needsReopen: return "arrow.clockwise"
         }
     }
 }

@@ -25,15 +25,20 @@ enum FloaterOutlineGeometry {
         (glowRadius * 3).rounded(.up)
     }
 
-    /// how far the panel reaches past the window on each side
+    /// How far the panel reaches past the window on each side: half the
+    /// stroke plus the glow room, up to a whole point. A window in whole
+    /// points then gets a panel in whole points, which AppKit keeps on any
+    /// display. A fractional panel was moved onto the pixel grid, and on a
+    /// 1x screen that left the stroke a quarter point outward on each side.
     static func panelExpansion(borderWidth: CGFloat, glowRadius: CGFloat) -> CGFloat {
-        borderWidth / 2 + glowRoom(glowRadius: glowRadius)
+        (borderWidth / 2 + glowRoom(glowRadius: glowRadius)).rounded(.up)
     }
 
-    /// the outline layer's frame in the panel's content bounds
-    static func outlineFrame(inPanelBounds bounds: CGRect, glowRadius: CGFloat) -> CGRect {
-        let room = glowRoom(glowRadius: glowRadius)
-        return bounds.insetBy(dx: room, dy: room)
+    /// the outline layer's frame in the panel's content bounds: half the
+    /// stroke past the window edge
+    static func outlineFrame(inPanelBounds bounds: CGRect, borderWidth: CGFloat, glowRadius: CGFloat) -> CGRect {
+        let inset = panelExpansion(borderWidth: borderWidth, glowRadius: glowRadius) - borderWidth / 2
+        return bounds.insetBy(dx: inset, dy: inset)
     }
 
     /// The ring a `CALayer` border paints: `borderWidth` inside `bounds`,
@@ -163,6 +168,9 @@ class FocusBorder {
     // the dragged floater's live frame. it wins over the lagging frame a
     // refresh reads, and the floater is in front of everything while it moves
     private var floaterDrag: (id: CGWindowID, frame: CGRect)?
+    // the floaters a running workspace switch takes away. their outlines go
+    // at once, like their dim. see `beginInstantSwitch`
+    private var switchOutgoing: Set<CGWindowID> = []
 
     private enum State { case active, settled, hidden }
     // a floater's glowView fills the panel and carries the fade and the
@@ -455,7 +463,14 @@ class FocusBorder {
         if let drag = floaterDrag, frames[drag.id] != nil { frames[drag.id] = drag.frame }
         let visibleIDs = Set(frames.keys)
         let staleIDs = floatingPanels.keys.filter { !visibleIDs.contains($0) }
-        for windowID in staleIDs { hideFloatingBorder(for: windowID) }
+        for windowID in staleIDs {
+            // a floater a switch parked is gone from the screen already
+            if switchOutgoing.contains(windowID) {
+                dropFloatingBorder(for: windowID)
+            } else {
+                hideFloatingBorder(for: windowID)
+            }
+        }
 
         floaterFrames = frames
         let expansion = Tuning.floatingBorderWidth / 2
@@ -536,6 +551,20 @@ class FocusBorder {
         for border in toFade { fadeOutAndOrderOut(border.panel, layer: border.glowView.layer, duration: fadeDurationSec) }
     }
 
+    /// Start a workspace switch: until `endInstantSwitch`, the outline of a
+    /// floater in `outgoing` goes at once when a refresh no longer lists it,
+    /// instead of fading on the workspace that replaced it.
+    func beginInstantSwitch(outgoing: Set<CGWindowID>) {
+        mainThreadOnly()
+        switchOutgoing = outgoing
+    }
+
+    /// End the switch `beginInstantSwitch` started. Later removals fade.
+    func endInstantSwitch() {
+        mainThreadOnly()
+        switchOutgoing = []
+    }
+
     /// Order out and forget the floating-border panel for `windowID`,
     /// with a fade (or at once when `animated` is `false` — the floater is
     /// leaving the screen and a fade would play over whatever arrives).
@@ -595,6 +624,13 @@ class FocusBorder {
         if shakeTimer != nil { nsRect.origin.x += shakeOffset }
         p.setFrame(nsRect, display: false)
         positionGlowView(in: p)
+    }
+
+    /// The window number of `windowID`'s outline panel while it is on
+    /// screen. The floater stand-in orders itself just below it.
+    func floaterOutlineWindowNumber(_ windowID: CGWindowID) -> Int? {
+        guard let panel = floatingPanels[windowID]?.panel, panel.isVisible else { return nil }
+        return panel.windowNumber
     }
 
     /// Where `windowID`'s floater outline sits now (CG), nil without one.
@@ -798,62 +834,46 @@ class FocusBorder {
     ///
     /// - Parameter focusedOccluders: rects of higher-z windows
     ///   overlapping the focused border.
-    /// - Parameter floaterOccluders: per-window occluder rects for
-    ///   floating borders.
-    func applyOcclusion(focusedOccluders: [CGRect], floaterOccluders: [CGWindowID: [CGRect]]) {
+    /// - Parameter floaterCuts: per floater, the windows above it
+    ///   (`FloaterStandInPlan.chromeCuts`), a floater's rounded.
+    func applyOcclusion(focusedOccluders: [CGRect], floaterCuts: [CGWindowID: [ChromeCut]]) {
         mainThreadOnly()
         if glideTarget != nil {
             glideOccluders = focusedOccluders
         } else if let frame = trackedWindowFrame, let glow = glowView {
             applyMask(to: glow, windowCGRect: frame,
                       expansion: Tuning.activeBorderWidth / 2,
-                      occluders: focusedOccluders)
+                      cuts: focusedOccluders.map { ChromeCut(rect: $0, rounded: false) })
         }
         for (wid, border) in floatingPanels {
             guard let frame = floaterFrames[wid] else { continue }
-            // the dragged floater is in front; the occluders came from a stale list
-            let occluders = wid == floaterDrag?.id ? [] : floaterOccluders[wid] ?? []
+            // the dragged floater is in front; the cuts came from a stale list
+            let cuts = wid == floaterDrag?.id ? [] : floaterCuts[wid] ?? []
             applyMask(to: border.glowView, windowCGRect: frame,
-                      expansion: Self.floaterPanelExpansion,
-                      occluders: occluders)
+                      expansion: Self.floaterPanelExpansion, cuts: cuts)
         }
     }
 
     private func applyMask(to glow: NSView, windowCGRect: CGRect, expansion: CGFloat, occluders: [CGRect]) {
+        applyMask(to: glow, windowCGRect: windowCGRect, expansion: expansion,
+                  cuts: occluders.map { ChromeCut(rect: $0, rounded: false) })
+    }
+
+    /// Leave the cuts out of the panel: the glow view covers the window
+    /// plus `expansion` on every side.
+    private func applyMask(to glow: NSView, windowCGRect: CGRect, expansion: CGFloat, cuts: [ChromeCut]) {
         guard let layer = glow.layer else { return }
-        if occluders.isEmpty {
-            layer.mask = nil
-            return
-        }
+        ChromeCutMask.apply(to: layer, size: layer.bounds.size,
+                            topLeftCG: CGPoint(x: windowCGRect.minX - expansion, y: windowCGRect.minY - expansion),
+                            cuts: cuts, cornerRadius: WindowCornerRadius.global,
+                            scale: glow.window?.backingScaleFactor ?? 2)
+    }
 
-        // visible region in glow-local NS coords (lower-left origin).
-        // glow.bounds is the panel's content rect — `expansion` larger
-        // than the window on every side. translate each occluder from
-        // CG (top-down, screen origin) into glow-local NS:
-        //   x_local = occCG.minX - (windowCG.minX - expansion)
-        //   y_local = (windowCG.maxY + expansion) - occCG.maxY
-        var pieces: [NSRect] = [layer.bounds]
-        for occCG in occluders {
-            let occLocal = NSRect(
-                x: occCG.origin.x - (windowCGRect.origin.x - expansion),
-                y: (windowCGRect.maxY + expansion) - occCG.maxY,
-                width: occCG.width,
-                height: occCG.height)
-            pieces = pieces.flatMap { WindowStacking.subtract(occLocal, from: $0) }
-        }
-
-        let path = CGMutablePath()
-        for piece in pieces { path.addRect(piece) }
-
-        let mask = CAShapeLayer()
-        mask.frame = layer.bounds
-        mask.path = path
-        mask.fillColor = NSColor.white.cgColor
-        // disable implicit animations — mask updates can flicker otherwise
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        layer.mask = mask
-        CATransaction.commit()
+    /// Put `windowID`'s outline in front of every other floating-level
+    /// panel. Called back to front to stack the floaters' chrome.
+    func orderFloaterOutlineFront(_ windowID: CGWindowID) {
+        mainThreadOnly()
+        floatingPanels[windowID]?.panel.orderFront(nil)
     }
 
     // returns up to 4 strips representing `rect` minus `hole`.
@@ -1108,14 +1128,15 @@ class FocusBorder {
         glow.frame = content.bounds
     }
 
-    /// Fill the floater panel with its glow view and inset the outline by
-    /// the glow room, so the stroke stays centered on the window edge.
+    /// Fill the floater panel with its glow view and inset the outline so
+    /// the stroke stays centered on the window edge.
     private func positionFloaterViews(_ border: BorderPanel) {
         positionGlowView(border.glowView, in: border.panel)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         border.outline.frame = FloaterOutlineGeometry.outlineFrame(
-            inPanelBounds: border.glowView.bounds, glowRadius: Tuning.floatingGlowRadius)
+            inPanelBounds: border.glowView.bounds, borderWidth: Tuning.floatingBorderWidth,
+            glowRadius: Tuning.floatingGlowRadius)
         stampOutlineShape(border.outline, cornerRadius: border.outline.cornerRadius)
         CATransaction.commit()
     }

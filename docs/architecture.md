@@ -175,6 +175,7 @@ live for the entire app lifetime. The process-wide singletons are
 | `FloatingRuleCommands` | The rule edits behind the window rules overlay (Hypr+I), the menu bar's "Focused window" section and the failed-tile prompt. Each acts on the window id it was opened for. Edits the config only; `WindowManager` watches the rule lists and re-applies (see "Float and tile rules"). |
 | `WindowRulesOverlayController` | The Hypr+I card over one window. `WindowRulesOverlayModel` holds its rows and keyboard and click state. |
 | `FailedTilePromptController` | The once-per-app offer after admission recovery floated a new window in place. `FailedTilePromptPolicy` decides. |
+| `ScreenRecordingAccess` | Screen Recording for Keep floating windows in front, as onboarding, Settings and What's New show it: granted, not granted, or granted but waiting on a reopen (a fresh `--check-screen-recording` copy of the binary answers that). Holds the Reopen HyprMac hook `AppDelegate.reopen` sets. |
 | `OwnPanelTracker` | HyprMac's own panels (menu bar panel, rules overlay); hover focus pauses while one is visible. |
 | `MouseTrackingManager` | Focus-follows-mouse, refocus-under-cursor, menu and popup suppression. |
 | `TiledFocusRouter` | Focus for hover, Hypr+Arrow, Hypr keydown and the focus invariant. Puts floaters an old tile covers back on top, then focuses and lifts the target. |
@@ -470,6 +471,17 @@ poll when it starts a retry (`onRevealMissed`), and again when the retry
 gives up. `isSwitchSettled` stays false while a retry is pending. The
 switch's focus pick is unchanged: a held tile does not take focus when it
 comes back.
+
+The switch focuses, in order: the window the caller asked for
+(`preferredWindowID`), the floater that had focus when that workspace was
+last left (`departedFocusedFloater`), the maximized tile, the first tile, then
+any window. The floater comes back in front, the way the user left it. A tile
+focused when the workspace was left clears that entry, so the floaters tuck
+behind it as usual. A floater whose reveal kept its saved frame (its app could
+not say whether it is in full screen) is still parked, so the switch skips it
+and takes the usual pick. `stop()` puts such a floater back on its saved frame
+(`WorkspaceManager.pendingRevealFloaters`), the same as a window on a hidden
+workspace.
 
 ## Ownership rules
 
@@ -1218,7 +1230,8 @@ and stopped with `WindowManager`). The second look catches a keyboard the
 event system lists late, or one that refused the list the first time; a
 burst of arrivals replaces the checks still waiting. Starting the watcher
 runs one check too: a keyboard plugged in between the launch write and the
-registration is no arrival. Pinned by the #103 tests in
+registration is no arrival. It also gets the same one- and four-second looks,
+for a keyboard already there that the event system lists late. Pinned by the #103 tests in
 `KeyRemapperTests`.
 
 A service client works only while the event system client that listed it
@@ -1433,9 +1446,16 @@ at all), and only once the switch there has landed. Lesson 3 sends to a
 second empty workspace, picked when lesson 3 opens. Without them, lessons 2
 to 5 show why in place of their tasks, and each later lesson tries again.
 Lesson 4 starts from three tiled practice windows: one away on lesson 3's
-other workspace, or floating, closes and opens again tiled. It teaches that
-floating windows tuck behind the tile you go back to, and that
-Hypr+Shift+T brings each one forward.
+other workspace, or floating, closes and opens again tiled. It follows
+Keep floating windows in front. On, it's float two, click the tile (they
+stay in front), tile one back. Off, the floaters tuck behind the tile you
+go back to, so bringing each back with Hypr+Shift+T comes before tiling one
+back. The last why line names Hypr+Shift+T either way.
+Make it yours preselects Keep floating windows in front and writes it as
+onboarding ends, so macOS asks for Screen Recording then; without a usable
+grant the step shows the permission first (see docs/debugging.md, "Keep
+floating windows in front"). Upgraders get it from What's New's Turn On
+button (`WhatsNewAction`).
 When the tutorial starts (a replay, or onboarding leading into it),
 `WindowManager.snapshotDeskForTutorial` writes the user's desk the way an
 update relaunch does (`tutorial-desk.json` in Application Support): trees,
@@ -1461,7 +1481,8 @@ or the next launch after a crash, turns tiling back on only then.
 The stage fills the screen, but its bars and the lesson bar inset by the
 visible frame, so the Dock never covers them. In the Debug app, `--force-onboarding` runs onboarding on a
 Mac that's set up; Make it yours then writes real settings, so back up
-the config first.
+the config first. `--force-whats-new` shows What's New, which the Debug
+app otherwise never shows.
 
 ## Known limitations
 

@@ -106,16 +106,24 @@ final class CornerMarkGeometryTests: XCTestCase {
 
 final class FloaterOutlineGeometryTests: XCTestCase {
     func testThePanelGrowsByTheGlowRoomAndTheOutlineStaysPut() {
-        // 3 pt blur: 9 pt of room past the outline, plus half the stroke
+        // 3 pt blur: 9 pt of room past the outline, plus half the stroke,
+        // up to a whole point so the panel needs no pixel snapping
         XCTAssertEqual(FloaterOutlineGeometry.glowRoom(glowRadius: 3), 9)
-        XCTAssertEqual(FloaterOutlineGeometry.panelExpansion(borderWidth: 1.5, glowRadius: 3), 9.75)
-        XCTAssertEqual(FocusBorder.floaterPanelExpansion, 9.75)
+        XCTAssertEqual(FloaterOutlineGeometry.panelExpansion(borderWidth: 1.5, glowRadius: 3), 10)
+        XCTAssertEqual(FocusBorder.floaterPanelExpansion, 10)
 
         // window at 100,100 400x300: the outline still reaches 0.75 pt past it
         let e = FocusBorder.floaterPanelExpansion
         let panel = CGRect(x: 0, y: 0, width: 400 + e * 2, height: 300 + e * 2)
-        let outline = FloaterOutlineGeometry.outlineFrame(inPanelBounds: panel, glowRadius: 3)
-        XCTAssertEqual(outline, CGRect(x: 9, y: 9, width: 401.5, height: 301.5))
+        let outline = FloaterOutlineGeometry.outlineFrame(inPanelBounds: panel, borderWidth: 1.5, glowRadius: 3)
+        XCTAssertEqual(outline, CGRect(x: 9.25, y: 9.25, width: 401.5, height: 301.5))
+    }
+
+    // a window in whole points gets a panel in whole points: nothing for
+    // AppKit to snap on a 1x or a 2x screen
+    func testAWholePointWindowGetsAWholePointPanel() {
+        let e = FocusBorder.floaterPanelExpansion
+        XCTAssertEqual(e, e.rounded())
     }
 
     func testTheGlowPathIsTheStrokesRing() {
@@ -171,7 +179,7 @@ final class FloaterOutlinePanelTests: XCTestCase {
         let e = FocusBorder.floaterPanelExpansion
         XCTAssertEqual(o.panel, NSRect(x: 100 - e, y: 1080 - 400 - e, width: 400 + e * 2, height: 300 + e * 2))
         // the stroke sits where it always did: 0.75 pt past the window edge
-        XCTAssertEqual(o.outline, CGRect(x: 9, y: 9, width: 401.5, height: 301.5))
+        XCTAssertEqual(o.outline, CGRect(x: 9.25, y: 9.25, width: 401.5, height: 301.5))
         XCTAssertEqual(o.cornerRadius, WindowCornerRadius.resolve(for: 42) + 0.75)
         XCTAssertEqual(o.glowRadius, 3)
         XCTAssertEqual(o.glowOpacity, 0.45)
@@ -184,6 +192,27 @@ final class FloaterOutlinePanelTests: XCTestCase {
 
         border.hideFloatingBorder(for: 42)
         XCTAssertNil(border.currentFloaterOutline(for: 42), "the glow goes with the outline")
+    }
+
+    func testASwitchDropsTheOutgoingOutlinesAtOnceAndACloseStillFades() throws {
+        let border = FocusBorder()
+        border.primaryScreenHeight = 1080
+        border.setFloaterMarks(.outline)
+        let frames: [CGWindowID: CGRect] = [
+            42: CGRect(x: 100, y: 100, width: 400, height: 300),
+            43: CGRect(x: 600, y: 100, width: 400, height: 300),
+        ]
+        border.updateFloatingBorders(frames, color: NSColor.systemPink.cgColor)
+        let outgoing = try XCTUnwrap(border.currentFloaterGlowLayer(for: 42))
+        let closing = try XCTUnwrap(border.currentFloaterGlowLayer(for: 43))
+
+        border.beginInstantSwitch(outgoing: [42])
+        border.updateFloatingBorders([:], color: NSColor.systemPink.cgColor)
+        border.endInstantSwitch()
+
+        XCTAssertNil(border.currentFloaterOutline(for: 42))
+        XCTAssertNil(outgoing.animation(forKey: "fade"), "the switch took it away, so it goes at once")
+        XCTAssertNotNil(closing.animation(forKey: "fade"), "a floater outside the switch still fades")
     }
 
     func testANewOutlineIsOnScreenAtOnceWithNoFadeIn() throws {
@@ -204,7 +233,8 @@ final class FloaterOutlinePanelTests: XCTestCase {
         let start = CGRect(x: 100, y: 100, width: 400, height: 300)
         border.updateFloatingBorders([42: start], color: NSColor.systemPink.cgColor)
         border.applyOcclusion(focusedOccluders: [],
-                              floaterOccluders: [42: [CGRect(x: 300, y: 100, width: 400, height: 300)]])
+                              floaterCuts: [42: [ChromeCut(rect: CGRect(x: 300, y: 100, width: 400, height: 300),
+                                                                   rounded: false)]])
         XCTAssertNotNil(border.currentFloaterGlowLayer(for: 42)?.mask)
 
         let moved = start.offsetBy(dx: 250, dy: 40)
@@ -217,7 +247,8 @@ final class FloaterOutlinePanelTests: XCTestCase {
         // a refresh mid-drag reads the lagging frame
         border.updateFloatingBorders([42: start], color: NSColor.systemPink.cgColor)
         border.applyOcclusion(focusedOccluders: [],
-                              floaterOccluders: [42: [CGRect(x: 300, y: 100, width: 400, height: 300)]])
+                              floaterCuts: [42: [ChromeCut(rect: CGRect(x: 300, y: 100, width: 400, height: 300),
+                                                                   rounded: false)]])
         XCTAssertEqual(border.currentFloaterOutline(for: 42)?.panel, expected)
         XCTAssertNil(border.currentFloaterGlowLayer(for: 42)?.mask)
 
