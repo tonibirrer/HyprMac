@@ -182,6 +182,42 @@ final class TilingEngineVerifiedLayoutTests: XCTestCase {
         XCTAssertGreaterThan(tree.root.splitRatio, 0.5)
     }
 
+    /// fork: a reveal from the hide corner has no rollback target, so an
+    /// AX timeout used to leave the window parked with no retry
+    func testATimedOutRevealFromTheHideCornerGetsTheRelaxedRetry() {
+        let fixture = timeoutRecoveryFixture(mode: .positionTimeout,
+                                             original: CGRect(x: 3439, y: 1347, width: 640, height: 933))
+
+        let outcome = fixture.engine.applyVerifiedLayout(
+            fixture.tree, in: fixture.usable, generation: fixture.generation,
+            originalFrames: fixture.originals
+        )
+
+        guard case .accepted = outcome else {
+            return XCTFail("expected the relaxed retry to place the window, got \(outcome)")
+        }
+        XCTAssertEqual(fixture.trace.candidateApplications, 2)
+        XCTAssertEqual(fixture.trace.restorationApplications, 0, "nothing goes back to the hide corner")
+        XCTAssertEqual(fixture.trace.frames[901], fixture.targets[901])
+        XCTAssertEqual(fixture.trace.maximumTimeout, 0.25, accuracy: 0.001)
+    }
+
+    func testARefusedRetryOfARevealFromTheHideCornerIsNotRolledBack() {
+        let fixture = timeoutRecoveryFixture(mode: .recoveryFails,
+                                             original: CGRect(x: 3439, y: 1347, width: 640, height: 933))
+
+        let outcome = fixture.engine.applyVerifiedLayout(
+            fixture.tree, in: fixture.usable, generation: fixture.generation,
+            originalFrames: fixture.originals
+        )
+
+        let reasons = degradedReasons(outcome)
+        XCTAssertEqual(reasons.restoration, .outsideUsableFrame(901), "got \(outcome)")
+        XCTAssertFalse(reasons.attempted)
+        XCTAssertEqual(fixture.trace.candidateApplications, 2)
+        XCTAssertEqual(fixture.trace.restorationApplications, 0)
+    }
+
     func testImmediateCannotCompleteDoesNotEnterTimeoutRecovery() {
         let fixture = timeoutRecoveryFixture(mode: .immediateReadFailure)
 
@@ -855,15 +891,14 @@ private struct TimeoutRecoveryFixture {
 }
 
 private func timeoutRecoveryFixture(
-    mode: TimeoutRecoveryTrace.Mode
+    mode: TimeoutRecoveryTrace.Mode,
+    original: CGRect = CGRect(x: -648, y: -88, width: 640, height: 933)
 ) -> TimeoutRecoveryFixture {
     let window = makeWindow(id: 901)
     let tree = BSPTree()
     XCTAssertTrue(tree.insert(window, maxDepth: 2))
     let usable = CGRect(x: -1080, y: -96, width: 1080, height: 1890)
-    let originals: [CGWindowID: CGRect] = [
-        901: CGRect(x: -648, y: -88, width: 640, height: 933)
-    ]
+    let originals: [CGWindowID: CGRect] = [901: original]
     let targets = Dictionary(uniqueKeysWithValues: tree.layout(
         in: usable, gap: TilingConfig.defaultGap, padding: TilingConfig.defaultOuterPadding
     ).map { ($0.0.windowID, $0.1) })

@@ -2138,6 +2138,22 @@ class TilingEngine {
             // an original parked off the usable frame is not a restoration
             // target, so the candidate writes stay where they landed. the
             // tree keeps its prior ratios: nothing here was verified
+            // fork: a reveal from the hide corner always ends here, so the
+            // one longer retry an AX timeout gets runs without a rollback.
+            // without it every window after the slow one stayed parked
+            // (2026-12-01: Zen answered late after a 2x→1x hop on every
+            // switch, and Mattermost behind it never came back)
+            if terminalResult.progress.phase == .candidate,
+               terminalResult.progress.timeoutShapedCannotComplete,
+               reason.isDirectCannotComplete,
+               let relaxedPoller = laterPass(attempt.scaleChanges.isEmpty
+                                                 ? timeoutRecoveryPoller
+                                                 : timeoutRecoveryPoller.withScaleChangeBudget(),
+                                             "AX timeout recovery", budget: attempt.budget) {
+                return retryAfterAXTimeout(reason, attempt, poller: relaxedPoller,
+                                           restorationPoller: relaxedPoller,
+                                           originals: [], parkedOriginalID: invalidOriginalID)
+            }
             return .degraded(candidateReason: reason,
                              restorationReason: .outsideUsableFrame(invalidOriginalID),
                              restorationAttempted: false,
@@ -2191,10 +2207,15 @@ class TilingEngine {
 
     /// A rollback that verified after what looks like an AX timeout: one
     /// more try on the longer budget, with its own rollback.
+    ///
+    /// `parkedOriginalID` (fork): the originals stood at the hide corner,
+    /// so nothing was rolled back and a refused retry is not rolled back
+    /// either: that would hide the windows it did place again.
     private func retryAfterAXTimeout(_ reason: FrameSizingFailure, _ attempt: VerifiedAttempt,
                                      poller relaxedPoller: FrameReadbackPoller,
                                      restorationPoller relaxedRestorationPoller: FrameReadbackPoller,
-                                     originals: [(HyprWindow, CGRect)]) -> LayoutApplicationOutcome {
+                                     originals: [(HyprWindow, CGRect)],
+                                     parkedOriginalID: CGWindowID? = nil) -> LayoutApplicationOutcome {
         let generation = attempt.generation, rect = attempt.rect, firstLayouts = attempt.firstLayouts
         hyprLog(.notice, .tiling, "verified layout AX timeout recovery: reason=\(reason) ids="
                 + "[" + attempt.windows.map { String($0.windowID) }.joined(separator: ", ") + "]")
@@ -2231,6 +2252,13 @@ class TilingEngine {
         guard layoutGeneration == generation else {
             return .degraded(candidateReason: .superseded,
                              restorationReason: nil,
+                             restorationAttempted: false,
+                             actualFrames: retry.actualFrames,
+                             progress: retryProgress)
+        }
+        if let parkedOriginalID {
+            return .degraded(candidateReason: retryReason,
+                             restorationReason: .outsideUsableFrame(parkedOriginalID),
                              restorationAttempted: false,
                              actualFrames: retry.actualFrames,
                              progress: retryProgress)
