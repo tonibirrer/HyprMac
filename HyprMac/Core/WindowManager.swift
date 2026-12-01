@@ -1301,8 +1301,8 @@ class WindowManager {
         wallpaperManager.start()
 
         config.$workspaceWallpapers
-            .dropFirst()
             .removeDuplicates()
+            .dropFirst()
             .sink { [weak self] _ in
                 // config publishes before the property mutates — apply on
                 // the next runloop turn so the manager reads the new value.
@@ -1473,14 +1473,18 @@ class WindowManager {
         // fork-only settings. the shared ones (keybinds, gaps, uniform
         // padding, splits, monitors, chrome, scratchpad) arrive through
         // ConfigUpdateCoordinator in configureLiveConfigUpdates.
+        // removeDuplicates comes before dropFirst: the other way round, the
+        // first reload after start (every config save is read back) passed
+        // the unchanged value through, and the linked reconcile re-parked
+        // windows. stop() cancels these, so a paused app never runs them.
 
         // linking/unlinking monitors changes which workspace every screen
         // shows and where each workspace's trees may live — run the same
         // reconcile as a monitor connect/disconnect: remap visible
         // workspaces, migrate/split trees, re-park hidden windows, retile.
         config.$linkedMonitors
-            .dropFirst()
             .removeDuplicates()
+            .dropFirst()
             .sink { [weak self] linked in
                 guard let self = self else { return }
                 self.workspaceManager.linkedMonitors = linked
@@ -1494,16 +1498,16 @@ class WindowManager {
         // mode on (or off) swaps between accordion and BSP presentation of
         // the same trees, overlap/monitor changes shift the peek strips.
         config.$accordionMode
-            .dropFirst()
             .removeDuplicates()
+            .dropFirst()
             .sink { [weak self] on in
                 guard let self = self else { return }
                 self.retile()
                 hyprLog(.notice, .lifecycle, "accordion mode \(on ? "enabled" : "disabled") — retiled")
             }.store(in: &configObservers)
         config.$accordionOverlap
-            .dropFirst()
             .removeDuplicates()
+            .dropFirst()
             .debounce(for: .milliseconds(250), scheduler: DispatchQueue.main)
             .sink { [weak self] overlap in
                 guard let self = self else { return }
@@ -1513,20 +1517,20 @@ class WindowManager {
         // @Published emits in willSet — hop a runloop so the refresh reads
         // the new value
         config.$gameMonitor
-            .dropFirst()
             .removeDuplicates()
+            .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.refreshGameScreen() }
             .store(in: &configObservers)
         config.$gameBundleIDs
-            .dropFirst()
             .removeDuplicates()
+            .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.refreshGameScreen() }
             .store(in: &configObservers)
         config.$accordionMonitor
-            .dropFirst()
             .removeDuplicates()
+            .dropFirst()
             .sink { [weak self] _ in
                 self?.retile()
             }.store(in: &configObservers)
@@ -1539,8 +1543,8 @@ class WindowManager {
         // @Published emits in willSet — the debounce also guarantees the
         // sortPriority / isStickyWindow closures read the NEW rules.
         config.$appRules
-            .dropFirst()
             .removeDuplicates()
+            .dropFirst()
             .debounce(for: .milliseconds(250), scheduler: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self else { return }
@@ -1552,8 +1556,8 @@ class WindowManager {
         // opting a workspace in/out changes where sticky windows may live
         // right now — carry them onto the visible opted-in workspaces.
         config.$stickyWorkspaces
-            .dropFirst()
             .removeDuplicates()
+            .dropFirst()
             .debounce(for: .milliseconds(250), scheduler: DispatchQueue.main)
             .sink { [weak self] workspaces in
                 guard let self else { return }
@@ -1582,6 +1586,9 @@ class WindowManager {
         // keepPauseShortcut false is the quit
         statusExporter.clear(quitting: !keepPauseShortcut)
         isRunning = false
+        // start() subscribes these again; kept, a paused app reacted to
+        // config reloads and each resume added another copy
+        configObservers.removeAll()
         hyprHeld = false
         focusBrackets.hide()
         admissionRecovery.cancelAll(reason: "stop")
