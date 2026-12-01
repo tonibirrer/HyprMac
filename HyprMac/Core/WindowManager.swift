@@ -625,7 +625,12 @@ class WindowManager {
 
         // independent of start/stop: the remap, and with it the stranded
         // lock, outlives a paused tiler
-        capsLockGuard.isActive = { [weak self] in self?.config.hyprKey.usesCapsLockRemap ?? false }
+        // only while the remap is in: paused, Caps Lock is Caps Lock again
+        // (upstream #94), and with double-tap Hypr the lock is the user's
+        capsLockGuard.isActive = { [weak self] in
+            guard let config = self?.config else { return false }
+            return config.hyprKey.usesCapsLockRemap && config.enabled && !config.doubleTapHyprTogglesCapsLock
+        }
         capsLockGuard.start()
 
         // wire up floating controller — closure handles for WM-side helpers.

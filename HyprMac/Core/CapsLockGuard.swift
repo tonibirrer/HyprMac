@@ -18,7 +18,9 @@ import IOKit.hid
 ///
 /// Threading: main thread only.
 final class CapsLockGuard {
-    /// Whether the guard applies: Caps Lock is the Hypr key.
+    /// Whether the guard applies: Caps Lock is the Hypr key, tiling is on
+    /// (paused, the remap is out and the key is Caps Lock again) and the
+    /// double-tap Hypr setting doesn't hand the lock to the user.
     var isActive: () -> Bool = { false }
     var isLockOn: () -> Bool = { CGEventSource.flagsState(.hidSystemState).contains(.maskAlphaShift) }
     /// Ask the HID system for a lock state. Returns whether it accepted.
