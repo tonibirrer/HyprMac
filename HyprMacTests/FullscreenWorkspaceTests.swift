@@ -55,6 +55,54 @@ final class FullscreenMembersTests: XCTestCase {
         XCTAssertEqual(change.added.map(\.workspace), [6])
     }
 
+    // fork: the user picked a tile on a workspace whose fullscreen window
+    // took the only screen; it steps aside until the workspace goes or the
+    // window comes back up
+
+    func testAYieldingWorkspaceIsNotPresentedAndEndsOutOfView() {
+        let controller = FullscreenSpaceController()
+        controller.apply([seen(4367, pid: -1)])
+        XCTAssertTrue(controller.present(workspace: 1, warpCursor: { _ in }), "a member's workspace shows it")
+
+        XCTAssertTrue(controller.yield(workspace: 1))
+        XCTAssertFalse(controller.yield(workspace: 1), "once")
+        XCTAssertFalse(controller.present(workspace: 1, warpCursor: { _ in }), "the tiles have the screen")
+
+        controller.endYields(keeping: [1, 3])
+        XCTAssertEqual(controller.yielded, [1], "still up")
+        controller.endYields(keeping: [3])
+        XCTAssertTrue(controller.yielded.isEmpty)
+        XCTAssertTrue(controller.present(workspace: 1, warpCursor: { _ in }), "the next switch shows it again")
+    }
+
+    func testOnlyAWorkspaceWithAFullscreenWindowYields() {
+        let controller = FullscreenSpaceController()
+        controller.apply([seen(4367, pid: -1)])
+
+        XCTAssertFalse(controller.yield(workspace: 2))
+        XCTAssertTrue(controller.yielded.isEmpty)
+    }
+
+    func testTheFullscreenWindowComingBackUpEndsTheYield() {
+        let controller = FullscreenSpaceController()
+        controller.apply([seen(4367, pid: -1)])
+        controller.yield(workspace: 1)
+
+        controller.apply([seen(4367, pid: -1)])
+        XCTAssertEqual(controller.yielded, [1], "a Space that stays down keeps it")
+        controller.apply([seen(4367, pid: -1, showing: true)])
+        XCTAssertTrue(controller.yielded.isEmpty)
+    }
+
+    func testAYieldEndsWithItsLastFullscreenWindow() {
+        let controller = FullscreenSpaceController()
+        controller.apply([seen(4367, pid: -1)])
+        controller.yield(workspace: 1)
+
+        controller.apply([])
+        XCTAssertTrue(controller.yielded.isEmpty)
+    }
+
     func testOnlyASpaceThatCameUpCountsAsShownOutOfTurn() {
         let fresh = FullscreenSpaceController.Refresh(
             membershipChanged: false,

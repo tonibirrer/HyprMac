@@ -3566,6 +3566,8 @@ class WindowManager {
             hyprLog(.notice, .lifecycle, "retile deferred mid-display-transition")
             return []
         }
+        // a workspace out of view shows its fullscreen window again next time
+        fullscreen.endYields(keeping: Set(workspaceManager.monitorWorkspace.values))
         let allWindows = freshWalk(windows)
 
         // linked mode: every enabled screen shows one workspace whose
@@ -4960,7 +4962,7 @@ class WindowManager {
                 && CFAbsoluteTimeGetCurrent() - lastLeftMouseDownTime < ActivationGate.gestureWindow
                 && lastLeftMouseDownPointCG.map { windowOwnerPID(atCG: $0) == pid } == true
 
-            let decision = ActivationGate.decide(ActivationGate.Input(
+            let gateInput = ActivationGate.Input(
                 now: CFAbsoluteTimeGetCurrent(),
                 lastCmdTabTime: hotkeyManager.lastCommandGestureTime,
                 lastClickTime: lastLeftMouseDownTime,
@@ -4970,11 +4972,22 @@ class WindowManager {
                 explicitSwitchRecent: suppressions.isSuppressed(.activationSwitchHard),
                 hasVisibleWindow: hasVisibleWindow,
                 clickHitAppWindow: clickHitAppWindow,
-                ruleActivate: config.appRules.focusOnActivate(bundleID: app.bundleIdentifier)))
+                ruleActivate: config.appRules.focusOnActivate(bundleID: app.bundleIdentifier))
+            let decision = ActivationGate.decide(gateInput)
 
             switch decision {
             case .passThrough:
-                break
+                // its workspace is up, but its own fullscreen window may
+                // hold the only screen, with this app's windows parked
+                // behind it
+                if ActivationGate.gesture(gateInput) != nil,
+                   let workspace = appWorkspaces.filter(visibleWorkspaces.contains).sorted().first(where: {
+                       yieldFullscreen(onWorkspace: $0, toApp: pid, appWindows: appWindows.keys)
+                   }) {
+                    consumeActivationGesture()
+                    showYieldedTiles(onWorkspace: workspace, ofApp: pid, appWindows: appWindows.keys)
+                    return
+                }
             case .clickedAppWindow(let why):
                 hyprLog(.notice, .lifecycle, "dock-affordance: \(bid) activated by a click on its own unmanaged window — staying on ws\(visibleWorkspaces.sorted()), not switching to \(appWorkspaces.sorted()) (\(why))")
             case .suppressed(let why):
@@ -5007,6 +5020,7 @@ class WindowManager {
                     let widList = appWindows.map { "\($0.key)→ws\(workspaceManager.workspaceFor($0.key) ?? -1)" }.joined(separator: ",")
                     hyprLog(.notice, .lifecycle, "dock-affordance: \(bid) pid=\(pid) appWorkspaces=\(wsSorted) visible=\(visibleWorkspaces.sorted()) wids=[\(widList)] \(why) → switchWorkspace(\(targetWS))")
                     consumeActivationGesture()
+                    yieldFullscreen(onWorkspace: targetWS, toApp: pid, appWindows: appWindows.keys)
                     workspaceOrchestrator.switchWorkspace(targetWS)
                     return
                 }
@@ -5059,6 +5073,55 @@ class WindowManager {
     }
 
     /// The app's windows still tracked: not hidden, minimized or closed.
+    /// The user picked `pid` (⌘-Tab, Dock, click) and it has a window on
+    /// `workspace`, whose fullscreen window takes every screen the
+    /// workspace shows on: the fullscreen window steps aside, so the pick
+    /// shows instead of staying parked behind it (fork). Not for the
+    /// fullscreen app itself, whose activation shows its Space anyway.
+    ///
+    /// - Returns: whether the workspace now yields.
+    @discardableResult
+    private func yieldFullscreen(onWorkspace workspace: Int, toApp pid: pid_t,
+                                 appWindows: some Collection<CGWindowID>) -> Bool {
+        guard !fullscreen.yielded.contains(workspace),
+              !fullscreen.members.members(onWorkspace: workspace).isEmpty,
+              !fullscreen.members.workspaces(ownedBy: pid).contains(workspace),
+              appWindows.contains(where: { workspaceManager.workspaceFor($0) == workspace }) else { return false }
+        let screens: [NSScreen]
+        if workspaceManager.linkedMonitors {
+            screens = workspaceManager.enabledScreensLeftToRight()
+        } else if workspaceManager.isWorkspaceVisible(workspace) {
+            screens = displayManager.screens.filter {
+                !workspaceManager.isMonitorDisabled($0) && workspaceManager.workspaceForScreen($0) == workspace
+            }
+        } else {
+            screens = workspaceManager.homeScreenForWorkspace(workspace).map { [$0] } ?? []
+        }
+        // a screen left over shows the app's tiles already
+        guard !screens.isEmpty,
+              fullscreen.screensTaken(onWorkspace: workspace, among: screens).count == screens.count else { return false }
+        return fullscreen.yield(workspace: workspace)
+    }
+
+    /// The workspace is already up and just yielded: lay its tiles out
+    /// behind the fullscreen Space, then bring the desktop back by focusing
+    /// the app's window, the way a switch leaves a foreign one.
+    private func showYieldedTiles(onWorkspace workspace: Int, ofApp pid: pid_t,
+                                  appWindows: some Collection<CGWindowID>) {
+        retile()
+        let remembered = accessibility.rememberedWindows
+        let own = appWindows.filter { workspaceManager.workspaceFor($0) == workspace }
+        let pick = lastFocusedWindowByApp[pid].flatMap { own.contains($0) ? remembered[$0] : nil }
+            ?? own.sorted().compactMap { remembered[$0] }.first
+        leaveFullscreenSpaces(for: workspace, focused: nil) { [weak self] in
+            guard let self, let pick, self.workspaceManager.isWorkspaceVisible(workspace) else { return }
+            self.suppressions.suppress(.activationSwitch, for: 0.5)
+            pick.focus()
+            self.focusController.recordFocus(pick.windowID, reason: "fullscreen-yield")
+            self.updateFocusBorder(for: pick)
+        }
+    }
+
     private func trackedWindows(ofApp pid: pid_t) -> [CGWindowID: pid_t] {
         stateCache.windowOwners.filter {
             $0.value == pid && stateCache.knownWindowIDs.contains($0.key)
