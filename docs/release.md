@@ -55,7 +55,9 @@ switch in Settings → Advanced → Experimental. Add an `ExperimentalFeature` t
 `ExperimentalFeature.all` in `HyprMac/App/ExperimentalFeature.swift` with an
 id, title, one-sentence summary, icon and `introducedIn` (`"0.30"`), and gate
 the change on `ExperimentalSettings.shared.isOn(_:)`. The card and its search
-entries appear once the list has one.
+entries appear once the list has one. The list is empty in 0.30.0: its beta
+switches (`floatFilePanels`, `returnToLeftWindow`, `swapAcrossMonitors`)
+became always on.
 
 The default follows the build: on in any beta, off in the first stable of
 `introducedIn` (0.30.x), and on from the next minor version (0.31.0-beta.1
@@ -77,8 +79,7 @@ that's off by default can get a button on its row with `action:` (a
 `WhatsNewAction`: title, done title, `isDone`, `perform`, and an optional
 detail under the row once it's done), since upgraders never see onboarding.
 A button can also open Settings at a place with
-`SettingsWindow.show(_:at:)` and a `SettingsAnchor`, like Set One Up and
-Show Switches.
+`SettingsWindow.show(_:at:)` and a `SettingsAnchor`, like Set One Up.
 Update
 `WelcomeContentTests.testWhatsNewDescribesOnlyThe<version>Changes` to match,
 with the dots removed from the base version (`0201` for 0.20.1, `0300` for
@@ -199,7 +200,10 @@ interval out. A beta adds `--channel beta` instead.
 pipeline verifies the short version, build number, stable download URL, and
 EdDSA signature, and fails if the appcast lists any `.delta` file. It then
 checks that the new item sits on the right channel with the right rollout, and
-that every item of the other channel survived. A stable release also updates
+that every item of the other channel survived. One exception: a stable release
+may drop beta builds below its own build number, except the newest beta. Beta
+users see stable items too, so the new stable replaces them. The pipeline
+prints the dropped builds. A stable release also updates
 the in-repository Homebrew cask with the DMG SHA-256 and verifies the new
 version, hash, and `v#{version}/HyprMac.dmg` URL.
 

@@ -45,6 +45,10 @@ final class FocusStateController {
 
     /// Fired after every focus transition (the status bar export listens).
     var onChange: () -> Void = {}
+    /// Fired after every focus transition with the window focus left and
+    /// the one it went to. The workspace orchestrator remembers, per
+    /// workspace, the window focus left it from.
+    var onMove: (_ from: CGWindowID, _ to: CGWindowID) -> Void = { _, _ in }
 
     init(focusBorder: FocusBorder) {
         self.focusBorder = focusBorder
@@ -66,6 +70,7 @@ final class FocusStateController {
         generation &+= 1
         hyprLog(.debug, .focus, "focus \(prev) → \(id) (\(reason))")
         onFocusChanged?(id)
+        onMove(prev, id)
         onChange()
     }
 

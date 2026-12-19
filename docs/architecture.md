@@ -180,6 +180,7 @@ live for the entire app lifetime. The process-wide singletons are
 | `OwnPanelTracker` | HyprMac's own panels (menu bar panel, rules overlay); hover focus pauses while one is visible. |
 | `UniversalControlHold` | Where Universal Control has the keyboard, from its notify key (`…universalcontrol.inputstate`, bit 0x1), or from it being the front app until that key publishes. While the keys are on the other device, hover moves only the dim, border and record; the front switch waits. A click here hands the keys back and lands as usual; a hand-back with no click fronts hover's pick (debugging.md, "Keys go nowhere after Universal Control"). |
 | `MouseTrackingManager` | Focus-follows-mouse, refocus-under-cursor, menu and popup suppression. Hover and clicks stop at a HyprMac window that takes the click (Settings, the Colors panel); click-through chrome and stand-ins are looked through. |
+| `TrackpadSwipeTap`, `SwipePicker`, `SwipeRing`, `SwipeDirection`, `TrackpadGestureSettings` | Settings → Mouse → Swipe between workspaces. A listen-only session tap on gesture events, installed only while the switch is on and HyprMac runs (pause and quit remove it, and cancel a swipe in flight). Three non-resting fingers moving mostly sideways past a 4% dead zone start a pick on the focused display (`WorkspaceStatusPresenter.focusedScreen`, the compact badge's rule). `SwipePicker` (pure, no AppKit; constants and reasons in `SwipePicker.Tuning`) turns finger travel into steps: detents with hysteresis, and velocity gain up to 1.6× once the overview shows. The overview stays hidden until the swipe is clearly a pick: past the 0.2 s flick window with fingers down, and either slow for 0.15 s or two steps out and still heading out (a timer covers still fingers that send no frames). A lift before that is a flick: at most one step, switched straight along `workspaceOverviewRing` with no overview, and a flick out and back switches nothing. Once shown (`WorkspaceOverviewController.beginSwipe`), every finger up opens what is shown. Both go through `performUserAction(.switchWorkspace)` and so every gate. `SwipeRing` walks the overview's cards in their order (1–10) and wraps. `SwipeDirection` (Natural: the cards move with the fingers; Inverted: the selection does) turns the steps. Lift on the current workspace, Esc, a fourth finger, or a display change (`screenParametersChanged`, or the display gone at lift) switch nothing. With macOS three-finger drag on it does nothing. `TrackpadGestureSettings` reads both trackpad domains for the Settings row's red conflict line and for `SwipeConflictNotice`, a one-time HUD per conflict kind (UserDefaults `SwipeConflictNoticesShown`), checked at launch, on activation and when the stage closes, never while onboarding or the tutorial shows. Needs only Accessibility, like the physical Caps Lock read. |
 | `TiledFocusRouter` | Focus for hover, Hypr+Arrow, Hypr keydown and the focus invariant. Puts floaters an old tile covers back on top, then focuses and lifts the target. |
 | `WindowStacking` | Rules over the CG window list: the frontmost app's open popup, pointer hit-test, floaters above or below a tile, the tiles covering each floater, and the rect-strip `subtract` that `FocusBorder` shares. Pure apart from `onScreen()` and `bounds(of:)`, which read the list. `bounds(of:)` returns one window's current frame. |
 | `TiledDragHandler` | Owns captured press/release state, cancellation, and verified cache updates. |
@@ -550,11 +551,16 @@ last left (`departedFocusedFloater`), the maximized tile, the tile that had
 focus when it was left (`departedFocusedTile`), the first tile, then any
 window. The floater comes back in front, the way the user left it. A tile
 focused when the workspace was left clears the floater's entry, so the
-floaters tuck behind it as usual. The departed tile counts only with the
-Experimental switch "Return to the window you left" on
-(`ExperimentalFeature.returnToLeftWindow`); off, the first tile wins, as
-before. The same switch makes a press for a workspace already showing keep
-the window that has focus there, ahead of the first tile. A floater whose reveal kept its saved frame (its app could
+floaters tuck behind it as usual. "Left" means hidden by a switch while
+focused, or focus moving to a window on another workspace: a switch to the
+workspace showing on another monitor, the mouse or a direction key
+(`noteFocusLeft`, fed by `FocusStateController.onMove`). A press for a
+workspace already showing keeps the window that has focus there. When focus
+is on another monitor, it takes the same remembered floater or tile instead,
+ahead of the first tile. Neither has
+a setting; 0.30 betas had them behind the Experimental switch "Return to the
+window you left", and the `HyprMacExperimental.returnToLeftWindow` key it
+may have left is never read. A floater whose reveal kept its saved frame (its app could
 not say whether it is in full screen) is still parked, so the switch skips it
 and takes the usual pick. `stop()` puts such a floater back on its saved frame
 (`WorkspaceManager.pendingRevealFloaters`), the same as a window on a hidden
@@ -695,7 +701,21 @@ one it replaced, and the first start of the process (opt-in via
 A settle under the same key (Dock resize, arrangement drag, primary
 change) does not restore. Display keys are sorted `name:WxH` pairs, so
 identical monitor models at the same size alias regardless of
-arrangement. Both actions are dropped
+arrangement.
+
+A key with an empty display name (`:1920x1080`, or one such segment in
+a multi-display key) is never saved or restored. macOS can list a
+display with no name for a moment while one is unplugged, and a key
+built then names no real setup. `LayoutSnapshotStore.hasUnnamedDisplay`
+is the check. Saves, restores, and the relaunch handoff all skip such a
+key: `saveRelaunchHandoff` writes nothing, and the launch ignores a handoff
+it took under one. The tutorial's desk is not skipped. It is not kept for
+later reuse, and it must come back whenever the tutorial ends. `settledDisplayKey` still settles on it: the next
+departing save refuses it, while keeping the old key would file the
+transient desk under the real setup. Loading the file drops entries
+saved under such keys by older builds and rewrites the file once.
+
+Both actions are dropped
 while a display transition is settling. `LayoutRestorer`
 (`Core/Workspace/LayoutRestorer.swift`) runs the restore and returns a
 `LayoutRestoreOutcome`; `WindowManager` only looks up the snapshot,

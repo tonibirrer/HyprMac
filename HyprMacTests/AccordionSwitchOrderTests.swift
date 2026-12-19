@@ -175,7 +175,10 @@ final class AccordionSwitchFrontTests: XCTestCase {
             manager.assignWindow(w.windowID, toWorkspace: hidden)
             state.cachedWindows[w.windowID] = w
         }
-        manager.noteFocus(remembered.windowID)
+        // focus left the hidden workspace from `remembered` for a window
+        // on the visible one
+        manager.assignWindow(203, toWorkspace: visible)
+        orchestrator.noteFocusLeft(remembered.windowID, for: 203)
         orchestrator.allWindows = { [first, remembered] }
         orchestrator.screenUnderCursor = { screen }
         orchestrator.warpToWindow = { _ in }

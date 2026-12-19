@@ -37,6 +37,7 @@ class WindowManager {
     let focusGlide = FocusGlide()
     let floaterStandIn = FloaterStandIn()
     private let standInPressTap = StandInPressTap()
+    private let trackpadSwipeTap = TrackpadSwipeTap()
     private let screenshotPicker = ScreenshotPickerWatcher()
     let mouseTracker = MouseTrackingManager()
     let keybindOverlay = KeybindOverlayController()
@@ -53,6 +54,7 @@ class WindowManager {
     }()
     private var statusConfigObservation: AnyCancellable?
     private var standInSwitchObservation: AnyCancellable?
+    private var swipeSwitchObservation: AnyCancellable?
     // the float and tile rules: watched so a change, from the menu, an
     // action or Settings, reaches the open windows at once
     private var floatingRuleSync: FloatingRuleSync?
@@ -62,6 +64,10 @@ class WindowManager {
     // a physical Caps Lock press that never became Hypr
     let hyprMisses = HyprMissResponder()
     private let failedTilePolicy = FailedTilePromptPolicy(defaults: .standard)
+    let swipeConflictNotice = SwipeConflictNoticeController()
+    private let swipeConflictPolicy = SwipeConflictNoticePolicy(defaults: .standard)
+    /// true while onboarding or the tutorial shows: no notices then
+    var holdsNotices: () -> Bool = { false }
 
     private(set) var workspaceManager: WorkspaceManager!
     private(set) var tilingEngine: TilingEngine!
@@ -1082,6 +1088,17 @@ class WindowManager {
                 self.floaterStandIn.currentMode()
                 if self.isRunning { self.refreshFloatingBorders() }
             }
+        // the swipe switch: the tap exists only while it is on
+        trackpadSwipeTap.onOpen = { [weak self] in self?.openSwipeOverview() ?? false }
+        trackpadSwipeTap.onFlick = { [weak self] steps in self?.flickSwipe(steps) }
+        trackpadSwipeTap.onSelect = { [weak self] steps in self?.workspaceOverview.moveSwipe(steps: steps) }
+        trackpadSwipeTap.onCommit = { [weak self] steps in self?.liftSwipe(steps) }
+        trackpadSwipeTap.onCancel = { [weak self] in self?.workspaceOverview.cancelSwipe() }
+        trackpadSwipeTap.swipeDirection = { [weak self] in self?.config.swipeDirection ?? UserConfigDefaults.swipeDirection }
+        swipeSwitchObservation = config.$swipeBetweenWorkspaces.removeDuplicates().dropFirst()
+            .receive(on: DispatchQueue.main).sink { [weak self] on in
+                self?.updateTrackpadSwipeTap(on: on)
+            }
         floatingController.markRulesApplied()
         // an edit here moves open windows; a reload (iCloud, Nix, a hand
         // edit) or a reset doesn't, as Never tile edits never did
@@ -1377,10 +1394,6 @@ class WindowManager {
         // stack re-shuffles around whichever window came to the front.
         focusController.onFocusChanged = { [weak self] id in
             guard let self else { return }
-            // per-workspace focus memory: a later switch back to this
-            // workspace returns to the window the user left, not to the
-            // first one in enumeration order.
-            self.workspaceManager.noteFocus(id)
             if let pid = self.stateCache.windowOwners[id] {
                 self.lastFocusedWindowByApp[pid] = id
             }
@@ -1462,7 +1475,11 @@ class WindowManager {
                 // an update relaunch puts the desk back as it was. any
                 // other launch follows the Restore at launch setting
                 let key = LayoutSnapshotStore.displayKey(screens: self.displayManager.screens)
-                if let handoff = self.relaunchHandoffStore.take(displayKey: key) {
+                let handoff = self.relaunchHandoffStore.take(displayKey: key)
+                if handoff != nil, LayoutSnapshotStore.hasUnnamedDisplay(key) {
+                    // take deleted the file, so it is gone either way
+                    hyprLog(.notice, .lifecycle, "relaunch handoff: ignored, a display has no name in '\(key)'")
+                } else if let handoff {
                     self.restoreRelaunchHandoff(handoff, windows: initialWindows)
                 } else if self.config.restoreLayoutOnLaunch {
                     self.restoreLayoutSnapshot(manual: false, windows: initialWindows)
@@ -1504,6 +1521,7 @@ class WindowManager {
         dumpStateSignalSource = dumpSignal
 
         startMouseTracking()
+        updateTrackpadSwipeTap()
         screenshotPicker.onChange = { [weak self] open in
             guard let self, self.isRunning else { return }
             if open {
@@ -1763,6 +1781,7 @@ class WindowManager {
         focusBorder.hideFloatingBorders()
         floaterStandIn.reset(reason: "stopped")
         standInPressTap.stop()
+        trackpadSwipeTap.stop()
         standInStack = nil
         dimmingOverlay.hideAll()
         hyprLog(.debug, .lifecycle, "stopped")
@@ -3326,8 +3345,9 @@ class WindowManager {
     /// (default: the current topology). Floaters, scratchpad members, and
     /// windows without a workspace are in no tree, so they are never saved.
     ///
-    /// - Returns: `false` when nothing was saved — no tiled windows, an
-    ///   automatic save yielding to a manual snapshot, or a failed write.
+    /// - Returns: `false` when nothing was saved — no tiled windows, a
+    ///   display with no name, an automatic save yielding to a manual
+    ///   snapshot, or a failed write.
     @discardableResult
     private func saveLayoutSnapshot(manual: Bool, displayKey: String? = nil) -> Bool {
         let key = displayKey ?? LayoutSnapshotStore.displayKey(screens: displayManager.screens)
@@ -3339,9 +3359,13 @@ class WindowManager {
         }
         do {
             let saved = try layoutStore.save(displayKey: key, workspaces: workspaces, manual: manual)
-            if manual {
+            if manual, saved {
                 let count = workspaces.reduce(0) { $0 + $1.refs.count }
                 showLayoutHUD(title: "Saved", detail: "\(count) window\(count == 1 ? "" : "s")", failed: false)
+            } else if manual {
+                let detail = LayoutSnapshotStore.hasUnnamedDisplay(key)
+                    ? "A display has no name yet" : "No free snapshot slot"
+                showLayoutHUD(title: "Couldn't save", detail: detail, failed: true)
             }
             return saved
         } catch {
@@ -3355,10 +3379,17 @@ class WindowManager {
     /// say whether it was complete, partial, or failed.
     ///
     /// - Parameter windows: pre-fetched window list; AX is queried when nil.
-    /// - Returns: `false` when there is no snapshot for this topology.
+    /// - Returns: `false` when there is no snapshot for this topology, or
+    ///   a display has no name.
     @discardableResult
     private func restoreLayoutSnapshot(manual: Bool, windows: [HyprWindow]? = nil) -> Bool {
         let key = LayoutSnapshotStore.displayKey(screens: displayManager.screens)
+        if LayoutSnapshotStore.hasUnnamedDisplay(key) {
+            hyprLog(.notice, .lifecycle,
+                    "layout restore '\(key)' (\(manual ? "manual" : "auto")) skipped — a display has no name")
+            if manual { showLayoutHUD(title: "Couldn't restore", detail: "A display has no name yet", failed: true) }
+            return false
+        }
         let snapshot = layoutStore.snapshot(for: key)
         let allWindows = snapshot == nil ? [] : (windows ?? accessibility.getAllWindows())
         let outcome = layoutRestorer.restore(snapshot, windows: allWindows)
@@ -3401,6 +3432,10 @@ class WindowManager {
     func saveRelaunchHandoff() {
         guard isRunning else { return }
         let handoff = currentDesk()
+        if LayoutSnapshotStore.hasUnnamedDisplay(handoff.displayKey) {
+            hyprLog(.notice, .lifecycle, "relaunch handoff not saved — a display has no name in '\(handoff.displayKey)'")
+            return
+        }
         do {
             try relaunchHandoffStore.write(handoff)
             let tiled = handoff.workspaces.reduce(0) { $0 + $1.refs.count }
@@ -4407,6 +4442,68 @@ class WindowManager {
         }
         guard !moved.isEmpty || !movedFloaters.isEmpty else { return }
         updatePositionCache()
+    }
+
+    /// Installs or removes the trackpad swipe tap. Only while running, so
+    /// pause and quit take it away with the rest of input.
+    private func updateTrackpadSwipeTap(on: Bool? = nil) {
+        if isRunning && (on ?? config.swipeBetweenWorkspaces) {
+            trackpadSwipeTap.start()
+        } else {
+            trackpadSwipeTap.stop()
+        }
+    }
+
+    /// A three-finger swipe got past its dead zone: the overview opens on
+    /// the display that has focus, not the cursor's, which a swipe doesn't
+    /// move. Its current workspace starts selected. False when it didn't
+    /// open, and the rest of the touch does nothing.
+    private func openSwipeOverview() -> Bool {
+        guard isRunning, config.enabled else { return false }
+        // a switch at the lift would be dropped anyway
+        guard !displayTransitionPending else {
+            hyprLog(.debug, .mouse, "trackpad swipe ignored: display transition")
+            return false
+        }
+        guard let screen = statusPresenter.focusedScreen() else { return false }
+        return workspaceOverview.beginSwipe(statusPresenter.workspaceOverviewSnapshots(), on: screen,
+                                            current: workspaceManager.workspaceForScreen(screen))
+    }
+
+    /// Launch, HyprMac becoming active, the stage closing: a macOS gesture
+    /// that clashes with the swipe gets its notice, once per kind.
+    func checkSwipeConflicts() {
+        guard !holdsNotices() else { return }
+        let settings = TrackpadGestureSettings.current()
+        guard let conflict = swipeConflictPolicy.conflictToShow(swipeOn: config.swipeBetweenWorkspaces,
+                                                                settings: settings) else { return }
+        swipeConflictPolicy.markShown(conflict)
+        hyprLog(.notice, .mouse, "swipe conflict notice: \(conflict.rawValue)")
+        swipeConflictNotice.show(settings)
+    }
+
+    /// A flick: the neighbor along the overview's cards opens straight
+    /// away, with no overview, through the same gates as the switch keybind.
+    private func flickSwipe(_ steps: Int) {
+        guard isRunning, config.enabled else { return }
+        guard !displayTransitionPending else {
+            hyprLog(.debug, .mouse, "trackpad flick ignored: display transition")
+            return
+        }
+        guard let screen = statusPresenter.focusedScreen() else { return }
+        let current = workspaceManager.workspaceForScreen(screen)
+        let target = SwipeRing.target(ring: statusPresenter.workspaceOverviewRing(), current: current, steps: steps)
+        guard target != current else { return }
+        // a Hypr+O overview gives way, as it does to a swipe's own
+        if workspaceOverview.isOpen { workspaceOverview.close() }
+        performUserAction(.switchWorkspace(target))
+    }
+
+    /// Every finger up: the selected workspace opens through the same gates
+    /// as the switch keybind (pause, scratchpad, display transition).
+    private func liftSwipe(_ steps: Int) {
+        guard let workspace = workspaceOverview.endSwipe(steps: steps) else { return }
+        performUserAction(.switchWorkspace(workspace))
     }
 
     /// A keybind press or an action link. Pause and resume always work; the
@@ -5871,6 +5968,8 @@ class WindowManager {
         // park its visible members under a live scrim
         scratchpad.hide(reason: .displayChange)
         floaterStandIn.reset(reason: "displays changed")
+        // a swipe mid-flight would lift onto workspaces about to move
+        workspaceOverview.cancelSwipe()
         // hold discovery off through the settle window. a poll between the
         // topology change and the reconcile below reads windows at their
         // OS-shuffled positions and drift-reassigns them to whatever
@@ -5938,6 +6037,8 @@ class WindowManager {
             }
             self.lastDisplayFingerprint = fingerprint
             let departedKey = self.settledDisplayKey
+            // a key with an unnamed display settles too. the next departing
+            // save refuses it; keeping the old key would file this desk under it
             self.settledDisplayKey = LayoutSnapshotStore.displayKey(screens: self.displayManager.screens)
             self.focusBorder.primaryScreenHeight = self.displayManager.primaryScreenHeight
             self.focusBrackets.primaryScreenHeight = self.displayManager.primaryScreenHeight
