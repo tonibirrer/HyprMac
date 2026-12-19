@@ -5,10 +5,12 @@ HyprMac can hand its workspace state to a status bar such as
 every change, a command run after each write, and `hyprmac://` links a bar's
 click handler opens. It is off by default.
 
-It is a power-user setting with no switch in Settings. It is set per Mac in
+Turn it on in Settings → Advanced → Other apps → "Status bar export". The
+command field, "Run after each change", shows while it is on and saves on
+Return or when you click away. Both are set per Mac in
 `~/Library/Application Support/HyprMac/monitor-config.json`, the local file
-that never syncs over iCloud. Add the two keys to the object already in that
-file and keep its other keys:
+that never syncs over iCloud. To set them by hand instead, add the two keys
+to the object already in that file and keep its other keys:
 
 ```json
 {
@@ -21,12 +23,9 @@ file and keep its other keys:
 
 If the file is not there yet, an object with just the two keys works.
 
-Quit HyprMac before the edit and open it again afterwards. HyprMac reads
-`monitor-config.json` at launch. Its file watcher follows only `config.json`,
-so an edit to this file while HyprMac runs is not picked up. The next
-change HyprMac saves (any Settings change) writes its in-memory copy over the
-file and drops the edit. To turn the export off, set `statusExportEnabled` to
-`false` or remove it, the same way. "Reset all settings…" in Settings → General also turns
+HyprMac watches `monitor-config.json` and reloads it within about two
+seconds of an edit, so there is no need to quit first. To turn the export
+off, set `statusExportEnabled` to `false` or remove it, the same way. "Reset all settings" in Settings → Advanced also turns
 it off and clears the command.
 
 With `statusExportEnabled` off or missing, nothing below happens: no file, no
@@ -78,9 +77,13 @@ comes back with the next write after tiling resumes.
 - Windows are those on screen or parked on a hidden workspace. A window that
   closed while its app keeps running, a minimized window and a hidden app's
   windows are left out, as in the menu bar.
-- `focusedWorkspace` is the workspace of the focused window. With no focused
-  window (an empty workspace was just switched to), it is the one showing on
-  the monitor under the cursor.
+- `focusedWorkspace` is the workspace just switched to, until focus moves to
+  another window or the pointer moves to another monitor. After that it is
+  the workspace of the focused window. With no focused window, it is the one
+  showing on the monitor under the pointer. While the switched-to workspace
+  does not hold the focused window (say an empty one), no window is marked
+  `focused`. The Compact menu bar badge uses the same rule
+  (`StatusSnapshot.focusedScreenIndex`).
 - Window titles are never written. Monitors are named as macOS names them, so
   two monitors of one model share a name.
 - Keys are written sorted. A reader should ignore keys it does not know.
@@ -111,7 +114,8 @@ Opened with `open -g` so the bar keeps focus. Each takes a whole number
 - `hyprmac://workspace?n=4` switches to workspace 4, as Hypr+4 does.
 - `hyprmac://focus?workspace=4` switches to workspace 4 and focuses a window
   there. Opened again while a window of workspace 4 has focus, it focuses the
-  next window of that workspace, wrapping.
+  next window of that workspace, wrapping. Right after a switch to another
+  workspace, it does an ordinary switch instead.
 
 Both also run with "Allow other apps to control HyprMac" on, which adds
 `hyprmac://action/…` links for every other action (`docs/external-control.md`).

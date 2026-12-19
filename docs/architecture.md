@@ -146,14 +146,16 @@ Update this map when wiring changes. Its edges were checked against the code at
 `WindowManager` constructs the dependency graph at app launch and
 holds the only strong reference to most subsystems. The graph stays
 live for the entire app lifetime. The process-wide singletons are
-`UserConfig.shared`, `MenuBarState.shared`, `LayoutSnapshotStore.shared` and
+`UserConfig.shared`, `MenuBarState.shared`, `UpdateState.shared`,
+`UpdateController.shared`, `LayoutSnapshotStore.shared` and
 `DebugLogFile.shared`.
 
 | Service | Responsibility |
 |---|---|
 | `WindowManager` | Orchestrator. Wires services, drives lifecycle, owns mouse monitors and observers, the display settle's timer, and the focus chrome refresh. |
 | `HotkeyManager` | Session-level CGEventTap on a dedicated thread. Translates Hypr-key chords into `Action` values, dispatched to main. |
-| `KeyRemapper` | hidutil-driven Caps Lock → F18 remap so the Hypr key produces clean keyDown/keyUp events. Adds and removes only its own `UserKeyMapping` entry (see "Caps Lock remap"). |
+| `KeyRemapper` | hidutil-driven Caps Lock → F18 remap so the Hypr key produces clean keyDown/keyUp events. Adds and removes only its own `UserKeyMapping` entry, and gives the list to a keyboard that arrived without a copy (see "Caps Lock remap"). |
+| `PhysicalKeyMonitor` | IOHIDManager read of the physical Caps Lock key, on the tap thread. Lets `HotkeyManager` ignore the F18 release macOS sends on Control up (see "Physical Caps Lock read"). Its keyboard access comes with Accessibility. |
 | `AccessibilityManager` | AX bridge. Enumerates windows, resolves the focused window, picks directional neighbors. |
 | `DisplayManager` | NSScreen tracking and CG ↔ NS coordinate conversion. |
 | `ActionPolicy`, `ScratchpadActionRoute` | Pure gates a pressed action passes before `ActionDispatcher`. `WindowManager.handleAction` runs the effects. |
@@ -164,11 +166,17 @@ live for the entire app lifetime. The process-wide singletons are
 | `WorkspaceStatusPresenter` | Read-only views of workspace state: menu bar, overview, status export, state dump. |
 | `TiledDragController` | Capture and drop wiring for `TiledDragHandler`, the live drop preview, and what a finished drop owes. |
 | `TiledDragFeedbackCoordinator` | Holds a degraded drop's error until a later layout settles it. |
-| `FloatingDimDragTracker` | Keeps the dim's carve on a floater while it is dragged. Reads the floater's frame from the window list (`WindowStacking.bounds(of:)`), not from AX. |
+| `FloatingDimDragTracker` | Keeps the dim's carve and the floater outline on a floater while it is dragged. `FloaterDragFollow` decides which of the two follow. Reads the floater's frame from the window list (`WindowStacking.bounds(of:)`) on every drag event, not from AX. The cursor delta off the press stands in only when a read misses: the window server holds a dragged window under the menu bar and above the Dock, and an app that drags its own window lags the cursor. |
+| `ChromeFrameFollow` | Moves the chrome with a window that moved or resized: the app's own move, another tool's AX write, a drag, or a frame HyprMac wrote landing late. `AXNotificationService` hands it each move and resize. One follow per run loop turn reads the window list for each window with chrome; a window the list still shows at the old spot is read again a frame later, up to six times. A full refresh (occlusion, dim) runs 0.12 s after the last move. No timer runs between events. |
 | `DockAffordance` | What an outside app activation does when none of that app's windows are on screen. |
 | `WorkspaceManager` | HyprMac's ten virtual workspaces, screen↔workspace mapping, home-screen affinity. |
 | `TilingEngine` | One BSP tree per `(workspace, screen)`, verified sizing, smart insert, keyboard swap, and candidate drag commit. |
-| `FloatingWindowController` | Float / tile toggle, cycle, raise-behind (with `RaiseBehindThrottle`), the click re-raise, auto-float predicate. |
+| `FloatingWindowController` | Float / tile toggle, cycle, raise-behind (with `RaiseBehindThrottle`), the click re-raise, auto-float predicate, and the live re-apply of a float or tile rule change (`applyRuleChange`). |
+| `FloatingRuleCommands` | The rule edits behind the window rules overlay (Hypr+I), the menu bar's "Focused window" section and the failed-tile prompt. Each acts on the window id it was opened for. Edits the config only; `WindowManager` watches the rule lists and re-applies (see "Float and tile rules"). |
+| `WindowRulesOverlayController` | The Hypr+I card over one window. `WindowRulesOverlayModel` holds its rows and keyboard and click state. |
+| `FailedTilePromptController` | The once-per-app offer after admission recovery floated a new window in place. `FailedTilePromptPolicy` decides. |
+| `ScreenRecordingAccess` | Screen Recording for Keep floating windows in front, as onboarding, Settings and What's New show it: granted, not granted, or granted but waiting on a reopen (a fresh `--check-screen-recording` copy of the binary answers that). Holds the Reopen HyprMac hook `AppDelegate.reopen` sets. |
+| `OwnPanelTracker` | HyprMac's own panels (menu bar panel, rules overlay); hover focus pauses while one is visible. |
 | `MouseTrackingManager` | Focus-follows-mouse, refocus-under-cursor, menu and popup suppression. |
 | `TiledFocusRouter` | Focus for hover, Hypr+Arrow, Hypr keydown and the focus invariant. Puts floaters an old tile covers back on top, then focuses and lifts the target. |
 | `WindowStacking` | Rules over the CG window list: the frontmost app's open popup, pointer hit-test, floaters above or below a tile, the tiles covering each floater, and the rect-strip `subtract` that `FocusBorder` shares. Pure apart from `onScreen()` and `bounds(of:)`, which read the list. `bounds(of:)` returns one window's current frame. |
@@ -188,8 +196,8 @@ live for the entire app lifetime. The process-wide singletons are
 | `FrameSizingAttempt` | Bounded AX writes and complete frame readback through an injected clock and IO surface. |
 | `FrameSizingTransaction` | A candidate attempt, then a rollback to the original frames when it fails, with one retry after an AX timeout when the caller asks. `TiledDragTransaction` uses it. |
 | `AXFrameWriteBatch` | Brackets a window's frame writes: sets the app's AX messaging timeout and turns `AXEnhancedUserInterface` off for the writes, then restores it. |
-| `FocusBorder` | Visual focus indicator. Persistent panels at `.floating` level with occlusion masking. |
-| `FocusBrackets` | Corner brackets shown around the focus target while the Hypr key is held. |
+| `FocusBorder` | Visual focus indicator. Persistent panels at `.floating` level with occlusion masking. Also owns one outline panel per visible floater, drawn in Corners and Window borders modes alike (`FloaterMarkStyle`: outline, or none in None mode). `WindowManager.refreshFloatingBorders` feeds it one floater set and one occlusion pass; `ChromeFrameFollow` moves one outline, the border, the brackets or the red flash between those. Before a floater's Hypr+T tile attempt its outline, the border or brackets on it, the dim and a red flash still up on it (`TileAttemptChrome`) are ordered out with no fade and a `CATransaction.flush()`, because the attempt blocks the main thread and AppKit hands window ordering to the window server only at the transaction's commit. |
+| `FocusBrackets` | Corner brackets shown around the focus target while the Hypr key is held. They take the floating color on a floater (`FocusMarkColor`). `CornerMarkGeometry` builds the corner paths. |
 | `DimmingOverlay` | Dim mask over non-focused tiled windows; one panel per display at `.floating - 1`. A floater's cutout covers only the part of it that is in front. |
 | `CursorManager` | Cursor warp via `CGWarpMouseCursorPosition` + reassociate dance. |
 | `AppLauncherManager` | Launch-or-focus path for the `launchApp` action. |
@@ -197,13 +205,18 @@ live for the entire app lifetime. The process-wide singletons are
 | `KeybindOverlayController` | HUD panel listing every active keybind (`Hypr+K`). |
 | `ScratchpadController` | The scratchpad layer: windows on pseudo-workspace 0, parked until summoned. Separate `members` and `summonedIDs` sets. |
 | `WorkspaceOverviewController` | The overview panel (`Hypr+O`), the workspace-switch HUD and the status HUD. |
-| `ScreenshotPickerWatcher` | Says when macOS's screenshot picker is open, from the `screencaptureui` launch and the picker's overlay in the window list. The dim stays down until it closes. |
+| `ScreenshotPickerWatcher` | Says when macOS's screenshot picker is open, from the `screencaptureui` launch, or a fork of an app that runs `screencapture` itself (CleanShot), and the picker's overlay in the window list. The dim stays down until it closes. |
 | `WindowCornerRadius` | The one global window corner radius for borders and dim cutouts. |
 | `StatusExporter` | Off by default. Writes `state.json` and runs the optional hook (`docs/status-bar.md`). |
 | `WindowAdmissionFilter` | Decides which AX windows discovery keeps (see "Quick Look previews"). |
+| `TabSwitchPairing` | Pairs a window that left with one of the same app that took its frame: a native tab switch. Discovery reports it in `WindowChanges.tabSwitches`, and `TilingEngine.handOverLeaf` hands the leaf over (`docs/tiling-algorithm.md`, "Native tabs"). |
 | `DestroyRecheck` | Bounded re-poll after a destroy notification whose poll saw nothing gone: up to 2 more polls, 0.35 s apart. |
 | `ExternalCommand` | Parses `hyprmac://` links (`docs/external-control.md`). `WindowManager.handleExternalURL` runs them. |
 | `LoginItemController` | Launch at login through `SMAppService.mainApp`. |
+| `SingleInstance` | Lets one copy run per user, release or Debug. A second copy quits in `HyprMacApp.init` (see "Single instance"). |
+| `UpdateController` | Owns the Sparkle updater and is its delegate (see "Updates"). Not in the debug variant. |
+| `UpdateState` | The pending-update notice the menu bar shows, plus `IdleInstallPolicy` and `UpdateWindows`. No Sparkle, so every variant builds it. |
+| `RelaunchHandoffStore` | Owns `relaunch-handoff.json`: where every window was when an update quit HyprMac. Read once at the next launch. |
 | `FrameReadbackPoller` | Runs candidate, adjusted and restoration passes over `FrameSizingAttempt` and classifies the readback into conflicts and min-size evidence. |
 
 Tiled drags use `TiledDragHandler`. `ProbeFrame` is a Debug-only `--probe-frame` diagnostic.
@@ -235,15 +248,38 @@ These types decompose what would otherwise be a monolithic
   are the primary trigger. WindowManager suppresses polling while the mouse
   is down, a tiled release is finishing, or a workspace transition is active.
   The drag finishing flag lasts through the deferred settle and verified
-  transaction rather than expiring after a fixed timeout.
+  transaction rather than expiring after a fixed timeout. A suppressed fire
+  is deferred, not dropped: it asks again every 0.3 s, or at the end of the
+  workspace transition when that comes sooner. A deferral that finds the
+  press flag set with no button physically down twice, 0.25 s apart, clears
+  the stale press (a missed mouse-up) so the poll can run.
+  A window create asks for a *trailing* poll: when a poll is already due
+  sooner, that one still runs and a second runs 0.2 s after the create,
+  since the earlier one can land before AX lists the window. Each poll
+  carries its triggers (`PollTrigger`) for the log lines. New-window work
+  (`create`, `new-window`, `follow-up`, `focus`, `ax-retry`) also gets its own
+  attempt at its deadline: under a finished workspace switch's hold it runs
+  the admit-only pass instead of waiting (see "Suppression timing").
+- **`DiscoveryFollowUp`** watches an app after a window create (or a focus
+  or main-window event that showed an unseen window) until a poll admits a
+  window of that app. A poll that misses asks for another at 0.3, 0.6 and
+  1.2 s. The first retry after a create is blind; later ones need an
+  on-screen layer-0 window of the app that discovery does not know. A
+  focus or main-window event on an already known window polls only when the
+  app has such a window that no poll has walked past yet, so a window
+  discovery rejects costs one poll, not one per focus change.
 - **`AXNotificationService`** owns one `AXObserver` per regular app and
   translates their AX notifications (window created / destroyed /
   miniaturized / deminiaturized, focused-window changed, main-window
-  changed) into `schedule(after:)` calls on `PollingScheduler`. Apps
+  changed) into `schedule(after:)` calls on `PollingScheduler`. Window
+  moved and resized go to `ChromeFrameFollow` with the window's id and
+  never schedule a poll. Apps
   report changes instead of being polled, so the discovery diff runs
   only when something changed. App-level subscriptions attach on
   `attachToRunningApps` / `attach(pid:)`; window-level ones attach lazily
-  via `ensureWindowSubscriptions(for:)` after each discovery pass. Same
+  via `ensureWindowSubscriptions(for:)` after each discovery pass. Each
+  refused registration is retried on its own on later polls, up to five
+  tries, and running out logs at notice. Same
   architecture as yabai / AeroSpace.
 - **`WindowDiscoveryService`** runs the diff between the previous and
   current AX snapshot. Owns the lifecycle/classification cache
@@ -292,6 +328,9 @@ FocusBorder, FocusBrackets, DimmingOverlay (visual layer)
 ```
 
 The menu bar calls `handleAction` directly, and `hyprmac://action` links call `performUserAction`.
+A `togglesplit`, keyboard resize or keyboard swap the engine refuses and
+rolls back gets one red shake from `ActionDispatcher`, on the window that did not fit
+(`docs/tiling-algorithm.md`, "A refused layout key"). Background passes never shake.
 
 Polling / discovery (parallel):
 
@@ -306,6 +345,14 @@ PollingScheduler.timer (10s reconcile net)     ┘        (coalesced)
     → ActionDispatcher.applyChanges
     → TiledDriftMonitor (only when the poll did not retile)
     → WindowPlacement.repairParkedWindows
+    → DiscoveryFollowUp.afterPoll  (re-poll an announced window still missing)
+
+  under a finished workspace switch's hold, for new-window work only:
+  → WindowManager.admitNewWindowsDuringHold
+    → AccessibilityManager.getAllWindows
+    → WindowDiscoveryService.computeAdmissions   (never-known ids only)
+    → ActionDispatcher.applyAdmissions           (assign, retile, focus)
+    → DiscoveryFollowUp.afterPoll
 ```
 
 Per-app AXObserver notifications are the primary discovery trigger; the
@@ -315,20 +362,74 @@ or its frame read failed — is reported on
 `AccessibilityManager.unreadableWindowIDs` while the window server still
 shows it. Discovery holds such a window in every store: not gone, not
 hidden, not returned. The tile pass keeps its leaf and writes no frame to
-it, and the poll that reads it again retiles its key once. The walk sets
+it, and the poll that reads it again retiles its key once. A later walk
+that reads the window ends discovery's hold on it too, without waiting for
+that poll (`AccessibilityManager.readWindowIDs`). A switch does not wait
+for the poll at all, see "Reveal retry" below. When the list answers but
+one of its elements does not (its role read fails with anything but "no
+such attribute", "no value" or "element gone", or its id and frame both
+fail), the walk can't tell which window that element is, so every
+on-screen window of the app it did not read is held the same way (#98).
+A role read that timed out used to count as "not a window", which hid a
+window right after its app recovered. The walk sets
 a 0.25 s messaging timeout on the elements it reads, so a stalled app
 costs a quarter second and is held rather than judged. An app whose
 window list timed out is not asked again until a backoff is up, half a
 second doubling to eight (`StallBackoff`), and only one stalled app is
-asked per walk, so a walk pays at most one timeout however many apps
-are stalled. The walk logs its duration and what it
-skipped at debug (`AX walk:`). A missing
+asked per walk, the one asked longest ago, so a walk pays at most one
+timeout however many apps are stalled and no app starves another. A walk
+also has a 500 ms budget (`WalkPacing`): past it, only apps known to
+answer fast are asked, and the rest are held and go first next walk. The
+walk logs its duration and what it
+skipped at debug (`AX walk:`). `AXWindowMatcher` pairs AX windows with
+CG ids: an id the SPI names is used only when that window is on screen and
+free, and never swapped for another when it is real; only an element whose
+SPI failed falls back to the nearest on-screen window, within 64 points.
+Nothing reports when a skipped app can be asked again or a window that
+was not ready becomes ready, so `WindowDiscoveryService.secondsUntilARetryIsDue`
+tells the poll when to run again: a backoff's end, a budget skip, a few
+quick looks at a new window that was unbound or unreadable, and the
+re-checks of a window floated for a fixed size, which goes back to tiling
+if it turns resizable. A missing
 window its app still lists, neither minimized nor hidden with the app —
-another Space, a native full-screen excursion, a stale snapshot — is held
+another Space, a stale snapshot — is held
 the same way for five seconds (`WindowDiscoveryService.listedHoldSpan`)
 and hidden once it passes; a tile pass in between keeps its
 leaf, so the excursion leaves the layout untouched, and the poll that
-ends the hold is asked for when it runs out. `TilingEngine` owns the
+ends the hold is asked for when it runs out. An app's AX window list holds
+only the current Space's windows, so a missing window AX calls absent is
+also asked of the window server (`WindowSpaces.answers`, SkyLight): one on
+a Space its display does not show is not a close. Behind a native
+full-screen Space it is held for as long as that Space is in front; on
+another desktop Space it gets the five-second hold and is then hidden with
+its slot reserved. Either way it comes back as the same window: no
+reopen, no drift, its slot and hand choice kept. The full-screen window
+itself has a gap of its own: leaving full screen, its app lists none of its
+windows for up to a few seconds while the window is on no hidden Space, so
+AX reads it as closed. Discovery remembers which known windows the last
+poll found on a shown full-screen Space
+(`WindowSpaces.onShownFullScreenSpace`, one window-server question per poll
+unless such a Space is shown), and one of those that goes missing gets the
+five-second hold whatever AX says. It comes back with no reopen, so the
+window rules do not run again and its slot and floating choice stay. One
+still missing after the hold is a close as before. A reserved hidden window
+still asked about carries one `ReservationCheck`: `unverified` (AX could not
+answer when it went) or `offSpace` (the window server had it on another
+Space). `ReservationCheck.step` is the only transition: seen on another
+Space it stays `offSpace`, a failed Space question keeps an `offSpace`
+window, and otherwise AX decides, so once the window server has the window
+on no hidden Space and AX does not list it, it is a close and the slot
+goes. A window on screen that the walk could not read is not judged that
+cycle. What the window server said is sticky: a missing window it once had
+on another Space keeps that standing (and its hold) through a failed or
+missing answer, and a reservation takes an off-Space answer even while the
+walk backs off its app. Only an answer placing the window elsewhere, its
+return, or the existing timeouts end it. A
+window on no Space (ordered out, destroyed) is judged by AX as before, and
+so is one the window server did not answer for: a failed query never reads
+as more closed than AX alone did before Spaces were asked. An expired
+five-second hold keeps its start time, so the mass-gone guard's skipped
+polls do not restart it. `TilingEngine` owns the
 hold: `heldWindowIDsSource` names the windows the walk could not hand
 over, every pass asks it and holds the members its list does not carry,
 so a retile, a move onto the workspace, a scratchpad show, the recovery's
@@ -343,6 +444,45 @@ switched out, `computeChanges` treats a missing window as no evidence and
 skips the cycle, and `pollWindowChanges` stops there;
 `WindowManager.systemInterruption` opens and closes that span.
 
+### Reveal retry
+
+A switch reveals the incoming workspace from the walk it took first. An
+app busy at that moment (a browser handling "back to tab" from picture in
+picture, Messages activating from a Dock click) fails that walk, and its
+windows stay in the hide corner: a floater has no handle to restore, and a
+tile is held by the switch's tile pass. The poll that would repair them
+waits out the 1.5 s transition hold and the app's stall backoff, which
+left a tile parked for up to eight seconds.
+
+`WorkspaceOrchestrator.retryReveal` asks just those apps again, every
+100 ms for 15 tries, with a 50 ms timeout
+(`AccessibilityManager.revealRetryWindows`). A tile joins when the engine
+holds it on the incoming workspace (`TilingEngine.heldMembers`) and the
+switch's walk could not read it, so a tile held as off on another Space
+does not. When the app answers, its stall backoff ends
+(`noteWindowListAnswered`). A floater gets its saved frame back. A tile
+gets its frame from the engine: the retry walks again, and if the walk
+reads the tile, releases the engine's hold record and retiles the visible
+workspaces from that walk. The retry runs no drift detection and no park
+repair, since frames read inside the transition hold are not settled. A
+window moved, closed, hidden again or on a workspace another switch hid
+leaves the retry, and a ghost never joins it. The switch asks for a repair
+poll when it starts a retry (`onRevealMissed`), and again when the retry
+gives up. `isSwitchSettled` stays false while a retry is pending. The
+switch's focus pick is unchanged: a held tile does not take focus when it
+comes back.
+
+The switch focuses, in order: the window the caller asked for
+(`preferredWindowID`), the floater that had focus when that workspace was
+last left (`departedFocusedFloater`), the maximized tile, the first tile, then
+any window. The floater comes back in front, the way the user left it. A tile
+focused when the workspace was left clears that entry, so the floaters tuck
+behind it as usual. A floater whose reveal kept its saved frame (its app could
+not say whether it is in full screen) is still parked, so the switch skips it
+and takes the usual pick. `stop()` puts such a floater back on its saved frame
+(`WorkspaceManager.pendingRevealFloaters`), the same as a window on a hidden
+workspace.
+
 ## Ownership rules
 
 - **`WindowStateCache`** is the only owner of window-keyed
@@ -356,7 +496,10 @@ skips the cycle, and `pollWindowChanges` stops there;
   tokens (e.g. `PollingScheduler.pendingPoll`) deliberately do not
   live here.
 - **`TilingEngine`** owns the BSP trees. Nothing else mutates
-  `tree.root`.
+  `tree.root`. Outside state reaches it through closures `WindowManager`
+  wires: `heldWindowIDsSource` (the hold), `pendingRecoverySource` (the
+  recovery's pending set) and `splitTargetSource` (the focus record, the
+  tile a new window splits).
 - **`WorkspaceManager`** owns the workspace↔screen mapping. Nothing
   else writes `monitorWorkspace`. Homes are not stored: they are computed
   through `WorkspaceHomeResolver`.
@@ -365,6 +508,89 @@ skips the cycle, and `pollWindowChanges` stops there;
 - **`LayoutSnapshotStore`** owns `layout-snapshots.json`. It never
   sees a tree — `LayoutRestorer.capture` asks `TilingEngine.layoutTree`
   to serialise one and `WindowManager` hands the result across.
+
+## Updates
+
+Sparkle does the checking, downloading and installing. `UpdateController`
+(`App/UpdateController.swift`) adds four things a menu bar window manager
+needs. `Info.plist` turns automatic checks and automatic installs on for
+a new install; a choice already stored in the user's defaults wins.
+
+- **The updater's windows float.** Sparkle opens its windows at the
+  normal level, and a scheduled check opens them without making HyprMac
+  active. Among tiles that put the window behind the focused tile, and
+  every later raise buried it further. `UpdateWindows` lifts each one to
+  `Constants.interfaceWindowLevel`, the level Settings and the overlays
+  use, and orders it front. That level is above every tile and floater
+  and outside the two layers discovery reads.
+- **Discovery never walks HyprMac itself**
+  (`AccessibilityManager.isWalked`). With Show in Dock on HyprMac is a
+  regular app, and a normal-level updater window would otherwise be
+  tiled like any other.
+- **A scheduled find is a notice, not a window.** HyprMac implements
+  Sparkle's gentle reminders: `UpdateState.shared.notice` becomes
+  `.available`, the menu bar item shows `MenuBarUpdateDot` (a bullet;
+  a menu bar label takes one image and one line of text, nothing
+  else), and the menu's update row opens the window. Sparkle still shows the window
+  itself right after launch.
+- **A downloaded update installs while the Mac is idle.** Sparkle
+  normally waits for a quit, and a window manager is rarely quit.
+  `updater(_:willInstallUpdateOnQuit:immediateInstallationBlock:)` keeps
+  Sparkle's install block and sets the notice to `.ready`. A 30-second
+  timer asks `IdleInstallPolicy`, and the menu row calls the same block.
+  Quitting still installs, as before.
+- **The Settings sidebar mirrors the menu's update row.** At the
+  bottom of the sidebar, `SidebarUpdateRow` shows "Check for Updates", or "Show Update" /
+  "Restart to Update" while a notice is set, and calls `activate()` like
+  the menu row. The version (and build) is under the logo. A check is
+  disabled while Sparkle's `canCheckForUpdates` is false. That is a
+  background download, and also the whole time Sparkle holds a
+  downloaded update, so the row says "Checking…" only with no notice. A
+  `.ready` install stays enabled. `UpdatePresentation` holds the text.
+  This is how someone with the menu bar item hidden and no Dock icon
+  checks or installs. Settings → General → Updates keeps only the two
+  switches. Nix installs show neither.
+
+`IdleInstallPolicy` installs after five minutes with no keyboard or
+pointer input, and only when the screen is unlocked, the display is
+awake and no native fullscreen window is in front. Display-sleep
+assertions are not read: a keep-awake tool holds one all day and must
+not hold updates back. The
+wait is under macOS's default ten-minute display sleep on purpose: a
+launch behind a lock or a sleeping display gets a partial window list
+from AX and would lay out only what it saw.
+
+### Relaunch handoff
+
+A normal launch spreads the open windows across workspaces from scratch.
+After an update the user should find the desk as it was, so every
+Sparkle relaunch (`updaterWillRelaunchApplication`) first calls
+`WindowManager.saveRelaunchHandoff`. It writes `relaunch-handoff.json`:
+each monitor's visible workspace, the focused window, every regular
+workspace's tree, every floater with its workspace and frame, and the
+scratchpad's members. Windows are saved by window id and owning pid.
+The other apps keep running across HyprMac's relaunch, so the ids stay
+valid, and they are exact where a layout snapshot's bundle id and title
+are a best guess.
+
+The next `start()` takes the file after its launch tile, whatever
+`restoreLayoutOnLaunch` says, and deletes it. It is used only when it is
+under ten minutes old and names the current display key. The restore
+switches each monitor to its saved workspace, puts scratchpad members
+back through `ScratchpadController.adoptPinned`, takes the floaters out
+of the trees the launch tile put them in and moves them through
+`WorkspaceOrchestrator.moveWindows`, then runs `LayoutRestorer` with
+id-based refs for the tiled windows. A scratchpad member comes back by
+the tile-by-default rule, not with its old slot.
+
+The updater starts in `HyprMacApp.init`, right after the single-instance
+guard: `UpdateController.shared` is first touched there, never as a
+property default. Sparkle starts the new version only once the old
+process is gone, so the relaunch takes the lock without waiting.
+
+Quitting still brings hidden workspaces' windows on screen first
+(`restoreAllWindows`), so a relaunch that never comes back strands
+nothing. The cost is a visible shuffle of a second or two at relaunch.
 
 ## Layout persistence
 
@@ -465,6 +691,39 @@ while HyprMac is quit clears every snapshot.
 | `workspaceTransition` | 3 or 6 s | A display timer that waits again: the stability window plus 1 s |
 | `workspaceTransition` | 6 s | A change within 20 s of a wake: `DisplaySettle.wakeSettleWindow` plus 1 s |
 
+`workspaceTransition` holds every discovery poll: a poll mid-transition
+reads windows at frames the switch or macOS has not settled yet, and screen
+drift would move them to the wrong workspace. A poll deferred by it runs
+10 ms after it ends, not on the next 0.3 s step.
+
+A workspace switch's own hold lets brand-new windows in early. The switch
+tags its suppression `source: .workspaceSwitch`; every other caller is
+`.other`, and `SuppressionRegistry.isHeldOnlyByWorkspaceSwitch` is true
+only while no `.other` hold is live. `SwitchHoldAdmission.allows` then also
+needs `WorkspaceOrchestrator.isSwitchSettled` (no `switchWorkspace` call
+under way, so its walk, retile and focus steps are done, and no reveal
+retry still pending), no held button or finishing drag, no pending
+display change and no session interruption. While all of that holds, a
+new-window request runs `admitNewWindowsDuringHold` at its deadline instead
+of waiting:
+
+- `WindowDiscoveryService.computeAdmissions` takes only ids that are not
+  known, not hidden (ghosts, minimized, Cmd-H'd), not unreadable and not
+  on any workspace. Known windows the switch parked or revealed, gone and
+  returning windows, drift and fixed-size re-checks are not looked at.
+- The pass is skipped when a tiled member of a visible workspace is missing
+  from the walk and not held: the retile would drop it from its tree, and
+  whether it closed is the full poll's call.
+- `ActionDispatcher.applyAdmissions` assigns the newcomer with the normal
+  rules (the workspace now on its screen, or its window rule) and retiles
+  the visible workspaces with the walk's known windows only, through the
+  normal verified pass.
+- The deferred poll still runs in full once the hold ends.
+
+Moves, the scratchpad, display settle and wake keep holding new windows
+until their hold ends. So does a move that follows its window, since the
+move's own hold is `.other`.
+
 ## Threading
 
 All window management runs on the main thread. `DebugLogFile` and
@@ -474,7 +733,9 @@ is an *active* tap — macOS holds all system keyboard input until the
 hosting run loop services the callback — so it must never share a run
 loop with the synchronous AX work on main. The callback is O(1) chord
 matching (mutable state guarded by a lock) and dispatches every action
-to the main queue. Mouse monitors and `NSWorkspace` notifications
+to the main queue. `PhysicalKeyMonitor`'s IOHIDManager is scheduled on
+the same run loop, so a busy main thread can't delay a Caps Lock release
+either. Mouse monitors and `NSWorkspace` notifications
 still fire on the main run loop. `FocusBorder`, `FocusBrackets`,
 `DimmingOverlay`, `KeybindOverlayController`, `TiledDropPreviewPanel`,
 `CursorManager`, `MouseTrackingManager` and `AXNotificationService` call
@@ -514,24 +775,51 @@ monitors share the rightmost edge, the lowest one holds the corner: a
 monitor below it would catch the extension, and macOS would pull the
 window onto it under its menu bar, shrunk to its height.
 
+A switch to a hidden workspace (`WorkspaceOrchestrator.switchWorkspace`)
+restores the incoming floaters and retiles first, then parks the outgoing
+windows, then focuses. A park is one position write that lands at once.
+The reveal moves, resizes and verifies each window in turn. Parked first,
+the screen showed only the wallpaper for the whole reveal (#101). Now the
+outgoing windows stay up until the incoming ones are placed. A switch to a
+workspace with nothing to show (empty, or only hidden windows) parks first,
+since there is nothing to wait for. The switch takes the outgoing windows'
+handles before the retile: the walk's, or the window cache's for a window
+whose app missed the walk. The retile rebuilds that cache with visible
+windows only. A floater left on screen would be parked later by the park
+repair, which saves no frame, so it never came back. After the park the window-list cache is
+dropped (`windowsParked`): a list read during the retile still has the
+outgoing windows on screen, and hover would hit them.
+
 Every workspace is **statically anchored** to a home screen:
 `enabledScreens[(N - 1) % enabledScreens.count]`, left to right.
 Two screens on one x, a stacked desk, keep the order `NSScreen.screens`
 lists them in, which puts the primary display first, so a stacked desk
 keeps the homes it had. Retile All fills the screens in the same order.
 
-The user can put workspaces on monitors by name (`workspaceMonitors` in
-`monitor-config.json`, Settings → Layout → Workspaces). One pure function,
+The user can put workspaces on monitors by name (Settings → Monitors →
+Workspaces on this display). The mapping is saved per set of connected displays
+(`workspaceMonitorsPerDisplaySet` in `monitor-config.json`), so a laptop
+keeps one mapping docked and another on the road. A set is every connected
+display by name, disabled ones too, in any order; two displays of one model
+count twice, and resolution is not part of it. A set with no entry uses
+`workspaceMonitors`, the hand-written fallback that Settings no longer
+writes. A Settings edit changes only the connected set's entry. The first
+edit on a set seeds its entry from the mapping in force for its monitors,
+so every other home stays put (`WorkspaceHomeResolver.editing`). One pure function,
 `WorkspaceHomeResolver.resolve`, decides every home from the enabled
-screens and that mapping, and `WorkspaceManager.homeScreenForWorkspace` and
+screens and the mapping in force (`WorkspaceManager.mappingInForce`, read
+from the live screens on every call, so a plug or unplug needs no extra
+step), and `WorkspaceManager.homeScreenForWorkspace` and
 `workspacesAnchoredTo` are its only callers; every other consumer (the dedicated workspace move,
 cycling, `initializeMonitors`, the overview, the menu bar, the switch HUD,
 moves, window rules, layout restore, Retile All) goes through those two. A
 workspace mapped to a connected, enabled monitor lives there. Every other
 one, unmapped or mapped to a monitor that is missing or disabled, keeps its
 formula home, so every workspace always has a home and an empty mapping is
-the formula exactly. A number under two monitors goes to the name that
-sorts first. Numbers outside 1–10 are ignored. Two displays that share a
+the formula exactly. A number under two monitors goes to the one that is
+connected and enabled; under two of those, to the name that sorts first.
+A Settings toggle takes a number off the other connected monitors only.
+Numbers outside 1–10 are ignored. Two displays that share a
 name take the mapping on the leftmost of them. If the mapping would leave an
 enabled monitor with no workspace, it is ignored for that layout and the
 formula decides everything; Settings says so in one line. A mapping change
@@ -607,8 +895,8 @@ first three failures in a row only; after that the ordinary poll retries.
 
 Workspace assignments and the floating set are preserved across a display
 change. Full redistribution (`distributeWindowsAcrossWorkspaces`) runs on
-every `start()`, which includes resuming from pause, on a Max Splits change,
-and on "Retile All". Discovery polling is
+the first `start()` of the process, on a Max Splits change, and on "Retile
+All". Discovery polling is
 suppressed through the settle window so drift detection cannot
 reassign windows from their OS-shuffled mid-transition positions.
 
@@ -626,6 +914,17 @@ switch's `toHide` / into its `toShow` set before the park pass. The
 retile that follows inserts the tile into the target tree.
 `WindowManager.reconcileStickyWindows` runs the same carry in bulk for
 startup, Retile All, rule / opt-in edits, and display reconciles.
+
+Resuming from pause keeps the desk too. `stop()` puts every window of a
+hidden workspace on screen (a floater at its saved frame) and leaves
+assignments, floating and hand choices, the scratchpad and the trees in
+place. `reconcileAfterResume` re-parks those windows on their workspaces
+and migrates trees if the displays changed while paused. Then one ordinary
+reconcile poll diffs the walk against the desk as it was at the pause: a
+window opened meanwhile is admitted on its screen's active workspace, a
+closed one is dropped, and one behind a native full-screen Space is held on
+its own workspace until the Space leaves. That poll always retiles the
+visible workspaces. The launch restore does not run on a resume.
 
 See `docs/desktop-switching-notes.md` for the deeper implementation
 notes on workspace switching.
@@ -714,6 +1013,33 @@ An admitted panel is always a floater (`FloatingAdmissionPolicy` reason
 macOS 27 behaviour is unconfirmed. `docs/debugging.md` lists the log lines
 that show what the panel reports there.
 
+## Float and tile rules
+
+`FloatingRuleBook` (`Models/FloatingRule.swift`) reads `excludedBundleIDs`
+(Never tile, the app float) and `floatingRules` (app tile and window rules)
+together and answers one window: float, tile or nothing. A window rule beats
+the app's rule, which beats the automatic logic. `FloatingAdmissionPolicy`
+turns that answer into a float reason, and a tile answer never tiles a window
+whose AX size can't be set. Every place that used to ask about Never tile asks
+the book: discovery's admission and late-title re-check, startup and Retile
+All (`autoFloatReason`), moves to a workspace, and the scratchpad
+(`floatRule(for:)` and `isNeverTile`). Above the book sits the user's hand
+choice (`FloatingWindowController.manualChoices`): Hypr+T, the scratchpad
+toggle and the dedicated workspace move record it, no
+rule refuses them, and rules skip that window until it closes. A window back
+after a verified close with the same id (Mail, Teams) is a new life:
+discovery asks the book again (`reapplyRules(toReopened:)`) and the
+dispatcher forgets the old choice.
+
+`FloatingRuleSync` routes changes. An edit on this Mac (Settings, the menu,
+an action) reaches `FloatingWindowController.rulesChanged`, which measures from
+the rules last applied and moves only the open windows whose answer changed,
+in one retile, after a display transition settles and after ending any
+maximize they are in. A reload (iCloud, Nix, a hand edit) or a reset only
+moves that baseline, so nothing open moves. Windows that leave a tree for a float
+come back to their pre-tile frame when it is on their screen. The full rules
+are in `docs/keybinds-and-actions.md`, "Float and tile rules".
+
 ## Coordinate systems
 
 CG (CoreGraphics) uses a top-left origin; NS (AppKit) uses
@@ -751,19 +1077,34 @@ Config safety, all in `ConfigStore`:
 | Any save over a file that exists but won't open | Skip the save and log a `.warning`, so nothing replaces bytes HyprMac could not copy. iCloud setup and repair stop the same way |
 | Any save over a file that doesn't decode | Copy it to `<name>.unreadable` first, for `config.json` and `monitor-config.json`. If the copy fails, the save is skipped |
 | Any save | Atomic, written to the real file behind a symlink so the iCloud link survives. A failure is logged with its error code and the old file stays |
+| Any save to a file or folder HyprMac can't write | Skipped. `access(W_OK)` on the resolved file and its folder, so a 0444 file in a writable folder isn't renamed over. Settings shows a read-only notice |
+| Something that isn't a regular file at the path (a pipe) | Unreadable, checked with one `stat` before the read, so launch can't block on it |
+| A file iCloud hasn't downloaded (`SF_DATALESS`) | Not read on the main thread. It counts as unreadable, so a link to it holds saves. A background read brings it down, and owners reload when it lands |
+| A link or linked folder another tool made (Nix, Stow, chezmoi) | Saves go through it if it's writable. The iCloud switch never replaces or moves it, and turns back off, at launch or when the watcher sees the path change |
 | Launch finds a link it can't read | Hold `config.json` saves so defaults never reach other Macs. A good file arriving ends the hold, and so does turning sync off or on. `monitor-config.json` still saves. A file lost while running isn't held, because memory holds real settings |
 | Launch finds a regular file where the iCloud link belongs | Copy it to `config.json.replaced` if it differs, link, then reload before anything can save |
-| Enable sync over an existing iCloud file | Last Mac wins. The iCloud file is copied to `config.json.replaced` first, and the local file goes only after iCloud holds its data |
-| Reset all settings | One update. The button has no confirmation, so both files are copied to `<name>.replaced` first |
+| Enable sync over a readable iCloud file | When the two differ, Settings asks which to keep. iCloud's: the launch-repair path, so the local file goes to `config.json.replaced`, the path links to iCloud, and the shared settings load. This Mac's: the upload path below. Launch repair never asks; iCloud wins |
+| Enable sync that sets nothing up (an iCloud copy not downloaded, a write that fails) | The switch and its preference go back off |
+| Enable sync over an iCloud file that doesn't decode, or choosing this Mac's settings | The local file goes up. The bad iCloud file is copied to `config.json.replaced` first, and the local file goes only after iCloud holds its data |
+| Toggle sync on a private file | The mode carries across, so a 0600 file stays 0600 in iCloud and back |
+| Reset all settings | One update, after a confirmation in Settings → Advanced. Both files are copied to `<name>.replaced` first. When a file is there and no copy can be kept, nothing resets and the log says why. Double tap goes on, as on a new install |
+| Keys → Reset keybinds | Asks first, then replaces every keybind, launchers and commands too, and turns double tap on. `config.json` is copied to `config.json.replaced` first; nothing is copied when both are already the defaults. No copy, no reset, as above |
+| A section's reset (General, Tiling, Workspaces, Monitors, Mouse, Appearance) | Asks first. `UserConfig.resetToDefaults(_:)` (Appearance: `resetAppearanceToDefaults`) resets only that section's keys, after copying both files like Reset all. Per-Mac preferences (Dock, menu bar, login item, iCloud, updates, logging) are never reset |
 
-Copies live beside the local path and never sync. An older copy is never
+Copies live beside the local path and never sync. Each takes the mode of the
+file it copies, so a 0600 file gives a 0600 copy. An older copy is never
 overwritten: new bytes get `.2`, `.3` and so on, and the same bytes aren't
 copied twice. Nothing reads or prunes them. They are there for a person.
 
-A save closes the watcher, renames, and reopens on the new file, so there is no
-re-arm gap. It then reports the change once, because the reload that follows a
-save is existing behavior: it re-merges default keybinds and pins the bracket
-length. `startFileWatcher` keeps retrying when the file isn't there yet.
+The watcher covers both files. Off the main queue it checks every 2 s which
+entry, folder and file each path reaches (`FileMark`: device, inode, size,
+mtime, ctime), and holds the reached file open for events so an edit in place
+shows at once. Main compares each mark with the one taken at the last read or
+save, so only outside changes reload, and a change made while stopped shows at
+the next start. A re-pointed Home Manager link, a swapped folder and a file
+that appears late all show up this way. A save of `config.json` still reports
+once, because the reload that follows a save is existing behavior: it re-merges
+default keybinds and pins the bracket length.
 
 Known limits: on macOS 13, an evicted iCloud file is a `.config.json.icloud`
 placeholder that nothing here asks to download, so that link stays held and
@@ -802,9 +1143,9 @@ The rules are the pure `KeyMappingMerge`, pinned by `KeyRemapperTests`:
 - Install adds the entry once. Every other entry keeps its place.
   Repeated launches never add a second copy, and a list that already
   matches is not written.
-- Remove (at quit, when the Hypr key changes away from Caps Lock, and
-  at launch when it is not Caps Lock) takes out only that entry. It never
-  writes `[]` over other entries.
+- Remove (at quit, on pause, when the Hypr key changes away from Caps
+  Lock, and at launch when it is not Caps Lock or HyprMac starts paused)
+  takes out only that entry. It never writes `[]` over other entries.
 - A user entry whose source is Caps Lock (Caps Lock → Escape, say)
   cannot coexist with ours. While Caps Lock is the Hypr key, ours takes
   its place in the list, and the user's entry is held in the
@@ -826,21 +1167,236 @@ format. A missing property (nothing set since boot) reads as an empty
 list. If that read ever came back empty while our entry was set, remove
 would write nothing and leave F18 in place.
 
+The entry is in the list only while Caps Lock is the Hypr key and HyprMac
+is active (`KeyRemapper.wantsRemap`). Pausing, from the menu bar, Settings,
+Hypr+P, a `hyprmac://action/toggleTiling` link or a config file change,
+removes it, so Caps Lock is a plain Caps Lock while paused (#94) and a held
+user mapping such as Caps Lock → Escape is back in place. Resuming installs
+it again. All of these go through `ConfigUpdateCoordinator.onEnabled`.
+
+Right after an install is written, `KeyRemapper.turnCapsLockOff` turns the
+Caps Lock state off if it is on (`IOHIDSetModifierLockState`). The key has
+just stopped being Caps Lock, so a lock left on while paused or before
+launch could not be turned off otherwise. An install that writes nothing
+leaves the lock alone.
+
+While HyprMac is active the only way to Caps Lock is the optional double
+tap of the Hypr key (`doubleTapHyprTogglesCapsLock`, on for new installs, off for configs saved
+before it existed; see
+"Hypr key" in `keybinds-and-actions.md`).
+
+While paused the event tap also stops swallowing the Hypr key.
+`HyprKey.keepsShortcutsWhilePaused` splits the choices:
+
+- Caps Lock, Tab, backtick and backslash are not Hypr at all while paused.
+  They type or toggle again, and Hypr+P, Hypr+K and Hypr+O do not run.
+  Resume from the menu bar, Settings or a link.
+- F13 to F20 and the modifier keys pass through to macOS and are still
+  watched, so Hypr+P, Hypr+K and Hypr+O keep working.
+
+Exit paths:
+
+| Exit | Remap |
+|---|---|
+| Quit (menu, Sparkle relaunch, logout) | Removed in `applicationWillTerminate` |
+| SIGTERM (`kill`, launchd, the deploy recipe) | `AppDelegate.quitCleanlyOnSIGTERM` turns it into a normal quit, so it is removed and hidden windows come back on screen. A hung main thread no longer dies on SIGTERM |
+| SIGKILL, a crash | Left in place. The next launch removes it if Caps Lock is no longer the Hypr key or HyprMac starts paused, and the next quit or pause removes it otherwise. A restart of the Mac clears the whole list. By hand: quit HyprMac, then `hidutil property --set '{"UserKeyMapping":[]}'` (this clears every mapping in the list) |
+
 The Debug and Release apps have separate defaults domains, so each holds
 its own displaced entry. Running one after the other while an entry is
 held can put back a mapping the user no longer has. Quit one variant
 before starting the other.
 
-Mappings set per keyboard with `hidutil --matching` are not in this list,
-and HyprMac does not read or change them.
+### Each keyboard's copy (#103)
+
+The list is not what a key reads. Each keyboard service holds its own
+copy, and only the copy changes what the key does. A system-wide write
+copies the list into every keyboard present. A keyboard the event system
+makes later (a plug-in, a Bluetooth reconnect, a keyboard rebuilt on wake)
+gets no copy, so its value reads `(null)` and Caps Lock on it is still
+Caps Lock, while the list still says Caps Lock → F18.
+
+`KeyRemapper.reassertHyprKey` checks each keyboard when the list already
+has our entry (`IOHIDEventSystemClientCopyServices`, keyboards only). A
+keyboard with no copy gets the current list through
+`IOHIDServiceClientSetProperty` on that keyboard alone, then reads it back.
+The system list and every other keyboard stay as they are. A keyboard with
+any list of its own, even an empty one or one without our entry, was set
+by someone (`hidutil --matching`, another tool), so it is left alone. It
+runs on the wake, unlock and session-active notifications, and one and
+four seconds after keyboards stop arriving (`KeyboardArrivalWatcher`, a
+registry notification on `IOHIDEventService` with keyboard usage, started
+and stopped with `WindowManager`). The second look catches a keyboard the
+event system lists late, or one that refused the list the first time; a
+burst of arrivals replaces the checks still waiting. Starting the watcher
+runs one check too: a keyboard plugged in between the launch write and the
+registration is no arrival. It also gets the same one- and four-second looks,
+for a keyboard already there that the event system lists late. Pinned by the #103 tests in
+`KeyRemapperTests`.
+
+A service client works only while the event system client that listed it
+is alive. A call on one after its client is released aborts the process
+(`os_unfair_lock` unowned abort inside `IOHIDServiceClientCopyProperty`),
+so `withKeyboardServices` holds the client for the whole read or write.
+`testLiveKeyboardReadOutlivesItsClient` is the one live read in the tests.
+
+Per-keyboard mappings set with `hidutil --matching` are not in the list,
+and each system-wide write replaces them: on macOS 15.8 a write, even of
+an identical list, put the list over a keyboard's own mapping. So
+`KeyRemapper.update` reads every keyboard before a write. A keyboard whose
+copy differs from the list gets its own mapping back right after the
+write, exactly as it was, so install, remove and the wake check change
+only HyprMac's entry. A keyboard with no copy isn't one of them; the write
+gives it the list. An own mapping HyprMac can't parse is replaced, and
+that logs at `.error`.
+
+A put-back is confirmed by reading it back. One the keyboard refuses stays
+owed in `PendingOwnMappings`. Every later check (the 4 s arrival check,
+wake, unlock, session active, paused or not) and every later write try it
+again. Only reading it back, or the keyboard going away (its own mapping
+goes with its service), clears it. The store lives in memory: a put-back
+still owed when HyprMac quits is lost.
+
+Checked on the hub (macOS 15.8, 2026-11-23): an unentitled process can set
+and read back one keyboard's copy, and the set leaves the other keyboard
+and the list untouched. A null value is refused, so the `(null)` state
+can't be made by hand; it needs a new keyboard service. Apple's TN2450
+says mappings go away when a keyboard service is removed; the issue's
+evidence shows a new service on wake with `(null)` beside older ones that
+kept the copy.
+
+## Physical Caps Lock read
+
+With Caps Lock as the Hypr key, letting go of Control while Caps Lock is
+still held makes macOS send an F18 keyUp in the same millisecond (#81). It
+looks exactly like a real release: same event source fields, and the HID
+system state also says F18 is up. No second keyUp comes on the real
+release. The event tap can't tell them apart, so Hypr used to end early and
+the next arrow went through as a plain arrow.
+
+`PhysicalKeyMonitor` reads the key itself. It opens every keyboard through
+`IOHIDManager` without seizing it, with input values matched to Caps Lock
+only (page 7, usage 0x39), so no other key reaches HyprMac. The pure
+`PhysicalKeyHoldState` tracks which keyboards hold it: held on two, one up,
+still held; the holding keyboard unplugged counts as released.
+`HotkeyManager` takes the reader through `PhysicalCapsLockReading`, so tests
+drive it with a fake.
+
+- An F18 keyUp while Caps Lock is physically held is ignored. The physical
+  up then ends Hypr. On a normal press the physical up lands 1–5 ms before
+  the F18 keyUp, so presses end on time.
+- The monitor runs only while Caps Lock is the Hypr key, the tap is
+  running, and `IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)` says
+  granted. `refreshPhysicalKeyMonitor` decides, on start, on a Hypr key
+  change and on each 5 s health-check tick. Anything else means no
+  keyboard is opened and the tap behaves as before.
+- Reading a keyboard needs ListenEvent access, the one System Settings
+  lists as Input Monitoring. macOS grants it to an app that has
+  Accessibility, so HyprMac never asks for it and shows no UI for it.
+  Confirmed on macOS 27.2.1 with the Debug app: after
+  `tccutil reset ListenEvent`, with no Input Monitoring entry at all, the
+  check said granted and `IOHIDManagerOpen` succeeded. Accessibility off
+  made the check say denied; back on, granted again and the monitor
+  started. HyprMac never calls `IOHIDRequestAccess`.
+- If the open fails, it logs once per error code and the tap keeps the
+  old behavior. The health check retries quietly.
+- Missed ups can't leave Hypr stuck for long: a tap interruption, sleep,
+  wake, lock or unlock resets the held state; a keyboard removal releases
+  its hold; revoked access (Accessibility turned off) stops the monitor
+  and ends a press whose F18 release was ignored. If an up is missed
+  anyway, the next Caps Lock press ends it.
+
+## Single instance
+
+Two copies of HyprMac must never run together. Each has its own event tap
+and tiling engine, so they move the same windows against each other, and
+the first to quit takes the Hypr key remap away from the other. That holds
+for the release beside the Debug app too: they are the same window manager
+under two bundle ids.
+
+macOS does not prevent it. LaunchServices folds a second launch into the
+running app only when the launch goes through it and names the same bundle
+path. Then the running app gets a reopen, which shows Settings. These all
+start a second process instead:
+
+- a launchd agent that runs `Contents/MacOS/HyprMac` directly, as the Home
+  Manager module's does (`docs/nix.md`), while a login item or a hand
+  launch has already started the app
+- a copy at another path with the same bundle id
+- the Debug app (`com.zachgray.HyprMac.debug`) beside the release
+- `open -n`, or the binary run from a shell
+
+`LSMultipleInstancesProhibited` does not stop a directly run binary, so
+`Info.plist` does not set it.
+
+`SingleInstance.claimOrExit()` is the first thing `HyprMacApp.init` does,
+before Sparkle, the menu bar item or `AppDelegate` exist. It takes an
+exclusive, non-blocking `flock` on
+`~/Library/Application Support/HyprMac/instance.lock` and keeps the
+descriptor open for the life of the process. Every build uses that one
+file. Both apps are unsandboxed, so both resolve the same folder.
+
+The holder writes `<bundle id> <pid>` into the file. The text is only a
+label; the lock is the `flock`. A copy that can't get the lock reads the
+label, logs one `.notice` under `lifecycle` and calls `exit(0)`:
+
+```
+HyprMac is already running (com.zachgray.HyprMac, pid 4321); this copy (com.zachgray.HyprMac.debug) is quitting
+```
+
+Nothing is shown, and the running copy is not told. A Debug build also
+writes the line to the file log.
+
+| Case | What happens |
+|---|---|
+| Two copies start at the same moment (a login item and a launchd agent at login) | The kernel gives the lock to one. No start times or pids are compared |
+| The old copy is still quitting (a quit followed at once by a reopen) | The new copy retries every 0.1 s for up to 3 s (`quitGrace`), then takes over. Sparkle starts the new version only after the old process is gone, so an update does not normally wait at all |
+| The holder crashed or was killed | The kernel freed the lock with the process. There is no stale lock and nothing to clean up |
+| A launchd agent started the second copy | Exit code 0 is a successful exit, so `KeepAlive = { SuccessfulExit = false; }` does not start it again |
+| The Debug app beside the release | They share the lock, so whichever started first runs and the other quits. To switch, quit the running copy first (`docs/laptop-debug-deployment.md`) |
+| Both are login items | The kernel picks one at login. Keep "Launch at login" on in one of them only |
+| An XCTest host (any `XCTest…` environment variable) | Not guarded and no lock taken, so hosted tests run while any HyprMac is open, and a HyprMac can start while they run. The isolated harness never runs `HyprMacApp.init` |
+| `--check-accessibility`, `--request-accessibility`, `--check-input-monitoring` (Debug app), `--preview-overlays`, `--probe-frame` (`DEBUG` builds) | Not guarded and no lock taken. They answer and quit without starting the window manager, and are meant to run beside it. A new one-shot flag must be added to `SingleInstance.isOneShotDiagnostic` |
+| The lock file can't be opened or locked (a read-only folder, a file system without `flock`) | The copy runs unguarded and logs a `.notice`. A broken lock must never keep HyprMac from starting |
+| A command HyprMac starts (`runCommand`, the status hook, `hidutil`) | The descriptor is opened `O_CLOEXEC`, so a child can't inherit the lock and hold it after HyprMac quits |
+
+The lock is per user, since the folder is in the home directory. Two users
+on one Mac each run their own copy.
 
 ## Permissions
 
 - **Accessibility** (System Settings → Privacy → Accessibility) —
   required for AX queries and CGEventTap.
   `AppDelegate.applicationDidFinishLaunching` checks it. Without it, the
-  non-modal permissions gate (`App/PermissionsGate.swift`) opens and polls
-  once a second, and a grant starts HyprMac with no relaunch.
+  stage opens at its Access step (`Welcome/AccessStep.swift`, see "First
+  launch, updates and the tutorial") and AppDelegate polls once a second;
+  a grant starts HyprMac with no relaunch.
+  Grant, on the Access step or in Settings → General, never fires the
+  system prompt:
+  `AccessibilityDragHelper` (`App/AccessibilityDragHelper.swift`) opens the
+  Accessibility list and floats a small panel under the System Settings
+  window, with the panel's icon in line with the icons in the list. That
+  window is the largest one of System Settings in the window list, so the
+  password dialog doesn't pull the panel away. The link is sent
+  again when that window first shows, since a System Settings still
+  launching can drop it and open on Wi-Fi. The panel's HyprMac icon drags
+  the app bundle's file URL, so dropping it on the list adds HyprMac
+  switched on. It follows the window while System Settings is in front.
+  The flow ends on the grant, or gives up on the panel's ×, when System
+  Settings quits, or after 15 s with no System Settings window on screen.
+  The panel flies in from the Grant click on its first show. The window
+  that pressed Grant stays on screen, moved beside System
+  Settings when its window first shows, and says it is waiting, with Open
+  Again in place of Grant: a user who looked away comes back to it. On the
+  grant the panel goes at once, and the rest waits 1 s so HyprMac can be
+  seen landing in the list: then that window comes to the front with the
+  check, and System Settings quits if Grant launched it; a second Grant
+  after × still counts that launch. The Access step's own poll leaves the
+  check alone while the flow runs. The panel is navy in light and dark,
+  for every caller.
+  Accessibility also covers the physical Caps Lock read above: macOS
+  treats an app with Accessibility as having Input Monitoring, so there is
+  no second permission to grant.
 - **Caps Lock set to "⇪ Caps Lock"** in System Settings → Keyboard →
   Keyboard Shortcuts… → Modifier Keys — that pane applies in the HID
   event system, before the `hidutil` user mapping and before any
@@ -851,14 +1407,82 @@ and HyprMac does not read or change them.
   `docs/keybinds-and-actions.md`). Shift, Tab, backtick, backslash and
   F13–F20 are not in that pane. macOS exposes no supported way to read or change this,
   so HyprMac never claims it is verified: `HyprKeySystemGuidance`
-  supplies the copy and the deep link shown in the permissions gate,
-  the tour, and Settings → Keys.
+  supplies the copy and the deep link shown in onboarding's Hypr key step,
+  the tutorial's first lesson, and Settings → Keys.
 
 HyprMac runs without disabling SIP, but is not App Store compatible —
 it uses private SkyLight APIs (`_SLPSSetFrontProcessWithOptions`,
-`SLPSPostEventRecordTo`), a private AX API (`_AXUIElementGetWindow`), and
-runs `hidutil` as a process. The public API replacements do not exist.
+`SLPSPostEventRecordTo`, and the `SLSWindowQuery…` calls behind
+`DeclaredSizeLimits`, which only feed logs), a private AX API
+(`_AXUIElementGetWindow`), and runs `hidutil` as a process. The public API replacements do not exist.
 Only the standalone `tools/space-test.swift` probe calls the CGS Space functions.
+
+## First launch, updates and the tutorial
+
+`AppDelegate` decides once per launch, before it writes its own flags,
+whether this Mac is already set up (`RuntimeVariant.alreadyOnboarded`).
+Any one sign counts: `hasSeenOnboarding` (the Debug app also reads the
+release domain's), a `lastSeenVersion` from any earlier launch, or a
+config.json that was there when `UserConfig` loaded it
+(`UserConfig.hadConfigFileAtLoad`, true even for an unreadable file).
+
+| Launch | What shows |
+| --- | --- |
+| Fresh install, no access | The stage: onboarding from Access, then Hypr key, Make it yours, and the tutorial offer |
+| Fresh install, access already there | Onboarding from Hypr key |
+| Set up, no access (revoked, or a new copy) | The Access step alone (`StageSession.accessOnly`), with Done, then nothing else |
+| Set up, new version | What's New (`Welcome/WhatsNewView.swift`), release app only |
+| Set up, same version | Nothing |
+
+Upgraders never see Hypr key or Make it yours, so onboarding can't change
+their settings. Every launch then writes `hasSeenOnboarding` and
+`lastSeenVersion`. The tutorial (`StageSession.tutorial`) opens from the
+menu bar, Hypr+K's Tutorial button and Settings → General's Replay the
+tutorial, all through `AppDelegate.showTutorial`. It runs on the HyprMac
+Practice helper's windows (`Contents/Helpers`) and leaves the user's own
+windows alone. Practice starts only on an empty workspace of the pointer's
+screen that tiles at least four windows (Max splits, and the display tiling
+at all), and only once the switch there has landed. Lesson 3 sends to a
+second empty workspace, picked when lesson 3 opens. Without them, lessons 2
+to 5 show why in place of their tasks, and each later lesson tries again.
+Lesson 4 starts from three tiled practice windows: one away on lesson 3's
+other workspace, or floating, closes and opens again tiled. It follows
+Keep floating windows in front. On, it's float two, click the tile (they
+stay in front), tile one back. Off, the floaters tuck behind the tile you
+go back to, so bringing each back with Hypr+Shift+T comes before tiling one
+back. The last why line names Hypr+Shift+T either way.
+Make it yours preselects Keep floating windows in front and writes it as
+onboarding ends, so macOS asks for Screen Recording then; without a usable
+grant the step shows the permission first (see docs/debugging.md, "Keep
+floating windows in front"). Upgraders get it from What's New's Turn On
+button (`WhatsNewAction`).
+When the tutorial starts (a replay, or onboarding leading into it),
+`WindowManager.snapshotDeskForTutorial` writes the user's desk the way an
+update relaunch does (`tutorial-desk.json` in Application Support): trees,
+floaters and their frames, the scratchpad, each screen's workspace and the
+focused window. Every way out (Done, Skip Tutorial, Leave, quitting)
+puts it back after the practice cleanup (`restoreDeskAfterTutorial`).
+Windows opened since stay put, closed ones are skipped, an unchanged desk
+is left alone, and settings picked in Make it yours stay. A desk left by a
+crash is dropped at the next launch.
+Esc on a lesson asks first, in the card: "Leave the tutorial? You can pick
+up here later." Keep Going (Return) or Esc again carries on; Leave exits.
+Esc in Hypr+K or Hypr+I only closes that panel. Leaving early (Leave, Skip
+Tutorial, or HyprMac quitting mid-lesson) keeps the lesson in local
+defaults (`tutorialResumeLesson`, never the synced config), and the
+tutorial opens there next time with a Start over link. Done clears it.
+Each lesson can start on its own: practice opens its windows, and a
+practice window the user closes opens again (window 4 floating, in
+lesson 5).
+Lesson 7 records whether tiling was on when it opened. Only an on-to-off
+change during it is its own, kept in local defaults
+(`tutorialPausedTiling`, never the synced config). Ending the tutorial,
+or the next launch after a crash, turns tiling back on only then.
+The stage fills the screen, but its bars and the lesson bar inset by the
+visible frame, so the Dock never covers them. In the Debug app, `--force-onboarding` runs onboarding on a
+Mac that's set up; Make it yours then writes real settings, so back up
+the config first. `--force-whats-new` shows What's New, which the Debug
+app otherwise never shows.
 
 ## Known limitations
 

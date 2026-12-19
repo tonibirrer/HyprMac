@@ -38,12 +38,20 @@ enum UserConfigDefaults {
     static let enabled: Bool = true
     static let focusFollowsMouse: Bool = true
     static let keepCursorOnWorkspaceSwitch: Bool = false
+    // a stand-in panel keeps a covered floater visible over the tiles
+    static let keepFloatingWindowsInFront: Bool = false
+    // a saved config without the key predates double tap, so it stays off.
+    // a Mac with no config at all, and every reset, start with it on
+    static let doubleTapHyprTogglesCapsLock: Bool = false
+    static let freshInstallDoubleTapHyprTogglesCapsLock: Bool = true
     static let animateFocusIndicator: Bool = true
     static let mouseHoverPollHz: Int = 120
     static let hyprKey: HyprKey = .capsLock
     static let showMenuBarIndicator: Bool = true
     static let overlayAppearance: OverlayAppearance = .system
     static let showFocusBorder: Bool = false
+    // the window border's brief tint fill when focus lands on a window
+    static let focusBorderFlash: Bool = true
     static let focusBracketStyle: FocusBracketStyle = .rounded
     static let focusBracketColor: NSColor = .black
     static let focusBracketRadius: CGFloat = 20

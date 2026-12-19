@@ -118,6 +118,106 @@ final class TilingEngineVerifiedLayoutTests: XCTestCase {
         XCTAssertNil(fixture.window.observedMinSize)
     }
 
+    /// a known minimum moves the first layouts off the tree's 50/50. the
+    /// timeout recovery's retry writes and verifies those layouts, so the
+    /// tree has to publish their ratios too, or intended rects, drag
+    /// targeting and the next layout go on with the old split
+    func testTimeoutRecoveryPublishesTheRatiosItVerified() {
+        let left = makeWindow(id: 951)
+        let right = makeWindow(id: 952)
+        let tree = BSPTree()
+        XCTAssertTrue(tree.insert(left, maxDepth: 3))
+        XCTAssertTrue(tree.insert(right, maxDepth: 3))
+        XCTAssertEqual(tree.root.splitRatio, 0.5)
+        let usable = CGRect(x: 0, y: 0, width: 1600, height: 1000)
+        let originals: [CGWindowID: CGRect] = [
+            951: CGRect(x: 8, y: 8, width: 700, height: 900),
+            952: CGRect(x: 800, y: 8, width: 700, height: 900)
+        ]
+        var frames = originals
+        var now: TimeInterval = 0
+        var timedOut = false
+        var rightWrites = 0
+        let engine = TilingEngine(displayManager: DisplayManager(), frameSizingIOFactory: { _, generation in
+            FrameSizingIO(
+                setMessagingTimeout: { _, _ in .success },
+                writeSize: { id, size, _ in frames[id]?.size = size; return .success },
+                writePosition: { id, position, timeout in
+                    // the right window's first move to its tile hangs to
+                    // the messaging timeout, once
+                    if id == 952, position != originals[952]!.origin {
+                        rightWrites += 1
+                        if !timedOut {
+                            timedOut = true
+                            now += timeout * 0.95
+                            return .cannotComplete
+                        }
+                    }
+                    frames[id]?.origin = position
+                    return .success
+                },
+                readPosition: { id, _ in (.success, frames[id]?.origin) },
+                readSize: { id, _ in (.success, frames[id]?.size) },
+                now: { now }, sleep: { now += $0 }, currentGeneration: generation)
+        })
+        left.observedMinSize = CGSize(width: 1000, height: 0)
+        left.minSizeProvenance = .observed
+        engine.primeMinimumSizes([left, right])
+        let generation = engine.beginLayoutGeneration()
+
+        let outcome = engine.applyVerifiedLayout(tree, in: usable, generation: generation,
+                                                 originalFrames: originals)
+
+        guard case let .accepted(actual, progress) = outcome else {
+            return XCTFail("expected the relaxed retry to accept, got \(outcome)")
+        }
+        XCTAssertTrue(timedOut)
+        XCTAssertEqual(rightWrites, 2, "the candidate and the relaxed retry")
+        XCTAssertTrue(progress.candidateVerified)
+        XCTAssertGreaterThanOrEqual(actual[951]?.width ?? 0, 1000)
+        let published = Dictionary(uniqueKeysWithValues: tree.layout(
+            in: usable, gap: TilingConfig.defaultGap, padding: TilingConfig.defaultOuterPadding
+        ).map { ($0.0.windowID, $0.1) })
+        XCTAssertEqual(published, actual)
+        XCTAssertGreaterThan(tree.root.splitRatio, 0.5)
+    }
+
+    /// fork: a reveal from the hide corner has no rollback target, so an
+    /// AX timeout used to leave the window parked with no retry
+    func testATimedOutRevealFromTheHideCornerGetsTheRelaxedRetry() {
+        let fixture = timeoutRecoveryFixture(mode: .positionTimeout,
+                                             original: CGRect(x: 3439, y: 1347, width: 640, height: 933))
+
+        let outcome = fixture.engine.applyVerifiedLayout(
+            fixture.tree, in: fixture.usable, generation: fixture.generation,
+            originalFrames: fixture.originals
+        )
+
+        guard case .accepted = outcome else {
+            return XCTFail("expected the relaxed retry to place the window, got \(outcome)")
+        }
+        XCTAssertEqual(fixture.trace.candidateApplications, 2)
+        XCTAssertEqual(fixture.trace.restorationApplications, 0, "nothing goes back to the hide corner")
+        XCTAssertEqual(fixture.trace.frames[901], fixture.targets[901])
+        XCTAssertEqual(fixture.trace.maximumTimeout, 0.25, accuracy: 0.001)
+    }
+
+    func testARefusedRetryOfARevealFromTheHideCornerIsNotRolledBack() {
+        let fixture = timeoutRecoveryFixture(mode: .recoveryFails,
+                                             original: CGRect(x: 3439, y: 1347, width: 640, height: 933))
+
+        let outcome = fixture.engine.applyVerifiedLayout(
+            fixture.tree, in: fixture.usable, generation: fixture.generation,
+            originalFrames: fixture.originals
+        )
+
+        let reasons = degradedReasons(outcome)
+        XCTAssertEqual(reasons.restoration, .outsideUsableFrame(901), "got \(outcome)")
+        XCTAssertFalse(reasons.attempted)
+        XCTAssertEqual(fixture.trace.candidateApplications, 2)
+        XCTAssertEqual(fixture.trace.restorationApplications, 0)
+    }
+
     func testImmediateCannotCompleteDoesNotEnterTimeoutRecovery() {
         let fixture = timeoutRecoveryFixture(mode: .immediateReadFailure)
 
@@ -131,7 +231,9 @@ final class TilingEngineVerifiedLayoutTests: XCTestCase {
         }
         XCTAssertEqual(fixture.trace.candidateApplications, 1)
         XCTAssertEqual(fixture.trace.restorationApplications, 1)
-        XCTAssertEqual(fixture.trace.maximumTimeout, 0.1, accuracy: 0.001)
+        // only the rollback calls on the recovery's 250 ms (issue #99). the
+        // candidate ran once, so no retry did
+        XCTAssertEqual(fixture.trace.maximumTimeout, 0.25, accuracy: 0.001)
     }
 
     func testCleanupCannotCompleteDoesNotEnterTimeoutRecovery() {
@@ -789,15 +891,14 @@ private struct TimeoutRecoveryFixture {
 }
 
 private func timeoutRecoveryFixture(
-    mode: TimeoutRecoveryTrace.Mode
+    mode: TimeoutRecoveryTrace.Mode,
+    original: CGRect = CGRect(x: -648, y: -88, width: 640, height: 933)
 ) -> TimeoutRecoveryFixture {
     let window = makeWindow(id: 901)
     let tree = BSPTree()
     XCTAssertTrue(tree.insert(window, maxDepth: 2))
     let usable = CGRect(x: -1080, y: -96, width: 1080, height: 1890)
-    let originals: [CGWindowID: CGRect] = [
-        901: CGRect(x: -648, y: -88, width: 640, height: 933)
-    ]
+    let originals: [CGWindowID: CGRect] = [901: original]
     let targets = Dictionary(uniqueKeysWithValues: tree.layout(
         in: usable, gap: TilingConfig.defaultGap, padding: TilingConfig.defaultOuterPadding
     ).map { ($0.0.windowID, $0.1) })
@@ -1283,7 +1384,11 @@ final class TilingEnginePassBudgetTests: XCTestCase {
             originals[window.windowID] = CGRect(x: 40 + 20 * index, y: 40 + 20 * index, width: 400, height: 300)
         }
         let trace = SlowAppTrace(frames: originals)
-        let engine = TilingEngine(displayManager: DisplayManager(),
+        // a screen well past the rect, so no target hangs off it and nothing
+        // is staged in place: the setter counts below would otherwise follow
+        // the host's screen and Dock
+        let screen = RoomyTestScreen()
+        let engine = TilingEngine(displayManager: DisplayManager(screenSource: { [screen] }),
                                   frameSizingIOFactory: { _, generation in trace.io(generation) })
         return (engine, tree, trace, originals)
     }
@@ -1314,8 +1419,8 @@ final class TilingEnginePassBudgetTests: XCTestCase {
     func testOnceTheBudgetIsSpentTheTimeoutRetryDoesNotStart() {
         let (engine, tree, trace, originals) = fixture(8)
         // 24 setters at 25 ms and a read that times out at 100 ms: 0.7 s,
-        // inside the candidate's 0.76 s. the rollback's 24 at 45 ms and a
-        // settle take 1.11 s of its 1.15 s, leaving 0.19 s
+        // inside the candidate's 0.86 s. the rollback's 24 at 45 ms and a
+        // settle take 1.11 s of its 1.25 s, leaving 0.19 s
         trace.setterCost = 0.025
         trace.afterTimeoutSetterCost = 0.045
 
@@ -1409,5 +1514,307 @@ private final class SlowAppTrace {
         } else {
             now += timedOut ? afterTimeoutSetterCost ?? setterCost : setterCost
         }
+    }
+}
+
+/// Issue #99: an app slow to answer a size write that narrows it. Telegram
+/// took 100–251 ms for those. The call times out at 100 ms, the app still
+/// carries the write out, and it answers nothing else until it has.
+final class TilingEngineSlowWriteRollbackTests: XCTestCase {
+    private let usable = CGRect(x: 0, y: 0, width: 1600, height: 1000)
+
+    /// the candidate's narrowing write to the slow window times out, so the
+    /// pass stops before the window after it. the rollback opens that
+    /// window's writes while the app is still busy with the late size. on
+    /// the 100 ms call timeout that also times out and the layout is left
+    /// degraded, half-applied. on the recovery budget's 250 ms the rollback
+    /// waits the app out and verifies, and the timeout retry lays the whole
+    /// layout out
+    func testARollbackOutwaitsTheWriteItIsUndoing() {
+        let tree = BSPTree()
+        let windows = [makeWindow(id: 9901), makeWindow(id: 9902), makeWindow(id: 9903)]
+        for window in windows { XCTAssertTrue(tree.insert(window, maxDepth: 3)) }
+        let originals: [CGWindowID: CGRect] = [
+            9901: CGRect(x: 8, y: 8, width: 788, height: 984),
+            9902: CGRect(x: 400, y: 8, width: 1192, height: 984),
+            9903: CGRect(x: 820, y: 30, width: 760, height: 900)
+        ]
+        let trace = BusyAppTrace(frames: originals, slowWindowID: 9902, narrowingCost: 0.22)
+        let screen = StagingTestScreen()
+        let engine = TilingEngine(displayManager: DisplayManager(screenSource: { [screen] }),
+                                  frameSizingIOFactory: { _, generation in trace.io(generation) })
+        let targets = Dictionary(uniqueKeysWithValues: tree.layout(
+            in: usable, gap: engine.gapSize, padding: engine.outerPadding
+        ).map { ($0.0.windowID, $0.1) })
+        XCTAssertLessThan(targets[9902]!.width, originals[9902]!.width, "the slow window narrows")
+
+        let outcome = engine.applyVerifiedLayout(tree, in: usable, generation: engine.beginLayoutGeneration(),
+                                                 originalFrames: originals)
+
+        guard case .accepted = outcome else {
+            return XCTFail("expected the timeout retry to lay the layout out, got \(outcome)")
+        }
+        XCTAssertEqual(trace.frames, targets, "every window on its target, the one after the slow one too")
+        XCTAssertGreaterThanOrEqual(trace.restorationTimeout, 0.25,
+                                    "the rollback calls on the recovery budget's timeout")
+    }
+}
+
+/// One slow app on a virtual clock. A size write that narrows `slowWindowID`
+/// keeps its app busy for `narrowingCost`. A call to that window waits for
+/// the app; one that would wait past its timeout answers -25204 at the
+/// timeout and still lands when the app gets to it. Other windows answer at
+/// once.
+private final class BusyAppTrace {
+    var frames: [CGWindowID: CGRect]
+    private(set) var restorationTimeout: TimeInterval = 0
+    private var now: TimeInterval = 0
+    private var busyUntil: TimeInterval = 0
+    private var pending: [(at: TimeInterval, id: CGWindowID, size: CGSize)] = []
+    private let originals: [CGWindowID: CGRect]
+    private let slowWindowID: CGWindowID
+    private let narrowingCost: TimeInterval
+
+    init(frames: [CGWindowID: CGRect], slowWindowID: CGWindowID, narrowingCost: TimeInterval) {
+        self.frames = frames
+        self.originals = frames
+        self.slowWindowID = slowWindowID
+        self.narrowingCost = narrowingCost
+    }
+
+    private func land() {
+        for change in pending where change.at <= now { frames[change.id]?.size = change.size }
+        pending.removeAll { $0.at <= now }
+    }
+
+    /// waits for the app, then spends `cost`. false when that runs past
+    /// `timeout`: the caller gets -25204 at the timeout, the work still
+    /// happens
+    private func call(_ id: CGWindowID, timeout: TimeInterval, cost: TimeInterval = 0) -> (Bool, TimeInterval) {
+        land()
+        guard id == slowWindowID else { return (true, now) }
+        let start = max(now, busyUntil)
+        let done = start + cost
+        busyUntil = done
+        if done - now > timeout {
+            now += timeout
+            land()
+            return (false, done)
+        }
+        now = done
+        land()
+        return (true, done)
+    }
+
+    func io(_ generation: @escaping () -> UInt64) -> FrameSizingIO {
+        var io = FrameSizingIO(
+            setMessagingTimeout: { _, _ in .success },
+            writeSize: { [self] id, size, timeout in
+                let narrowing = size.width < (frames[id]?.width ?? 0) - 1
+                let (answered, at) = call(id, timeout: timeout, cost: narrowing ? narrowingCost : 0)
+                if answered { frames[id]?.size = size } else { pending.append((at, id, size)) }
+                return answered ? .success : .cannotComplete
+            },
+            writePosition: { [self] id, position, timeout in
+                if position == originals[id]?.origin { restorationTimeout = max(restorationTimeout, timeout) }
+                let (answered, _) = call(id, timeout: timeout)
+                if answered { frames[id]?.origin = position }
+                return answered ? .success : .cannotComplete
+            },
+            readPosition: { [self] id, timeout in
+                let (answered, _) = call(id, timeout: timeout)
+                return answered ? (.success, frames[id]?.origin) : (.cannotComplete, nil)
+            },
+            readSize: { [self] id, timeout in
+                let (answered, _) = call(id, timeout: timeout)
+                return answered ? (.success, frames[id]?.size) : (.cannotComplete, nil)
+            },
+            now: { [self] in now },
+            sleep: { [self] interval in now += interval; land() },
+            currentGeneration: generation
+        )
+        // opening a window's writes reads its enhanced-UI flag: an AX call
+        // like any other, and the one dex157's rollback timed out on
+        io.beginFrameWrite = { [self] id, timeout, _ in
+            let (answered, _) = call(id, timeout: timeout)
+            return answered ? .ready(.noop(windowID: id)) : .failed(.cannotComplete)
+        }
+        return io
+    }
+}
+
+/// Issue #99, part 2: a size written where a window stands is clamped at the
+/// screen's edge (AppKit does this to any window, seen on the hub), and an
+/// app like Telegram takes 32 pt off its height when a size write carries it
+/// across its layout switch. In the plain order the crossing write is the
+/// last one, so nothing puts the 32 pt back.
+final class TilingEngineInPlaceStagingTests: XCTestCase {
+    private let usable = CGRect(x: 0, y: 0, width: 1600, height: 1000)
+
+    private func fixture() -> (engine: TilingEngine, tree: BSPTree, trace: ClampingAppTrace,
+                               originals: [CGWindowID: CGRect], targets: [CGWindowID: CGRect]) {
+        let tree = BSPTree()
+        for id in [CGWindowID(9911), 9912, 9913] { XCTAssertTrue(tree.insert(makeWindow(id: id), maxDepth: 3)) }
+        let screen = StagingTestScreen()
+        var trace: ClampingAppTrace!
+        let engine = TilingEngine(displayManager: DisplayManager(screenSource: { [screen] }),
+                                  frameSizingIOFactory: { _, generation in trace.io(generation) })
+        // the stack is the target; the two right windows start as columns
+        let targets = Dictionary(uniqueKeysWithValues: tree.layout(
+            in: usable, gap: engine.gapSize, padding: engine.outerPadding
+        ).map { ($0.0.windowID, $0.1) })
+        let top = targets[9912]!, bottom = targets[9913]!
+        XCTAssertEqual(top.minX, bottom.minX, "a stack on the right")
+        let column = (top.width - engine.gapSize) / 2
+        let originals: [CGWindowID: CGRect] = [
+            9911: targets[9911]!,
+            9912: CGRect(x: top.minX, y: top.minY, width: column, height: bottom.maxY - top.minY),
+            9913: CGRect(x: top.maxX - column, y: top.minY, width: column, height: bottom.maxY - top.minY)
+        ]
+        trace = ClampingAppTrace(frames: originals, screen: usable, switchWindowID: 9913, switchWidth: 600)
+        return (engine, tree, trace, originals, targets)
+    }
+
+    /// back to a stack: the right column's target hangs off the screen from
+    /// where it stands, so it moves first, takes the crossing write there and
+    /// gets its height back from the last size
+    func testAWindowWhoseTargetHangsOffFromWhereItStandsIsStagedAndLands() {
+        let (engine, tree, trace, originals, targets) = fixture()
+
+        let outcome = engine.applyVerifiedLayout(tree, in: usable, generation: engine.beginLayoutGeneration(),
+                                                 originalFrames: originals)
+
+        guard case .accepted = outcome else {
+            return XCTFail("expected the staged write to land, got \(outcome)")
+        }
+        XCTAssertEqual(trace.frames, targets)
+        XCTAssertEqual(trace.writes[9913], ["position", "size", "position", "size"], "staged: moved first")
+        XCTAssertEqual(trace.writes[9912], ["size", "position", "size"], "fits from where it stands")
+    }
+
+    /// the window before it times out, so the layout is rolled back and
+    /// retried on the longer budget. the rollback put the column back where
+    /// its target hangs off again, so the retry stages it too
+    func testTheTimeoutRetryStagesAsTheFirstPassDid() {
+        let (engine, tree, trace, originals, targets) = fixture()
+        trace.slowFirstSize = (9912, 0.15)
+
+        let outcome = engine.applyVerifiedLayout(tree, in: usable, generation: engine.beginLayoutGeneration(),
+                                                 originalFrames: originals)
+
+        guard case .accepted = outcome else {
+            return XCTFail("expected the timeout retry to land, got \(outcome)")
+        }
+        XCTAssertEqual(trace.frames, targets)
+        // the rollback writes it first, in place: it fits from there
+        XCTAssertEqual(trace.writes[9913], ["size", "position", "size", "position", "size", "position", "size"],
+                       "rolled back in place, then the retry staged it")
+    }
+}
+
+private final class StagingTestScreen: SyntheticScreen {
+    override var frame: NSRect { NSRect(x: 0, y: 0, width: 1600, height: 1000) }
+    override var visibleFrame: NSRect { frame }
+}
+
+private final class RoomyTestScreen: SyntheticScreen {
+    override var frame: NSRect { NSRect(x: 0, y: 0, width: 2560, height: 1440) }
+    override var visibleFrame: NSRect { frame }
+}
+
+/// Windows on a virtual clock that clamp a size at the screen's right and
+/// bottom edges from where they stand. `switchWindowID` loses 32 pt of height,
+/// bottom edge kept, when a size write takes it from under `switchWidth` to
+/// at least that. `slowFirstSize` makes one window's first size write busy
+/// its app for that long: past the call's timeout it answers -25204 and
+/// lands late, and every call to that window waits for it.
+private final class ClampingAppTrace {
+    var frames: [CGWindowID: CGRect]
+    var slowFirstSize: (CGWindowID, TimeInterval)?
+    private(set) var writes: [CGWindowID: [String]] = [:]
+    private var now: TimeInterval = 0
+    private var busyUntil: [CGWindowID: TimeInterval] = [:]
+    private var pending: [(at: TimeInterval, id: CGWindowID, size: CGSize)] = []
+    private let screen: CGRect
+    private let switchWindowID: CGWindowID
+    private let switchWidth: CGFloat
+
+    init(frames: [CGWindowID: CGRect], screen: CGRect, switchWindowID: CGWindowID, switchWidth: CGFloat) {
+        self.frames = frames
+        self.screen = screen
+        self.switchWindowID = switchWindowID
+        self.switchWidth = switchWidth
+    }
+
+    private func land() {
+        for change in pending where change.at <= now { resize(change.id, to: change.size) }
+        pending.removeAll { $0.at <= now }
+    }
+
+    private func resize(_ id: CGWindowID, to size: CGSize) {
+        guard var frame = frames[id] else { return }
+        let before = frame.width
+        frame.size = CGSize(width: min(size.width, screen.maxX - frame.minX),
+                            height: min(size.height, screen.maxY - frame.minY))
+        if id == switchWindowID, before < switchWidth, frame.width >= switchWidth {
+            frame.origin.y += 32
+            frame.size.height -= 32
+        }
+        frames[id] = frame
+    }
+
+    /// waits for the window's app, then spends `cost`. false when that runs
+    /// past `timeout`
+    private func call(_ id: CGWindowID, timeout: TimeInterval, cost: TimeInterval = 0) -> (Bool, TimeInterval) {
+        land()
+        let done = max(now, busyUntil[id] ?? 0) + cost
+        busyUntil[id] = done
+        if done - now > timeout {
+            now += timeout
+            land()
+            return (false, done)
+        }
+        now = done
+        land()
+        return (true, done)
+    }
+
+    func io(_ generation: @escaping () -> UInt64) -> FrameSizingIO {
+        var io = FrameSizingIO(
+            setMessagingTimeout: { _, _ in .success },
+            writeSize: { [self] id, size, timeout in
+                writes[id, default: []].append("size")
+                var cost: TimeInterval = 0
+                if let (slow, slowCost) = slowFirstSize, slow == id {
+                    cost = slowCost
+                    slowFirstSize = nil
+                }
+                let (answered, at) = call(id, timeout: timeout, cost: cost)
+                if answered { resize(id, to: size) } else { pending.append((at, id, size)) }
+                return answered ? .success : .cannotComplete
+            },
+            writePosition: { [self] id, position, timeout in
+                writes[id, default: []].append("position")
+                let (answered, _) = call(id, timeout: timeout)
+                if answered { frames[id]?.origin = position }
+                return answered ? .success : .cannotComplete
+            },
+            readPosition: { [self] id, timeout in
+                let (answered, _) = call(id, timeout: timeout)
+                return answered ? (.success, frames[id]?.origin) : (.cannotComplete, nil)
+            },
+            readSize: { [self] id, timeout in
+                let (answered, _) = call(id, timeout: timeout)
+                return answered ? (.success, frames[id]?.size) : (.cannotComplete, nil)
+            },
+            now: { [self] in now },
+            sleep: { [self] interval in now += interval; land() },
+            currentGeneration: generation
+        )
+        io.beginFrameWrite = { [self] id, timeout, _ in
+            let (answered, _) = call(id, timeout: timeout)
+            return answered ? .ready(.noop(windowID: id)) : .failed(.cannotComplete)
+        }
+        return io
     }
 }

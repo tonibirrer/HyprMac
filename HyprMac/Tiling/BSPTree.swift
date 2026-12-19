@@ -17,10 +17,10 @@ enum BSPTargetEdge: CaseIterable, Equatable {
 ///
 /// Default insert places the new window at the deepest-right leaf,
 /// matching the dwindle convention. `LayoutEngine.smartInsertFitting`
-/// refines this by backtracking to shallower leaves when a child would fall below
-/// `TilingConfig.minSlotDimension` on a constrained monitor (typical
-/// vertical displays). Long-form algorithm walkthroughs live in
-/// `docs/tiling-algorithm.md`.
+/// tries the focused tile first, then backtracks to shallower leaves when a
+/// child would fall below `TilingConfig.minSlotDimension` on a constrained
+/// monitor (typical vertical displays). Long-form algorithm walkthroughs
+/// live in `docs/tiling-algorithm.md`.
 class BSPTree {
     struct StructuralFingerprint: Equatable {
         struct Node: Equatable {
@@ -222,6 +222,16 @@ class BSPTree {
         candidate.isFullHeight = isFullHeight
         candidate.root.window = window
         return candidate
+    }
+
+    /// Put `replacement` in the leaf that holds the window with its id.
+    /// Topology and ratios untouched. For a window whose app re-created
+    /// its AX element; the object the leaf held is dead.
+    @discardableResult
+    func replaceWindowObject(with replacement: HyprWindow) -> Bool {
+        guard let leaf = root.find(replacement) else { return false }
+        leaf.window = replacement
+        return true
     }
 
     /// A clone with `replacement` in `windowID`'s leaf, topology and ratios

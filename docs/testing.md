@@ -20,8 +20,8 @@ otherwise inherit the release app's real preference.
 ## Supported environments
 
 The suite is maintained and verified on the hub: macOS 15.8 with Xcode 26.3,
-through `./scripts/test-isolated.sh --debug-variant`. That run gives 1926
-tests, 29 skipped, 0 failures. macOS 26 or 27 and Xcode 27 are
+through `./scripts/test-isolated.sh --debug-variant`. That run gives 2339
+tests, 35 skipped, 0 failures. macOS 26 or 27 and Xcode 27 are
 welcome, but the maintainer has not verified them.
 
 The harness loads the test library through rpaths. It runs `xctest` directly
@@ -76,6 +76,54 @@ the last recorded baseline already had errors. Do not claim a lint pass.
 Tests do not prove window behavior. For behavior changes, run the Debug app on
 the MacBook ([laptop-debug-deployment.md](laptop-debug-deployment.md)).
 
+## Testing the update flow
+
+The updater can be tested end to end on the MacBook without the real
+appcast, the real EdDSA key or a GitHub release.
+
+`./scripts/build-update-test.sh /path/to/Sparkle.xcframework` builds into
+`build/update-test/`:
+
+- `old/HyprMac Debug.app`, version 0.0.1. It has the debug bundle id, so it
+  uses the Debug app's Accessibility grant and its own defaults domain, but
+  it is built with Sparkle and without `HYPRMAC_DEBUG_VARIANT`.
+- `feed/`, a fake appcast offering version 99.0.0, the signed archive, and
+  `serve.py`. The key is made for that run and thrown away.
+
+On the MacBook, back up `~/Library/Application Support/HyprMac/`, quit the
+running HyprMac, copy both folders over, and run the test app from a folder
+outside `/Applications`. Quit every copy first, release or Debug: the test
+app shares the single-instance lock (`instance.lock`), so beside another
+copy it exits at launch with one log line and nothing on screen. Check
+`ps` for a lone HyprMac and `hidutil property --get UserKeyMapping` after
+each launch.
+
+```bash
+/usr/bin/python3 feed/serve.py &              # 127.0.0.1:18765
+defaults write com.zachgray.HyprMac.debug updateIdleInstallSeconds 20
+/usr/bin/open 'old/HyprMac Debug.app'
+```
+
+Use the system Python for the feed. On macOS 27 a Homebrew Python opens the
+Local Network permission dialog and its listener times out until someone
+answers it.
+
+- With the defaults as shipped, the app downloads 99.0.0 at launch, the
+  menu bar shows the dot, and the install runs once the Mac has been idle
+  for 20 seconds. The file log has `update:` and `relaunch handoff` lines.
+  The bottom of the Settings sidebar shows "Restart to Update".
+- `defaults write com.zachgray.HyprMac.debug SUAutomaticallyUpdate -bool false`
+  gives the window path instead. `serve.py --appcast-delay 8` makes the
+  launch check finish late, so the find takes the scheduled path: a dot and
+  no window. The Settings sidebar shows "Show Update".
+- A `DEBUG` build runs the menu's update row on the distributed
+  notification `com.zachgray.HyprMac.test.activateUpdate`, for driving it
+  over SSH.
+
+Afterwards delete the test folders and the `SU*` and
+`updateIdleInstallSeconds` keys from the debug domain, and start the usual
+app again.
+
 ## Live acceptance checklist
 
 Unit tests do not cover these. Run them on the MacBook with the Debug app, after
@@ -122,8 +170,11 @@ Hypr+F (maximize):
   Cmd-Tab to another window on the workspace, or a drag of the window: each puts
   the layout back. Open a new window or close the maximized one: same.
 - Hover and click stay on the maximized window. Dim and the focus border follow it.
-- Each start and end shows the FULLSCREEN HUD. The menu bar shows the icon while a
-  showing workspace has a maximized window, and the glyphs again otherwise.
+- Each start and end shows the FULLSCREEN HUD. The Full menu bar shows the icon while a
+  showing workspace has a maximized window, and the glyphs again otherwise. Compact
+  fills its badge while the workspace it shows has one, or puts the icon beside a
+  workspace name shown as text: anything but one Latin letter or digit (SF Symbols
+  has badge symbols only for those).
 - Try Screen Sharing or another fixed-size window: red flash, nothing moves.
 
 Move to dedicated workspace (no default chord; bind it in Settings → Keys):

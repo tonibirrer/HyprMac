@@ -18,7 +18,7 @@ Higher rates permit more hit-test attempts while the pointer moves. This establi
 
 `mouseHoverPollHz` remains the stored integer. Existing 90, 150, 180, 210 Hz and manually configured values are not rounded to tiers. Selecting a tier explicitly replaces the value. Values below the pre-existing 30 Hz runtime floor remain stored and are labelled with their effective rate. File reloads apply the saved hover value as startup does.
 
-## Focus appearance
+## Focus appearance (Settings → Appearance)
 
 The default uses dimming and corner cues while the Hypr key is held. Persistent colored focus fills and full-window borders are off. The existing border renderer remains available as an opt-in because it also owns bounded red rejection feedback and existing users may deliberately use its colors.
 
@@ -33,9 +33,32 @@ The default uses dimming and corner cues while the Hypr key is held. Persistent 
 
 The 0–27% dim range puts the 13.5% default at the midpoint. Existing stronger saved amounts remain intact; opening settings does not clamp or rewrite them. The displayed percentage reports the saved amount, and using the slider chooses a value in the new range.
 
-Window shape and key-press marks have separate controls. **Window corner radius** keeps the existing `windowCornerRadius` override and shapes only dimming cut-outs and optional window borders. **Mark roundness** shapes only the four Hypr-key marks; zero gives square marks and higher values round their corner arcs. The marks default to 20-point roundness, 15-point straight segments, and 4.5-point thickness, matching the saved MacBook settings. Changing either radius updates only appearance. Color is independent of the persistent border and defaults to black with a white contrast stroke (4.5-point foreground, 6.5-point contrast). The fixed corner entrance/release timings remain unchanged; the fade slider controls borders, dimming, and the scratchpad scrim.
+Window shape and key-press marks have separate controls. **Window corner rounding** keeps the existing `windowCornerRadius` override and shapes only dimming cut-outs and optional window borders. **Corner marks → Roundness** shapes only the four Hypr-key marks; zero gives square marks and higher values round their corner arcs. The marks default to 20-point roundness, 15-point straight segments, and 4.5-point thickness, matching the saved MacBook settings. Changing either radius updates only appearance. Color is independent of the persistent border and defaults to black with a white contrast stroke (4.5-point foreground, 6.5-point contrast). The fixed corner entrance/release timings remain unchanged; the fade slider controls borders, dimming, and the scratchpad scrim. On a workspace switch, the outgoing windows' dim goes at once, so it never fades over the incoming windows. The incoming windows' dim fades in at the fade slider's rate once the switch's focus lands, with the focused window never dimmed. A switch to an empty workspace leaves no dim.
 
 Explicit saved dimming, border, color, radius, and fade preferences remain authoritative. Missing fields, fresh configurations, and Reset to Defaults use the new baseline. Error feedback still shows a red overlay shake and message after rejection even when persistent borders or corner cues are off. It does not shake application windows.
+
+### Focus flash
+
+When window borders are on and focus lands on a window, the border first tints the window with its color at 8% for 0.5 seconds, then settles to an outline. **Flash on focus change** (`focusBorderFlash`, on by default) turns off just that tint. The border still draws at 2 points and settles to 1.5 points. The red error feedback keeps its fill either way. A missing or unreadable value reads as on, so no migration is needed. As with the other newer fields, an older build that rewrites a shared `config.json` drops the key, and the flash comes back on. Changing it applies live, through its own chrome flag, without retiling; a border still in its tint repaints at once.
+
+### Floater marks
+
+Every visible floating window carries a solid outline in the **Floating window color** (brand magenta by default, light and dark aware), so a floater sitting flush in a tile slot does not pass for tiled. The outline is the same in every mode: 1.5 points, with the same panels, occlusion masking, scratchpad filter, fullscreen hiding and fade out.
+
+The outline stays on while the floater is dragged. It follows the same live rect as the dim's bright carve (`FloatingDimDragTracker`), so it moves with the window and does not wait for a poll. A content drag inside the window moves nothing. The dragged floater is in front of everything, so its occlusion mask is dropped for the drag. A refresh during the drag keeps the live rect, and the refresh after the drop puts the outline on the settled frame and masks it again.
+
+A new outline has no fade in. A window that just floated (Hypr+T, an auto-float, a new floater) or came back with a workspace is marked the moment the refresh that sees it runs. A floater whose app was too busy to answer the switch is outlined as soon as the reveal retry or the reveal repair restores it. A brand-new window still waits for the discovery poll that admits it, about 0.2 seconds after its create event. A floater a workspace switch parks loses its outline at once too, like its dim, so the outline never fades on the workspace that replaced it.
+
+The outline has a faint glow in the same color: a layer shadow with no offset, a 3-point radius and 0.45 opacity (`Tuning.floatingGlowRadius` and `Tuning.floatingGlowOpacity` in `FocusBorder.swift`). The shadow uses an explicit path, the stroke's own ring, so it never reads layer contents. The floater panel reaches 9 points (three times the radius) past the outline so the blur is not clipped. The outline itself stays centered on the window edge. `FloaterOutlineGeometry` holds that math. The glow takes the Floating color live, follows a drag, fades out with the outline and goes with it. A window in front that only touches the glow still masks it. At a screen edge the glow is simply cut off; nothing moves.
+
+| Focus indicator | Floater mark | Focus marks on a floating window |
+| --- | --- | --- |
+| Corners | Outline | Floating color |
+| Window borders | Outline | n/a |
+| Corners and borders | Outline | Floating color |
+| None | Nothing | n/a |
+
+In Corners mode the outline draws even though the focused-window border stays off. The window-border toggle only controls the focused-window border. Focus marks on a floater keep their configured length, thickness and contrast stroke; only the color changes. Its color is the **Floating windows** row in Appearance → Colors, shown in every mode but None. There is no separate toggle. Changing the indicator or color repaints the outlines without retiling, moving windows or changing focus.
 
 ### Corner compatibility
 
@@ -80,14 +103,14 @@ Gap/padding, split limits, monitor enablement, and scratchpad region size still 
 
 ## Pause shortcut
 
-**Caps + P** is the default pause/resume shortcut. The keyboard event tap stays alive while tiling is paused, including when the app starts paused. Layout and mouse tracking stop; pause/resume and keyboard help remain available. Repeated key-down events do not toggle tiling repeatedly. Existing custom bindings remain authoritative: if Caps + P is already occupied, the new action is not injected over it and can be assigned in Settings. The default-merge rules also apply to configuration reloads.
+**Caps + P** is the default pause shortcut. While paused, the Hypr key goes back to macOS: Caps Lock loses its F18 remap and toggles Caps Lock again, and Tab, backtick and backslash type again (#94). With one of those as the Hypr key the shortcut cannot resume; resume from the menu bar, Settings or a `hyprmac://action/toggleTiling` link. With F13 to F20 or a modifier key as the Hypr key, the event tap still watches the key while paused, including when the app starts paused, so pause/resume and keyboard help remain available. Layout and mouse tracking stop. Repeated key-down events do not toggle tiling repeatedly. Existing custom bindings remain authoritative: if Caps + P is already occupied, the new action is not injected over it and can be assigned in Settings. The default-merge rules also apply to configuration reloads.
 
 ## Control groups
 
-Mark roundness, length, thickness, and corner color form one group without internal dividers. With window borders enabled, tiled color, floating color, and fade duration form one group. Fade remains available for dimming even when window borders are disabled. Fresh installs select Corners with persistent window borders off. Explicit saved choices remain intact.
+Mark roundness, length, thickness, corner color and, in Corners mode, floating color form one group without internal dividers. With window borders enabled, tiled color and floating color form one group instead. Fade remains available for dimming even when window borders are disabled. Fresh installs select Corners with persistent window borders off. Explicit saved choices remain intact.
 
 ## Launch at login setup
 
-The tutorial ends with an optional launch-at-login prompt. Skip goes directly to this prompt; Not now closes setup without changing login items. Yes registers the current app through Apple's `SMAppService.mainApp`. An enabled service is confirmed from macOS status. If approval is required or registration fails, HyprMac opens Login Items and displays the remaining steps. General settings provides the same enable/status controls and a way to manage Login Items later. Returning from System Settings refreshes the status. The choice is local to this Mac and is not synced through UserConfig.
+Onboarding's Make it yours step has an optional Turn On Launch at Login button; leaving it alone changes no login items. The button registers the current app through Apple's `SMAppService.mainApp`. An enabled service is confirmed from macOS status. If approval is required or registration fails, HyprMac opens Login Items and displays the remaining steps. General settings provides the same enable/status controls and a way to manage Login Items later. Returning from System Settings refreshes the status. The choice is local to this Mac and is not synced through UserConfig.
 
 Registration is tested with injected service actions so the suite does not modify real login items. Actual first-login launching and approval UI need a manual macOS check. References: [Apple SMAppService](https://developer.apple.com/documentation/servicemanagement/smappservice) and [Login Items instructions](https://support.apple.com/en-ca/guide/mac-help/-mh15189/mac).

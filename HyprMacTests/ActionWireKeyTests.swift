@@ -31,6 +31,7 @@ final class ActionWireKeyTests: XCTestCase {
         case .saveLayout: "saveLayout"
         case .restoreLayout: "restoreLayout"
         case .retileAll: "retileAll"
+        case .showWindowRules: "showWindowRules"
         // fork
         case .toggleSingleScreen: "toggleSingleScreen"
         case .toggleAccordion: "toggleAccordion"
@@ -63,6 +64,7 @@ final class ActionWireKeyTests: XCTestCase {
         (.saveLayout, #"{"saveLayout":{}}"#),
         (.restoreLayout, #"{"restoreLayout":{}}"#),
         (.retileAll, #"{"retileAll":{}}"#),
+        (.showWindowRules, #"{"showWindowRules":{}}"#),
         // fork
         (.toggleSingleScreen, #"{"toggleSingleScreen":{}}"#),
         (.toggleAccordion, #"{"toggleAccordion":{}}"#),
@@ -70,7 +72,7 @@ final class ActionWireKeyTests: XCTestCase {
 
     func testTableCoversEveryKeyOnce() {
         XCTAssertEqual(Set(Self.table.map { Self.wireKey($0.action) }).count, Self.table.count)
-        XCTAssertEqual(Self.table.count, 25 + 2) // + the fork's two
+        XCTAssertEqual(Self.table.count, 26 + 2) // + the fork's two
     }
 
     func testEveryActionEncodesToItsFrozenJSON() throws {

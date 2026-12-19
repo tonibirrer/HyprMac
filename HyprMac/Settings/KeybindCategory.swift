@@ -18,7 +18,8 @@ enum KeybindCategory: String, CaseIterable {
         case .focusDirection, .focusFloating, .focusMenuBar:
             return .focusNav
         case .swapDirection, .toggleFloating, .toggleSplit, .toggleMaximize, .closeWindow,
-             .toggleScratchpad, .moveToScratchpad, .resizeDirection:
+             .toggleScratchpad, .moveToScratchpad, .resizeDirection,
+             .showWindowRules:
             return .windowManagement
         case .switchWorkspace, .moveToWorkspace, .moveToWorkspaceAndFollow, .moveWindowToMonitor,
              .cycleWorkspace, .moveToNextEmptyWorkspace:

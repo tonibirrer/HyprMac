@@ -4,6 +4,55 @@
 
 import Cocoa
 
+/// What marks each visible floating window. Any focus indicator outlines
+/// it, in Corners mode too; None draws nothing.
+enum FloaterMarkStyle: Equatable {
+    case outline, none
+
+    static func resolve(showFocusBorder: Bool, bracketStyle: FocusBracketStyle) -> Self {
+        showFocusBorder || bracketStyle != .off ? .outline : .none
+    }
+}
+
+/// Where a floater's outline and its glow sit in the floater panel.
+///
+/// The panel reaches `glowRoom` past the outline on every side so the
+/// glow's blur is not clipped. The outline itself stays where it always
+/// was: centered on the window edge.
+enum FloaterOutlineGeometry {
+    /// room past the outline for a blur of `glowRadius`
+    static func glowRoom(glowRadius: CGFloat) -> CGFloat {
+        (glowRadius * 3).rounded(.up)
+    }
+
+    /// How far the panel reaches past the window on each side: half the
+    /// stroke plus the glow room, up to a whole point. A window in whole
+    /// points then gets a panel in whole points, which AppKit keeps on any
+    /// display. A fractional panel was moved onto the pixel grid, and on a
+    /// 1x screen that left the stroke a quarter point outward on each side.
+    static func panelExpansion(borderWidth: CGFloat, glowRadius: CGFloat) -> CGFloat {
+        (borderWidth / 2 + glowRoom(glowRadius: glowRadius)).rounded(.up)
+    }
+
+    /// the outline layer's frame in the panel's content bounds: half the
+    /// stroke past the window edge
+    static func outlineFrame(inPanelBounds bounds: CGRect, borderWidth: CGFloat, glowRadius: CGFloat) -> CGRect {
+        let inset = panelExpansion(borderWidth: borderWidth, glowRadius: glowRadius) - borderWidth / 2
+        return bounds.insetBy(dx: inset, dy: inset)
+    }
+
+    /// The ring a `CALayer` border paints: `borderWidth` inside `bounds`,
+    /// outer corners at `cornerRadius`. Filled nonzero, as `shadowPath` is.
+    static func ringPath(in bounds: CGRect, cornerRadius: CGFloat, borderWidth: CGFloat) -> CGPath {
+        let center = bounds.insetBy(dx: borderWidth / 2, dy: borderWidth / 2)
+        guard center.width > 0, center.height > 0, borderWidth > 0 else { return CGMutablePath() }
+        // CGPath asserts when a corner exceeds half the width or height
+        let r = max(0, min(cornerRadius - borderWidth / 2, center.width / 2, center.height / 2))
+        let line = CGPath(roundedRect: center, cornerWidth: r, cornerHeight: r, transform: nil)
+        return line.copy(strokingWithWidth: borderWidth, lineCap: .butt, lineJoin: .miter, miterLimit: 10)
+    }
+}
+
 struct FocusBorderFeedbackLifecycle {
     private(set) var isActive = false
 
@@ -29,7 +78,8 @@ struct FocusBorderFeedbackLifecycle {
 ///
 /// State machine on the focused-window panel:
 /// ```
-/// hidden  --show()-->        active   (tint fill + border)
+/// hidden  --show()-->        active   (tint fill + border; no fill when
+///                                      `flashesOnFocus` is off)
 /// active  --settle()-->      settled  (outline only, no fill)
 /// any     --hide()-->        hidden   (fade out + orderOut + nil-out)
 /// any     --flashError()-->  active   (red shake; hides itself afterward)
@@ -61,11 +111,33 @@ class FocusBorder {
         }
     }
 
+    /// Whether `show` tints the window while the border is active, pushed
+    /// from `UserConfig.focusBorderFlash`. Off keeps the border and its
+    /// settle but drops the fill. A change repaints an active border at once,
+    /// either way. Error feedback keeps its red fill.
+    var flashesOnFocus = true {
+        didSet {
+            guard flashesOnFocus != oldValue, state == .active, !errorFeedback.isActive else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            glowView?.layer?.backgroundColor = Self.activeFill(for: accentCGColor, flashesOnFocus: flashesOnFocus)
+            CATransaction.commit()
+        }
+    }
+
+    /// The active-state fill for `color`: a faint tint, or clear when the
+    /// focus flash is off. Pure, so the rule is testable without panels.
+    static func activeFill(for color: CGColor, flashesOnFocus: Bool) -> CGColor {
+        flashesOnFocus ? color.copy(alpha: Tuning.activeFillAlpha) ?? CGColor.clear : CGColor.clear
+    }
+
     private var panel: NSPanel?
     private var glowView: NSView?
     private var floatingPanels: [CGWindowID: BorderPanel] = [:]
     private var settleWork: DispatchWorkItem?
     private var shakeTimer: DispatchSourceTimer?
+    // the red panel's resting x; the shake steps around it
+    private var shakeBaseX: CGFloat = 0
     private var state: State = .hidden
     // pill shown centered in the error panel explaining a rejection.
     private var messageBanner: NSView?
@@ -93,12 +165,27 @@ class FocusBorder {
     private var glideTarget: CGRect?
     private var glideOccluders: [CGRect] = []
     private var floaterFrames: [CGWindowID: CGRect] = [:]
+    // the dragged floater's live frame. it wins over the lagging frame a
+    // refresh reads, and the floater is in front of everything while it moves
+    private var floaterDrag: (id: CGWindowID, frame: CGRect)?
+    // the floaters a running workspace switch takes away. their outlines go
+    // at once, like their dim. see `beginInstantSwitch`
+    private var switchOutgoing: Set<CGWindowID> = []
 
     private enum State { case active, settled, hidden }
+    // a floater's glowView fills the panel and carries the fade and the
+    // occlusion mask. its outline sublayer draws the stroke and the glow.
     private struct BorderPanel {
         let panel: NSPanel
         let glowView: NSView
+        let outline: CALayer
     }
+
+    /// Whether the floater panels draw. Pushed from config by `WindowManager`
+    /// next to `isEnabled`. Floaters draw even with `isEnabled` off, since
+    /// that flag is the focused-window border toggle and Corners mode
+    /// turns it off.
+    private(set) var floaterMarks: FloaterMarkStyle = .outline
 
     /// Tunables. Empirical timings (settle delay, shake step) and
     /// stroke widths. Corner radius comes from `WindowCornerRadius`, one
@@ -118,10 +205,21 @@ class FocusBorder {
         static let activeBorderWidth: CGFloat = 2
         static let settledBorderWidth: CGFloat = 1.5
         static let floatingBorderWidth: CGFloat = 1.5
+        // the faint glow around a floater outline, in the outline's color
+        static let floatingGlowRadius: CGFloat = 3
+        static let floatingGlowOpacity: Float = 0.45
         static let errorBorderWidth: CGFloat = 2.5
         static let activeFillAlpha: CGFloat = 0.08
         static let errorFillAlpha: CGFloat = 0.12
     }
+
+    /// The focused window's border once it settles, for drawn previews.
+    static let settledBorderWidth = Tuning.settledBorderWidth
+
+    /// How far a floater panel reaches past its window on each side: half
+    /// the stroke, plus room for the glow.
+    static let floaterPanelExpansion = FloaterOutlineGeometry.panelExpansion(
+        borderWidth: Tuning.floatingBorderWidth, glowRadius: Tuning.floatingGlowRadius)
 
     // The settled border keeps the active panel geometry, while an error
     // flash uses its wider stroke. Refreshes must preserve whichever
@@ -152,11 +250,12 @@ class FocusBorder {
         if let layer = glowView?.layer {
             layer.borderColor = focusedColor
             layer.backgroundColor = state == .active
-                ? focusedColor.copy(alpha: Tuning.activeFillAlpha)
+                ? Self.activeFill(for: focusedColor, flashesOnFocus: flashesOnFocus)
                 : CGColor.clear
         }
         for (_, border) in floatingPanels {
-            border.glowView.layer?.borderColor = floatingColor
+            border.outline.borderColor = floatingColor
+            border.outline.shadowColor = floatingColor
         }
         CATransaction.commit()
     }
@@ -240,8 +339,8 @@ class FocusBorder {
             panel = p
         }
 
-        // active state: tint fill + border, centered on window edge.
-        // settled re-show: outline only, straight away.
+        // active state: tint fill (unless the focus flash is off) + border,
+        // centered on window edge. settled re-show: outline only, straight away.
         if let layer = glowView?.layer {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -250,7 +349,7 @@ class FocusBorder {
             layer.cornerRadius = windowRadius + expansion
             layer.backgroundColor = settled
                 ? CGColor.clear
-                : accentCGColor.copy(alpha: Tuning.activeFillAlpha)
+                : Self.activeFill(for: accentCGColor, flashesOnFocus: flashesOnFocus)
             CATransaction.commit()
         }
 
@@ -317,10 +416,34 @@ class FocusBorder {
                 + focusedCornerRadiusExpansion
         }
         for (windowID, border) in floatingPanels {
-            border.glowView.layer?.cornerRadius = WindowCornerRadius.resolve(for: windowID)
-                + Tuning.floatingBorderWidth / 2
+            stampOutlineShape(border.outline, cornerRadius: WindowCornerRadius.resolve(for: windowID)
+                + Tuning.floatingBorderWidth / 2)
         }
         CATransaction.commit()
+    }
+
+    /// Switch whether the floater panels draw. `.none` fades them out now.
+    func setFloaterMarks(_ style: FloaterMarkStyle) {
+        mainThreadOnly()
+        floaterMarks = style
+        if style == .none { hideFloatingBorders() }
+    }
+
+    /// Synchronous snapshot for tests: the outline width of the floater
+    /// panel for `windowID`, or nil when it has none.
+    func currentFloaterOutlineWidth(for windowID: CGWindowID) -> CGFloat? {
+        floatingPanels[windowID]?.outline.borderWidth
+    }
+
+    /// Synchronous snapshot for tests: the floater outline's frame in its
+    /// panel, its corner radius, and its glow.
+    func currentFloaterOutline(for windowID: CGWindowID)
+        -> (panel: NSRect, outline: CGRect, cornerRadius: CGFloat,
+            glowRadius: CGFloat, glowOpacity: Float, glowColor: CGColor?, glowPath: CGPath?)? {
+        guard let border = floatingPanels[windowID] else { return nil }
+        let o = border.outline
+        return (border.panel.frame, o.frame, o.cornerRadius, o.shadowRadius, o.shadowOpacity,
+                o.shadowColor, o.shadowPath)
     }
 
     /// Synchronous style snapshot used by regression tests and diagnostics.
@@ -333,50 +456,87 @@ class FocusBorder {
     /// whose id is not present in the input — so a single call brings
     /// the floating-border set into agreement with the current
     /// floating-window set.
-    func updateFloatingBorders(_ frames: [CGWindowID: CGRect], color: CGColor) {
+    func updateFloatingBorders(_ incoming: [CGWindowID: CGRect], color: CGColor) {
         mainThreadOnly()
-        guard isEnabled else { return }
+        guard floaterMarks == .outline else { return }
+        var frames = incoming
+        if let drag = floaterDrag, frames[drag.id] != nil { frames[drag.id] = drag.frame }
         let visibleIDs = Set(frames.keys)
         let staleIDs = floatingPanels.keys.filter { !visibleIDs.contains($0) }
-        for windowID in staleIDs { hideFloatingBorder(for: windowID) }
+        for windowID in staleIDs {
+            // a floater a switch parked is gone from the screen already
+            if switchOutgoing.contains(windowID) {
+                dropFloatingBorder(for: windowID)
+            } else {
+                hideFloatingBorder(for: windowID)
+            }
+        }
 
         floaterFrames = frames
         let expansion = Tuning.floatingBorderWidth / 2
         for (windowID, frame) in frames {
-            let nsRect = panelRect(for: frame, expansion: expansion)
+            let nsRect = panelRect(for: frame, expansion: Self.floaterPanelExpansion)
             let windowRadius = WindowCornerRadius.resolve(for: windowID)
             let border: BorderPanel
-            let isNewPanel: Bool
             if let existing = floatingPanels[windowID] {
                 border = existing
                 border.panel.setFrame(nsRect, display: false)
-                positionGlowView(border.glowView, in: border.panel)
-                isNewPanel = false
+                positionFloaterViews(border)
             } else {
                 border = makeFloatingPanel(frame: nsRect)
                 floatingPanels[windowID] = border
-                isNewPanel = true
             }
 
-            if let layer = border.glowView.layer {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                layer.borderColor = color
-                layer.borderWidth = Tuning.floatingBorderWidth
-                layer.cornerRadius = windowRadius + expansion
-                layer.backgroundColor = CGColor.clear
-                CATransaction.commit()
-            }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let outline = border.outline
+            outline.borderColor = color
+            outline.borderWidth = Tuning.floatingBorderWidth
+            outline.backgroundColor = CGColor.clear
+            outline.shadowColor = color
+            outline.shadowOpacity = Tuning.floatingGlowOpacity
+            outline.shadowRadius = Tuning.floatingGlowRadius
+            outline.shadowOffset = .zero
+            stampOutlineShape(outline, cornerRadius: windowRadius + expansion)
+            CATransaction.commit()
 
+            // no fade in: a window that just floated, or came back with a
+            // workspace, is marked the moment it shows
             border.panel.alphaValue = 1.0
+            border.glowView.alphaValue = 1.0
             border.panel.orderFront(nil)
-            if isNewPanel {
-                fadeViewAlpha(border.glowView, from: 0, to: 1,
-                              duration: fadeDurationSec)
-            } else {
-                border.glowView.alphaValue = 1.0
-            }
         }
+    }
+
+    /// Move `windowID`'s outline to `frame` (CG) while the user drags the
+    /// window. Geometry only: no fade, no ordering. The dragged floater is
+    /// in front of everything, so its occlusion mask goes until the drag ends.
+    func followFloaterDrag(_ windowID: CGWindowID, to frame: CGRect) {
+        mainThreadOnly()
+        floaterDrag = (windowID, frame)
+        guard let border = floatingPanels[windowID] else { return }
+        floaterFrames[windowID] = frame
+        border.panel.setFrame(panelRect(for: frame, expansion: Self.floaterPanelExpansion), display: false)
+        positionFloaterViews(border)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        border.glowView.layer?.mask = nil
+        CATransaction.commit()
+    }
+
+    /// The drag ended. The refresh after the drop puts the outline on the
+    /// settled frame and masks it again.
+    func endFloaterDrag() {
+        mainThreadOnly()
+        floaterDrag = nil
+    }
+
+    /// The live drag frame the outline follows, nil when no drag is on. For tests.
+    var currentFloaterDrag: (id: CGWindowID, frame: CGRect)? { floaterDrag }
+
+    /// The floater panel's root layer, which carries the fade and the mask. For tests.
+    func currentFloaterGlowLayer(for windowID: CGWindowID) -> CALayer? {
+        floatingPanels[windowID]?.glowView.layer
     }
 
     /// Order out every floating-border panel with a fade and drop the cache.
@@ -389,6 +549,20 @@ class FocusBorder {
         floatingPanels.removeAll()
         floaterFrames.removeAll()
         for border in toFade { fadeOutAndOrderOut(border.panel, layer: border.glowView.layer, duration: fadeDurationSec) }
+    }
+
+    /// Start a workspace switch: until `endInstantSwitch`, the outline of a
+    /// floater in `outgoing` goes at once when a refresh no longer lists it,
+    /// instead of fading on the workspace that replaced it.
+    func beginInstantSwitch(outgoing: Set<CGWindowID>) {
+        mainThreadOnly()
+        switchOutgoing = outgoing
+    }
+
+    /// End the switch `beginInstantSwitch` started. Later removals fade.
+    func endInstantSwitch() {
+        mainThreadOnly()
+        switchOutgoing = []
     }
 
     /// Order out and forget the floating-border panel for `windowID`,
@@ -404,6 +578,64 @@ class FocusBorder {
         } else {
             border.panel.orderOut(nil)
         }
+    }
+
+    /// Order out `windowID`'s floater panel now, with no fade. A fade
+    /// runs only once the main thread is free; before a layout pass that
+    /// blocks it, the outline would sit on the old spot for the whole pass.
+    func dropFloatingBorder(for windowID: CGWindowID) {
+        mainThreadOnly()
+        guard let border = floatingPanels.removeValue(forKey: windowID) else { return }
+        floaterFrames.removeValue(forKey: windowID)
+        border.panel.orderOut(nil)
+    }
+
+    /// Move `windowID`'s outline to `frame` (CG), geometry only, when the
+    /// window moved: the window list's frame after the app said so. Its
+    /// occlusion mask was cut for the old frame, so it goes until the settle
+    /// refresh cuts a new one. A dragged floater keeps the newer frame for
+    /// the drag too.
+    func followFloater(_ windowID: CGWindowID, to frame: CGRect) {
+        mainThreadOnly()
+        guard let border = floatingPanels[windowID], floaterFrames[windowID] != frame else { return }
+        if floaterDrag?.id == windowID { floaterDrag = (windowID, frame) }
+        floaterFrames[windowID] = frame
+        border.panel.setFrame(panelRect(for: frame, expansion: Self.floaterPanelExpansion), display: false)
+        positionFloaterViews(border)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        border.glowView.layer?.mask = nil
+        CATransaction.commit()
+    }
+
+    /// The window the red flash marks, nil when no flash is up.
+    var errorFeedbackTarget: CGWindowID? { errorFeedback.isActive ? errorFeedbackWindowID : nil }
+
+    /// Move the red flash with its window, which can still be moving or
+    /// resizing into the frame a rollback wrote. The shake keeps going around
+    /// the new spot.
+    func followErrorFlash(_ windowID: CGWindowID, to frame: CGRect) {
+        mainThreadOnly()
+        guard errorFeedbackTarget == windowID, let p = panel, trackedWindowFrame != frame else { return }
+        trackedWindowFrame = frame
+        var nsRect = panelRect(for: frame, expansion: Tuning.errorBorderWidth / 2)
+        let shakeOffset = p.frame.origin.x - shakeBaseX
+        shakeBaseX = nsRect.origin.x
+        if shakeTimer != nil { nsRect.origin.x += shakeOffset }
+        p.setFrame(nsRect, display: false)
+        positionGlowView(in: p)
+    }
+
+    /// The window number of `windowID`'s outline panel while it is on
+    /// screen. The floater stand-in orders itself just below it.
+    func floaterOutlineWindowNumber(_ windowID: CGWindowID) -> Int? {
+        guard let panel = floatingPanels[windowID]?.panel, panel.isVisible else { return nil }
+        return panel.windowNumber
+    }
+
+    /// Where `windowID`'s floater outline sits now (CG), nil without one.
+    func floaterOutlineFrame(_ windowID: CGWindowID) -> CGRect? {
+        floatingPanels[windowID] == nil ? nil : floaterFrames[windowID]
     }
 
     /// Transition the focused-window panel from `active` (filled) to
@@ -429,12 +661,10 @@ class FocusBorder {
     /// Detaches `panel` and `glowView` synchronously — the captured
     /// reference keeps the old panel alive through the animation, while
     /// the next `show` builds a fresh panel rather than reusing the one
-    /// that is mid-fade. Cancels any pending settle or shake work.
-    ///
-    /// - Parameter animated: `false` orders the panel out at once. Used
-    ///   when the bordered window is about to leave the screen (workspace
-    ///   switch) — a fade would play over the windows arriving underneath.
-    func hide(animated: Bool = true) {
+    /// that is mid-fade. Cancels any pending settle or shake work. Without
+    /// `fade` the panel goes at once, for a pass about to block the main
+    /// thread, where a fade would only start once the pass ends.
+    func hide(fade: Bool = true) {
         mainThreadOnly()
         if errorFeedback.isActive {
             hyprLog(.notice, .border, "error feedback cancel: wid=\(errorFeedbackWindowID ?? 0)")
@@ -458,11 +688,8 @@ class FocusBorder {
         panel = nil
         glowView = nil
 
-        if animated {
-            fadeOutAndOrderOut(p, layer: glowLayer, duration: fadeDurationSec)
-        } else {
-            p.orderOut(nil)
-        }
+        guard fade else { p.orderOut(nil); return }
+        fadeOutAndOrderOut(p, layer: glowLayer, duration: fadeDurationSec)
     }
 
     /// Hide persistent focus chrome without interrupting one-shot rejection
@@ -549,7 +776,7 @@ class FocusBorder {
 
         // shake only the overlay; moving the AX window would invalidate the
         // verified frame that the rejected transaction just restored.
-        let panelBaseX = nsRect.origin.x
+        shakeBaseX = nsRect.origin.x
         restoreShakenWindow = { [weak self] in self?.onShakeRestore() }
         let offsets = Tuning.shakeOffsets
         let stepDuration = Tuning.shakeStepDurationSec
@@ -564,7 +791,7 @@ class FocusBorder {
             if step < offsets.count {
                 let offset = offsets[step]
                 var frame = p.frame
-                frame.origin.x = panelBaseX + offset
+                frame.origin.x = self.shakeBaseX + offset
                 p.setFrame(frame, display: false)
                 step += 1
             } else {
@@ -607,61 +834,46 @@ class FocusBorder {
     ///
     /// - Parameter focusedOccluders: rects of higher-z windows
     ///   overlapping the focused border.
-    /// - Parameter floaterOccluders: per-window occluder rects for
-    ///   floating borders.
-    func applyOcclusion(focusedOccluders: [CGRect], floaterOccluders: [CGWindowID: [CGRect]]) {
+    /// - Parameter floaterCuts: per floater, the windows above it
+    ///   (`FloaterStandInPlan.chromeCuts`), a floater's rounded.
+    func applyOcclusion(focusedOccluders: [CGRect], floaterCuts: [CGWindowID: [ChromeCut]]) {
         mainThreadOnly()
         if glideTarget != nil {
             glideOccluders = focusedOccluders
         } else if let frame = trackedWindowFrame, let glow = glowView {
             applyMask(to: glow, windowCGRect: frame,
                       expansion: Tuning.activeBorderWidth / 2,
-                      occluders: focusedOccluders)
+                      cuts: focusedOccluders.map { ChromeCut(rect: $0, rounded: false) })
         }
         for (wid, border) in floatingPanels {
             guard let frame = floaterFrames[wid] else { continue }
-            let occluders = floaterOccluders[wid] ?? []
+            // the dragged floater is in front; the cuts came from a stale list
+            let cuts = wid == floaterDrag?.id ? [] : floaterCuts[wid] ?? []
             applyMask(to: border.glowView, windowCGRect: frame,
-                      expansion: Tuning.floatingBorderWidth / 2,
-                      occluders: occluders)
+                      expansion: Self.floaterPanelExpansion, cuts: cuts)
         }
     }
 
     private func applyMask(to glow: NSView, windowCGRect: CGRect, expansion: CGFloat, occluders: [CGRect]) {
+        applyMask(to: glow, windowCGRect: windowCGRect, expansion: expansion,
+                  cuts: occluders.map { ChromeCut(rect: $0, rounded: false) })
+    }
+
+    /// Leave the cuts out of the panel: the glow view covers the window
+    /// plus `expansion` on every side.
+    private func applyMask(to glow: NSView, windowCGRect: CGRect, expansion: CGFloat, cuts: [ChromeCut]) {
         guard let layer = glow.layer else { return }
-        if occluders.isEmpty {
-            layer.mask = nil
-            return
-        }
+        ChromeCutMask.apply(to: layer, size: layer.bounds.size,
+                            topLeftCG: CGPoint(x: windowCGRect.minX - expansion, y: windowCGRect.minY - expansion),
+                            cuts: cuts, cornerRadius: WindowCornerRadius.global,
+                            scale: glow.window?.backingScaleFactor ?? 2)
+    }
 
-        // visible region in glow-local NS coords (lower-left origin).
-        // glow.bounds is the panel's content rect — `expansion` larger
-        // than the window on every side. translate each occluder from
-        // CG (top-down, screen origin) into glow-local NS:
-        //   x_local = occCG.minX - (windowCG.minX - expansion)
-        //   y_local = (windowCG.maxY + expansion) - occCG.maxY
-        var pieces: [NSRect] = [layer.bounds]
-        for occCG in occluders {
-            let occLocal = NSRect(
-                x: occCG.origin.x - (windowCGRect.origin.x - expansion),
-                y: (windowCGRect.maxY + expansion) - occCG.maxY,
-                width: occCG.width,
-                height: occCG.height)
-            pieces = pieces.flatMap { WindowStacking.subtract(occLocal, from: $0) }
-        }
-
-        let path = CGMutablePath()
-        for piece in pieces { path.addRect(piece) }
-
-        let mask = CAShapeLayer()
-        mask.frame = layer.bounds
-        mask.path = path
-        mask.fillColor = NSColor.white.cgColor
-        // disable implicit animations — mask updates can flicker otherwise
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        layer.mask = mask
-        CATransaction.commit()
+    /// Put `windowID`'s outline in front of every other floating-level
+    /// panel. Called back to front to stack the floaters' chrome.
+    func orderFloaterOutlineFront(_ windowID: CGWindowID) {
+        mainThreadOnly()
+        floatingPanels[windowID]?.panel.orderFront(nil)
     }
 
     // returns up to 4 strips representing `rect` minus `hole`.
@@ -764,8 +976,14 @@ class FocusBorder {
         let p = makeBasePanel(frame: frame)
         let glow = makeGlowView()
         p.contentView?.addSubview(glow)
-        positionGlowView(glow, in: p)
-        return BorderPanel(panel: p, glowView: glow)
+        // the glow is a shadow, so the stroke's layer must not clip. the
+        // root still clips, and the panel has room for the blur
+        let outline = CALayer()
+        outline.masksToBounds = false
+        glow.layer?.addSublayer(outline)
+        let border = BorderPanel(panel: p, glowView: glow, outline: outline)
+        positionFloaterViews(border)
+        return border
     }
 
     /// Layer-hosting glow view. We assign the CALayer BEFORE `wantsLayer`
@@ -880,6 +1098,7 @@ class FocusBorder {
         glowView = nil
         floatingPanels.removeAll()
         floaterFrames.removeAll()
+        floaterDrag = nil
         infoPanels.removeAll()
         renderedWindowID = nil
         trackedWindowFrame = nil
@@ -907,6 +1126,27 @@ class FocusBorder {
         // slightly larger than the window so the stroke (drawn inset
         // from glow's outer edge) lands centered on the window edge.
         glow.frame = content.bounds
+    }
+
+    /// Fill the floater panel with its glow view and inset the outline so
+    /// the stroke stays centered on the window edge.
+    private func positionFloaterViews(_ border: BorderPanel) {
+        positionGlowView(border.glowView, in: border.panel)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        border.outline.frame = FloaterOutlineGeometry.outlineFrame(
+            inPanelBounds: border.glowView.bounds, borderWidth: Tuning.floatingBorderWidth,
+            glowRadius: Tuning.floatingGlowRadius)
+        stampOutlineShape(border.outline, cornerRadius: border.outline.cornerRadius)
+        CATransaction.commit()
+    }
+
+    /// Corner radius plus the glow's explicit path: the stroke's own ring,
+    /// so the shadow never has to read the layer's contents.
+    private func stampOutlineShape(_ outline: CALayer, cornerRadius: CGFloat) {
+        outline.cornerRadius = cornerRadius
+        outline.shadowPath = FloaterOutlineGeometry.ringPath(
+            in: outline.bounds, cornerRadius: cornerRadius, borderWidth: Tuning.floatingBorderWidth)
     }
 
     // MARK: - fade helpers

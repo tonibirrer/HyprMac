@@ -32,7 +32,17 @@ struct FrameSizingConfiguration {
     var aggregateSafetySlack: CGFloat = 1
     var stableTolerance: CGFloat = 0.01
     var requiredStableSamples: Int = 2
+    /// How long a window stable off its target waits before it is judged,
+    /// counted from when its own last setter returned. An app like Dia
+    /// reports its old size for a while after a write.
     var minimumMismatchSettle: TimeInterval = 0.24
+    /// The same wait for a window the window server judges (see
+    /// `FrameSizingAttempt.Progress.serverJudged`). The server trails the
+    /// app: about 40 ms live with Dia, and no more than 300 ms in any probe.
+    /// A stable off-target frame counts as a failed write only after this
+    /// long, so a write that lands inside the pass is never called failed.
+    /// A pass whose budget ends first is a timeout, not a refusal.
+    var serverMismatchSettle: TimeInterval = 0.36
     var perCallTimeout: TimeInterval = 0.1
     /// Windows that move before they are sized. The engine picks them: a
     /// parked window, or one whose target is bigger than the screen it
@@ -53,6 +63,12 @@ struct FrameSizingConfiguration {
     /// target. Issue #43: a parked Ghostty window moved to a bottom slot hung
     /// below every screen and ignored both size writes.
     var stagingOrigins: [CGWindowID: CGPoint] = [:]
+    /// Windows that stay on their screen and are sized in the default
+    /// order, but from here: each moves to this origin first, with no
+    /// settle, so that its target size does not hang off the screen and get
+    /// clamped while it is written. Never a position-first window. See
+    /// `CrossScreenWriteOrder.decideInPlace`.
+    var inPlaceStagingOrigins: [CGWindowID: CGPoint] = [:]
     /// Restoration only. A rollback asks every window to go back where it
     /// was, so the question is per-window correspondence, not whether the
     /// result is a valid tiled arrangement. Originals that overlapped each

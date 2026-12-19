@@ -40,6 +40,7 @@ the cache and adds an unnecessary syscall on every conversion.
 | `HyprWindow.frame` (CG, from AX) | `NSPanel.setFrame` (NS) | `ns_y = primaryScreenHeight - cg_y - height` |
 | `screen.frame` (NS) | `DisplayManager.cgRect(for:)` (CG) | as above, applied to `visibleFrame` |
 | `CGWindowListCopyWindowInfo` bounds (CG) | overlap math against `screen.frame` (NS) | as above |
+| `HyprWindow.onScreenFrame` (CG, window list, else AX) | chrome panels, pointer warp, synthetic click | none: window-list bounds and AX frames share the CG top-left space |
 
 `DisplayManager` owns the canonical `cgRect(for screen: NSScreen)`
 helper. New code that needs a CG-space rect for a screen should call
@@ -81,7 +82,9 @@ schemes intentionally:
 - **User-facing per-monitor config** — keyed by
   `NSScreen.localizedName`. This includes
   `config.disabledMonitors`, `config.maxSplitsPerMonitor`,
-  `config.outerPaddingPerMonitor`, `config.workspaceMonitors`, and
+  `config.outerPaddingPerMonitor`, `config.workspaceMonitors`,
+  `config.workspaceMonitorsPerDisplaySet` (whose display sets are lists
+  of these names), and
   every per-monitor row in the settings UI. Config files written
   before a monitor unplug must continue to apply when that monitor
   reappears, so the key has to be stable across power events. The

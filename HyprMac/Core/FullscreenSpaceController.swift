@@ -41,6 +41,15 @@ final class FullscreenSpaceController {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
+    /// Workspaces whose fullscreen windows step aside while the workspace
+    /// is up (fork): the user picked one of its tiled windows with ⌘-Tab, the
+    /// Dock or a click, so the desktop shows and the tiles get the screen.
+    /// On the laptop alone a fullscreen window otherwise took the only
+    /// screen, and every app on its workspace stayed parked off screen. A
+    /// yield ends when the workspace goes out of view (`endYields`) or the
+    /// fullscreen window comes up again (`apply`).
+    private(set) var yielded: Set<Int> = []
+
     /// Apps whose window went fullscreen this run, and until when a new
     /// window of an app whose fullscreen window just went is held back.
     private var fullscreenBundles: Set<String> = []
@@ -90,6 +99,14 @@ final class FullscreenSpaceController {
         let newlyShown = members.byWindow.values
             .filter { $0.isShowing && !wasShowing.contains($0.windowID) }
             .sorted { $0.windowID < $1.windowID }
+        // the user brought the window back up: it takes its screen again
+        for workspace in Set(newlyShown.map(\.workspace)).intersection(yielded).sorted() {
+            yielded.remove(workspace)
+            hyprLog(.notice, .lifecycle, "fullscreen: ws\(workspace)'s fullscreen window came back up — it takes its screen again")
+        }
+        for workspace in yielded where members.members(onWorkspace: workspace).isEmpty {
+            yielded.remove(workspace)
+        }
         return Refresh(membershipChanged: !added.isEmpty || !removed.isEmpty, newlyShown: newlyShown)
     }
 
@@ -114,8 +131,25 @@ final class FullscreenSpaceController {
         return until.map { $0.timeIntervalSince(t) }
     }
 
+    /// Let `workspace`'s tiles have the screens its fullscreen windows take,
+    /// for as long as it stays up. Returns whether that changed anything.
+    @discardableResult
+    func yield(workspace: Int) -> Bool {
+        guard !members.members(onWorkspace: workspace).isEmpty,
+              yielded.insert(workspace).inserted else { return false }
+        hyprLog(.notice, .lifecycle, "fullscreen: ws\(workspace)'s fullscreen window steps aside — the user picked one of its tiles")
+        return true
+    }
+
+    /// End the yields of workspaces no longer up: the next switch to one
+    /// shows its fullscreen window again.
+    func endYields(keeping visibleWorkspaces: Set<Int>) {
+        yielded.formIntersection(visibleWorkspaces)
+    }
+
     /// The screens among `screens` that `workspace`'s fullscreen members take.
     func screensTaken(onWorkspace workspace: Int, among screens: [NSScreen]) -> [NSScreen] {
+        guard !yielded.contains(workspace) else { return [] }
         let taken = members.occupiedDisplays(onWorkspace: workspace)
         guard !taken.isEmpty else { return [] }
         return screens.filter { FullscreenSpaceReader.displayUUID(for: $0).map(taken.contains) ?? false }
@@ -169,7 +203,7 @@ final class FullscreenSpaceController {
     @discardableResult
     func present(workspace: Int, warpCursor: (CGRect) -> Void) -> Bool {
         let shown = members.members(onWorkspace: workspace)
-        guard !shown.isEmpty else { return false }
+        guard !shown.isEmpty, !yielded.contains(workspace) else { return false }
         for member in shown {
             NSRunningApplication(processIdentifier: member.pid)?.activate(options: [.activateIgnoringOtherApps])
         }
@@ -180,8 +214,8 @@ final class FullscreenSpaceController {
         return true
     }
 
-    /// Take every display that shows another workspace's fullscreen window
-    /// back to its desktop Space.
+    /// Take every display that shows another workspace's fullscreen window,
+    /// or `workspace`'s own while it yields, back to its desktop Space.
     ///
     /// Focusing a window on the display's desktop Space does it. When the
     /// window the switch focuses (`focused`) is on that display, its focus
@@ -193,7 +227,7 @@ final class FullscreenSpaceController {
         let displays = reader.displays()
         for display in displays where display.currentIsFullscreen {
             guard let member = members.byWindow.values.first(where: { $0.space == display.currentSpace }),
-                  member.workspace != workspace else { continue }
+                  member.workspace != workspace || yielded.contains(workspace) else { continue }
             if let focused, onDisplay(focused, display) { continue }
             guard let anchor = anchors.first(where: { window in
                 let spaces = reader.spaces(of: window.windowID)

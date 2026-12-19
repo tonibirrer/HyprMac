@@ -24,6 +24,12 @@ import Carbon
 /// work to main. Mutable chord/modifier state is guarded by `stateLock`
 /// (written from main on config changes, read per-keystroke on the tap
 /// thread). Callbacks (`onAction` etc.) always fire on main.
+///
+/// With Caps Lock as the Hypr key, a `PhysicalKeyMonitor` on the same
+/// thread reads the key itself. macOS
+/// sends an F18 release when Control comes up while Caps Lock is still
+/// held (#81); the monitor's answer lets the tap ignore it and end Hypr
+/// on the real release instead.
 class HotkeyManager {
     fileprivate var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -31,6 +37,28 @@ class HotkeyManager {
     private var tapRunLoop: CFRunLoop?
     private var healthCheckTimer: Timer?
     fileprivate let stateLock = NSLock()
+    // physical caps lock, for the F18 release macOS sends while it's held
+    private let physicalKeys: PhysicalCapsLockReading
+    private let hasKeyboardAccess: () -> Bool
+    // main thread only: last open failure logged, so retries stay quiet
+    private var lastPhysicalOpenFailure: IOReturn?
+
+    // "Double-tap Hypr to toggle Caps Lock". guarded by stateLock
+    private var doubleTapCapsLock = false
+    private var doubleTap = HyprDoubleTap()
+    private let now: () -> TimeInterval
+    private let toggleCapsLock: () -> Void
+
+    init(physicalKeys: PhysicalCapsLockReading = PhysicalKeyMonitor(),
+         hasKeyboardAccess: @escaping () -> Bool = { PhysicalKeyMonitor.hasAccess },
+         now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         toggleCapsLock: @escaping () -> Void = { DispatchQueue.main.async { KeyRemapper.toggleCapsLock() } }) {
+        self.physicalKeys = physicalKeys
+        self.hasKeyboardAccess = hasKeyboardAccess
+        self.now = now
+        self.toggleCapsLock = toggleCapsLock
+        physicalKeys.onRelease = { [weak self] in self?.physicalCapsLockReleased() }
+    }
 
     /// Fires for every recognized chord (Hypr + bound key).
     var onAction: ((Action) -> Void)?
@@ -48,6 +76,9 @@ class HotkeyManager {
 
     // physical key currently acting as the logical Hypr modifier
     fileprivate var hyprKeyDown = false
+    // an F18 release was ignored because Caps Lock was still held; the
+    // physical release ends this press
+    private var ignoredHyprRelease = false
     private var hyprKey: HyprKey = .capsLock
     private var pressedModifierKeyCodes: Set<UInt16> = []
 
@@ -104,9 +135,25 @@ class HotkeyManager {
         }
     }
 
+    /// Paused, the Hypr key is no longer swallowed (see `handleEvent`).
+    /// A key that stops being Hypr while paused also drops a press in
+    /// progress: its release may never arrive (Caps Lock's remap is being
+    /// removed), and a stuck Hypr would turn a typed P into a resume.
     func updateTilingEnabled(_ enabled: Bool) {
         stateLock.lock()
         tilingEnabled = enabled
+        if !enabled, !hyprKey.keepsShortcutsWhilePaused {
+            setHyprKeyDown(false)
+            ignoredHyprRelease = false
+        }
+        stateLock.unlock()
+    }
+
+    /// The "Double-tap Hypr to toggle Caps Lock" setting.
+    func updateDoubleTapCapsLock(_ on: Bool) {
+        stateLock.lock()
+        doubleTapCapsLock = on
+        doubleTap.reset()
         stateLock.unlock()
     }
 
@@ -122,7 +169,7 @@ class HotkeyManager {
     static func ignoresAutorepeat(_ action: Action) -> Bool {
         switch action {
         case .toggleTiling, .moveToNextEmptyWorkspace, .toggleMaximize, .runCommand, .retileAll,
-             .toggleSingleScreen, .toggleAccordion:
+             .toggleSingleScreen, .toggleAccordion, .showWindowRules:
             return true
         default:
             return false
@@ -143,11 +190,73 @@ class HotkeyManager {
     /// of the swap is not misinterpreted.
     func updateHyprKey(_ key: HyprKey) {
         stateLock.lock()
-        defer { stateLock.unlock() }
         hyprKey = key
         hyprKeyDown = false
+        ignoredHyprRelease = false
         pressedModifierKeyCodes.removeAll()
+        doubleTap.reset()
+        stateLock.unlock()
         hyprLog(.debug, .lifecycle, "hypr key set to \(key.displayName)")
+        refreshPhysicalKeyMonitor()
+    }
+
+    /// Run the physical Caps Lock monitor only while it matters: Caps Lock
+    /// is the Hypr key, the tap is running, and macOS lets us read
+    /// keyboards (it does whenever Accessibility is granted). Otherwise no
+    /// keyboard is opened and the tap behaves as it always has. Never asks
+    /// for access. Main thread, never under `stateLock`: closing the
+    /// manager can call back into `physicalCapsLockReleased`.
+    ///
+    /// `runLoop` defaults to the tap thread's; tests pass their own.
+    func refreshPhysicalKeyMonitor(runLoop: CFRunLoop? = nil) {
+        stateLock.lock()
+        let key = hyprKey
+        stateLock.unlock()
+        let loop = runLoop ?? tapRunLoop
+
+        guard key.usesCapsLockRemap, let loop else {
+            if physicalKeys.isActive {
+                stopPhysicalKeyMonitor(reason: "Hypr key is \(key.displayName)")
+            }
+            return
+        }
+
+        let granted = hasKeyboardAccess()
+        if physicalKeys.isActive {
+            // turned off while running: values may stop arriving, and a
+            // stale held state would swallow the real release
+            if !granted {
+                stopPhysicalKeyMonitor(reason: "keyboard access was revoked")
+            }
+            return
+        }
+        // no access: the old behavior, no prompt, no log
+        guard granted else { return }
+
+        let result = physicalKeys.start(on: loop)
+        if result == kIOReturnSuccess {
+            lastPhysicalOpenFailure = nil
+            hyprLog(.notice, .hotkey, "physical key monitor started")
+        } else {
+            // the old behavior until a later tick opens it
+            if lastPhysicalOpenFailure != result {
+                hyprLog(.notice, .hotkey, "physical key monitor failed to open (0x\(String(UInt32(bitPattern: result), radix: 16)))")
+            }
+            lastPhysicalOpenFailure = result
+        }
+    }
+
+    private func stopPhysicalKeyMonitor(reason: String) {
+        physicalKeys.stop()
+        hyprLog(.notice, .hotkey, "physical key monitor stopped — \(reason)")
+        // a release ignored before the stop would leave Hypr held with no
+        // physical up left to end it
+        stateLock.lock()
+        if ignoredHyprRelease {
+            ignoredHyprRelease = false
+            setHyprKeyDown(false)
+        }
+        stateLock.unlock()
     }
 
     /// Install the event tap on a dedicated thread's run loop.
@@ -202,6 +311,9 @@ class HotkeyManager {
         thread.start()
         ready.wait()
 
+        // scheduled on the tap's run loop, so a busy main thread can't
+        // delay a release either
+        refreshPhysicalKeyMonitor()
         startTapHealthCheck()
         hyprLog(.debug, .lifecycle, "event tap started on dedicated thread, \(keybinds.count) keybinds (\(hyprKey.displayName) = Hypr key)")
     }
@@ -211,6 +323,7 @@ class HotkeyManager {
     func stop() {
         healthCheckTimer?.invalidate()
         healthCheckTimer = nil
+        physicalKeys.stop()
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
         }
@@ -226,6 +339,7 @@ class HotkeyManager {
         stateLock.lock()
         eventTap = nil
         hyprKeyDown = false
+        ignoredHyprRelease = false
         pressedModifierKeyCodes.removeAll()
         stateLock.unlock()
     }
@@ -241,11 +355,14 @@ class HotkeyManager {
     /// Catch a silently dead tap. The callback re-enables on
     /// `tapDisabledByTimeout`, but a tap can also stop delivering with
     /// no disable event at all (re-sign race after rebuild, TCC flap) —
-    /// a non-nil tap is not a healthy tap. Cheap: one flag read per tick.
+    /// a non-nil tap is not a healthy tap. Cheap: one flag read per tick,
+    /// plus a keyboard access check while Caps Lock is the Hypr key, so
+    /// revoked access stops the physical monitor and a later grant starts it.
     private func startTapHealthCheck() {
         healthCheckTimer?.invalidate()
         let timer = Timer(timeInterval: 5.0, repeats: true) { [weak self] _ in
             guard let self, let tap = self.eventTap else { return }
+            self.refreshPhysicalKeyMonitor()
             if !CGEvent.tapIsEnabled(tap: tap) {
                 hyprLog(.notice, .hotkey, "health check found event tap disabled — re-enabling")
                 CGEvent.tapEnable(tap: tap, enable: true)
@@ -276,30 +393,46 @@ class HotkeyManager {
             hyprLog(.notice, .hotkey, "resetting stuck hyprKeyDown after tap interruption")
         }
         setHyprKeyDown(false)
+        ignoredHyprRelease = false
         pressedModifierKeyCodes.removeAll()
+        physicalKeys.reset()
     }
 
-    /// `true` when the HID layer currently reports the Hypr key as down.
-    /// Cheap syscall — one IOKit query.
-    ///
-    /// Returns `nil` when the answer can't be trusted — specifically when
-    /// the Caps Lock → F18 hidutil remap is active. The remap happens at
-    /// the IOKit layer, so the event tap sees F18 events while the session
-    /// state still reports F18 as up (no physical F18 is held). Querying
-    /// Caps Lock instead doesn't help — `kVK_CapsLock`'s session state
-    /// tracks the lock toggle, not the press state.
-    ///
-    /// Native modifier Hypr keys answer from the keyDown's own flags. The
-    /// tap swallows their flagsChanged, and `combinedSessionState` then
-    /// often reports them up mid-chord (54 of 151 Left Control chords were
-    /// dropped on 0.18.0). The keyDown flags come from the HID layer, so a
-    /// dropped keyUp still shows as the flag missing.
-    private func isHyprKeyActuallyDown(eventFlags: CGEventFlags) -> Bool? {
-        if hyprKey.usesCapsLockRemap { return nil }
-        if let nativeFlag = hyprKey.nativeModifierFlag {
-            return eventFlags.contains(nativeFlag)
+    /// The last physical Caps Lock came up, or its keyboard went away.
+    /// Ends a press whose F18 release was ignored. On a normal press this
+    /// lands a few ms before the F18 release and ends it a touch early.
+    /// Runs on the tap thread.
+    private func physicalCapsLockReleased() {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let wasIgnored = ignoredHyprRelease
+        ignoredHyprRelease = false
+        guard hyprKey.usesCapsLockRemap, hyprKeyDown else { return }
+        if wasIgnored {
+            hyprLog(.notice, .hotkey, "Caps Lock physically released — ending Hypr")
         }
-        return CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(hyprKey.keyCode))
+        setHyprKeyDown(false, released: true)
+    }
+
+    /// `true` when the Hypr key is known to be down, `false` when it is
+    /// known to be up, `nil` when nothing trustworthy can say.
+    ///
+    /// Only native modifier Hypr keys get an answer, read from the keyDown's
+    /// own flags. The tap swallows their flagsChanged, and
+    /// `combinedSessionState` then often reports them up mid-chord (54 of
+    /// 151 Left Control chords were dropped on 0.18.0). The keyDown flags
+    /// come from the HID layer, so a dropped keyUp still shows as the flag
+    /// missing.
+    ///
+    /// Every other Hypr key returns `nil`. `combinedSessionState` reports a
+    /// key as up once the tap swallows its keyDown, so asking it about F13–
+    /// F20, `\`, Tab or ` cleared every chord (#95). Under the Caps Lock →
+    /// F18 hidutil remap no physical F18 is held either, and `kVK_CapsLock`'s
+    /// session state tracks the lock toggle, not the press. These keys end
+    /// on their keyUp, with the sleep/wake/tap-disabled resets as backstop.
+    private func isHyprKeyActuallyDown(eventFlags: CGEventFlags) -> Bool? {
+        guard let nativeFlag = hyprKey.nativeModifierFlag else { return nil }
+        return eventFlags.contains(nativeFlag)
     }
 
     /// Runs on the tap thread, per keystroke. Holds `stateLock` for the
@@ -325,22 +458,41 @@ class HotkeyManager {
 
         // track the configured physical key as our logical Hypr modifier
         if keyCode == hyprKey.keyCode {
+            // paused: the key belongs to macOS again (#94). one that types
+            // is not Hypr at all until tiling resumes
+            if !tilingEnabled, !hyprKey.keepsShortcutsWhilePaused { return event }
             if type == .keyDown {
                 setHyprKeyDown(true)
             } else if type == .keyUp {
-                setHyprKeyDown(false)
+                // macOS sends this F18 release when Control comes up, even
+                // with Caps Lock still held. the keyboard itself knows better
+                if hyprKey.usesCapsLockRemap, physicalKeys.isActive, physicalKeys.isCapsLockDown {
+                    if hyprKeyDown && !ignoredHyprRelease {
+                        hyprLog(.notice, .hotkey, "ignoring Hypr release — Caps Lock is still physically held")
+                    }
+                    ignoredHyprRelease = hyprKeyDown
+                } else {
+                    ignoredHyprRelease = false
+                    setHyprKeyDown(false, released: true)
+                }
             } else if type == .flagsChanged, hyprKey.isNativeModifier {
-                setHyprKeyDown(pressedModifierKeyCodes.contains(keyCode))
+                setHyprKeyDown(pressedModifierKeyCodes.contains(keyCode), released: true)
             }
-            return nil // always swallow the Hypr key — it's our internal modifier
+            // swallowed while tiling is on: it's our internal modifier.
+            // paused it passes through and is only watched, so Hypr+P can resume
+            return tilingEnabled ? nil : event
         }
 
+        // another key or modifier going down makes this Hypr press a chord,
+        // and breaks up a double tap
+        if type != .keyUp { doubleTap.otherKeyDown() }
+
         // sanity check on every non-Hypr keyDown: if we think Hypr is held
-        // but the HID layer says it isn't, our state is stale (dropped keyUp
-        // from sleep, lock, modal sheet, etc.). clear before packing flags
-        // so this stroke doesn't get routed as a chord. only runs when the
-        // HID query is trustworthy — under the Caps→F18 remap it lies, so
-        // we fall back to the sleep/wake/tap-disabled paths there.
+        // but the keyDown's flags say it isn't, our state is stale (dropped
+        // keyUp from sleep, lock, modal sheet, etc.). clear before packing
+        // flags so this stroke doesn't get routed as a chord. only native
+        // modifier Hypr keys can answer; the rest fall back to their keyUp
+        // and the sleep/wake/tap-disabled paths.
         if type == .keyDown, hyprKeyDown, isHyprKeyActuallyDown(eventFlags: event.flags) == false {
             hyprLog(.notice, .hotkey, "stale hyprKeyDown detected on keyCode=\(keyCode) — HID says \(hyprKey.displayName) is up; clearing")
             setHyprKeyDown(false)
@@ -390,10 +542,24 @@ class HotkeyManager {
     }
 
     // assumes stateLock held. the onHyprKeyDown/Up callbacks fire async
-    // on main, outside the lock.
-    private func setHyprKeyDown(_ isDown: Bool) {
+    // on main, outside the lock. `released` marks the key really coming up;
+    // every other false is a reset and can't finish a double tap.
+    private func setHyprKeyDown(_ isDown: Bool, released: Bool = false) {
         let wasDown = hyprKeyDown
         hyprKeyDown = isDown
+        if isDown && !wasDown {
+            doubleTap.hyprDown(at: now())
+        } else if !isDown && wasDown {
+            if released {
+                // paused, Hypr shortcuts are all that is left of the key
+                if doubleTap.hyprUp(at: now()), doubleTapCapsLock, tilingEnabled {
+                    hyprLog(.notice, .hotkey, "double tap — toggling Caps Lock")
+                    toggleCapsLock()
+                }
+            } else {
+                doubleTap.reset()
+            }
+        }
         if isDown && !wasDown {
             hyprLog(.notice, .hotkey, "hypr ↓")
             DispatchQueue.main.async { [weak self] in
@@ -429,6 +595,51 @@ class HotkeyManager {
         } else {
             pressedModifierKeyCodes.insert(keyCode)
         }
+    }
+}
+
+/// Spots two lone taps of the Hypr key for "Double-tap Hypr to toggle
+/// Caps Lock". A tap is a press and release within `window` with no other
+/// key or modifier going down. Two taps count when the second press starts
+/// within `window` of the first release. A chord, a hold or a key in
+/// between starts over. Mouse buttons are not seen.
+struct HyprDoubleTap {
+    static let window: TimeInterval = 0.3
+
+    private var pressStart: TimeInterval?
+    private var used = false
+    private var lastTapEnd: TimeInterval?
+
+    mutating func hyprDown(at time: TimeInterval) {
+        pressStart = time
+        used = false
+    }
+
+    mutating func otherKeyDown() {
+        used = true
+        lastTapEnd = nil
+    }
+
+    /// true when this release completes a double tap
+    mutating func hyprUp(at time: TimeInterval) -> Bool {
+        guard let start = pressStart else { return false }
+        pressStart = nil
+        guard !used, time - start <= Self.window else {
+            lastTapEnd = nil
+            return false
+        }
+        if let last = lastTapEnd, start - last <= Self.window {
+            lastTapEnd = nil
+            return true
+        }
+        lastTapEnd = time
+        return false
+    }
+
+    mutating func reset() {
+        pressStart = nil
+        used = false
+        lastTapEnd = nil
     }
 }
 

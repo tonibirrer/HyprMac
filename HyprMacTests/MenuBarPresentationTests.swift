@@ -5,7 +5,23 @@ final class MenuBarPresentationTests: XCTestCase {
     func testWorkspaceGlyphsPreserveActiveOccupiedAndFloatingSemantics() {
         XCTAssertEqual(MenuBarPresentation.workspaceGlyphs(
             active: [1, 4], occupied: [1, 2, 3, 4], floating: [2, 4]),
-                       "■ ◇ □ ◆")
+                       "■ ○ □ ●")
+    }
+
+    // circles mark floating windows; the diamonds are gone everywhere
+    func testFloatingGlyphsAreCirclesNotDiamonds() {
+        XCTAssertEqual(HyprGlyph.workspaceShown, "■")
+        XCTAssertEqual(HyprGlyph.workspaceShownFloating, "●")
+        XCTAssertEqual(HyprGlyph.workspaceWaiting, "□")
+        XCTAssertEqual(HyprGlyph.workspaceWaitingFloating, "○")
+        XCTAssertEqual(HyprGlyph.workspaceEmpty, "·")
+        XCTAssertEqual(HyprGlyph.floatingMarker, "○")
+
+        let all = MenuBarPresentation.workspaceGlyphs(
+            active: [1, 2], occupied: [1, 2, 3, 4], floating: [2, 4])
+        XCTAssertEqual(all, "■ ● □ ○")
+        XCTAssertFalse(all.contains("◆"))
+        XCTAssertFalse(all.contains("◇"))
     }
 
     func testWorkspaceGlyphsKeepEmptySlotsThroughLastRelevantWorkspace() {
@@ -17,7 +33,7 @@ final class MenuBarPresentationTests: XCTestCase {
 
     func testWorkspaceGlyphsRepresentBothActiveMonitors() {
         XCTAssertEqual(MenuBarPresentation.workspaceGlyphs(
-            active: [2, 5], occupied: [], floating: [5]), "· ■ · · ◆")
+            active: [2, 5], occupied: [], floating: [5]), "· ■ · · ●")
     }
 
     func testTooltipNamesEachMonitorAndCurrentWorkspace() {
@@ -54,16 +70,181 @@ final class MenuBarPresentationTests: XCTestCase {
             monitors: [], scratchpadCount: 2))
     }
 
-    func testCompactIndicatorUsesGlyphDataWithoutManagerEnabledState() {
+    func testFullIndicatorUsesGlyphDataWithoutManagerEnabledState() {
         XCTAssertTrue(MenuBarPresentation.showsIndicator(
-            indicatorEnabled: true, hasData: true,
-            labelText: "■ · ◇", scratchpadCount: 0))
+            hasData: true, labelText: "■ · ○", scratchpadCount: 0))
+        XCTAssertTrue(MenuBarPresentation.showsIndicator(
+            hasData: true, labelText: "", scratchpadCount: 1))
         XCTAssertFalse(MenuBarPresentation.showsIndicator(
-            indicatorEnabled: false, hasData: true,
-            labelText: "■", scratchpadCount: 0))
-        XCTAssertFalse(MenuBarPresentation.showsIndicator(
-            indicatorEnabled: true, hasData: false,
-            labelText: "■", scratchpadCount: 0))
+            hasData: false, labelText: "■", scratchpadCount: 0))
+    }
+
+    func testCompactSymbolCoversWorkspaceOneAndTen() {
+        XCTAssertEqual(compactLabel(1), .symbol("1.square"))
+        XCTAssertEqual(compactLabel(10), .symbol("10.square"))
+    }
+
+    // every badge is one 20x20 template image so the item never changes width
+    func testCompactImageIsOneFixedSizeTemplate() {
+        for symbol in ["3.square", "3.circle", "10.square.fill", "10.circle.fill", "w.square", "z.circle.fill"] {
+            let image = MenuBarPresentation.compactImage(symbol: symbol)
+            XCTAssertEqual(image?.size, NSSize(width: 20, height: 20), symbol)
+            XCTAssertEqual(image?.isTemplate, true, symbol)
+        }
+        XCTAssertNil(MenuBarPresentation.compactImage(symbol: "not.a.real.symbol"))
+    }
+
+    func testSwitchedToWinsWhileShowing() {
+        XCTAssertEqual(focusedScreen(focused: 20, cursor: 1, switchedTo: 4), 0)
+    }
+
+    func testSwitchedToNoLongerShowingIsIgnored() {
+        XCTAssertEqual(focusedScreen(focused: 20, cursor: 0, switchedTo: 7), 1)
+        XCTAssertNil(focusedScreen(focused: 0, cursor: nil, visible: [], switchedTo: 3))
+    }
+
+    func testNoSwitchedToKeepsTheFocusRule() {
+        XCTAssertEqual(focusedScreen(focused: 20, cursor: 0, switchedTo: nil), 1)
+        XCTAssertEqual(focusedScreen(focused: 0, cursor: 1, switchedTo: nil), 1)
+    }
+
+    // the live log: monitor A switched to empty 3, focus still on a window on 2
+    func testEmptySwitchBeatsFocusOnOtherMonitor() {
+        XCTAssertEqual(focusedScreen(focused: 20, cursor: 1, visible: [3, 2], switchedTo: 3), 0)
+        XCTAssertEqual(focusedScreen(focused: 20, cursor: 0, visible: [3, 2], switchedTo: nil), 1)
+    }
+
+    // a one-letter name takes the number's place in the badge
+    func testCompactPutsAOneLetterNameInTheBadge() {
+        XCTAssertEqual(compactLabel(3, names: ["3": "R", "1": "W"]), .symbol("r.square"))
+        XCTAssertEqual(compactLabel(3, names: ["3": "r"]), .symbol("r.square"))
+        XCTAssertEqual(compactLabel(3, floating: true, maximized: true, names: ["3": " R "]),
+                       .symbol("r.circle.fill"))
+        XCTAssertEqual(compactLabel(3, names: ["3": "7"]), .symbol("7.square"))
+    }
+
+    // a longer name, or one character with no symbol, is text in full;
+    // the fullscreen icon sits beside it, and floating windows change nothing
+    func testCompactShowsAnyOtherNameAsText() {
+        XCTAssertEqual(compactLabel(3, floating: true, names: ["3": "terminal"]),
+                       .name("terminal", fullscreen: false))
+        XCTAssertEqual(compactLabel(3, maximized: true, names: ["3": "web"]), .name("web", fullscreen: true))
+        XCTAssertEqual(compactLabel(3, names: ["3": "Ж"]), .name("Ж", fullscreen: false))
+        XCTAssertEqual(compactLabel(3, names: ["3": "⌘"]), .name("⌘", fullscreen: false))
+    }
+
+    // no name, or a blank one, keeps the numbered badge
+    func testCompactKeepsTheNumberWithoutAName() {
+        XCTAssertEqual(compactLabel(3, floating: true, names: ["1": "W"]), .symbol("3.circle"))
+        XCTAssertEqual(compactLabel(3, maximized: true, names: ["3": "  "]), .symbol("3.square.fill"))
+    }
+
+    func testCompactSymbolShowsFloatingAndMaximizedStates() {
+        XCTAssertEqual(compactLabel(3), .symbol("3.square"))
+        XCTAssertEqual(compactLabel(3, floating: true), .symbol("3.circle"))
+        XCTAssertEqual(compactLabel(3, maximized: true), .symbol("3.square.fill"))
+        XCTAssertEqual(compactLabel(3, floating: true, maximized: true), .symbol("3.circle.fill"))
+    }
+
+    // the label for workspace `id` in that state, with these names
+    private func compactLabel(_ id: Int, floating: Bool = false, maximized: Bool = false,
+                              names: [String: String] = [:]) -> MenuBarCompactLabel {
+        MenuBarPresentation.compactLabel(
+            MenuBarCompactWorkspace(id: id, hasFloatingWindows: floating, isMaximized: maximized), names: names)
+    }
+
+    // two screens: the left shows 4 (windows 11, 12), the right shows 2
+    // (window 20). 7 is hidden and holds 70.
+    private func focusedScreen(focused: CGWindowID, cursor: Int?,
+                               visible: [Int] = [4, 2], switchedTo: Int? = nil) -> Int? {
+        StatusSnapshot.focusedScreenIndex(
+            visibleWorkspaces: visible,
+            assigned: [4: [11, 12], 2: [20], 7: [70]],
+            hidden: [],
+            focusedWindowID: focused,
+            cursorScreenIndex: cursor,
+            switchedTo: switchedTo)
+    }
+
+    func testFocusedWindowOnAShowingWorkspaceWins() {
+        XCTAssertEqual(focusedScreen(focused: 20, cursor: 0), 1)
+        XCTAssertEqual(focusedScreen(focused: 12, cursor: 1), 0)
+    }
+
+    func testFocusedWindowOnAHiddenWorkspaceFallsBackToTheCursorScreen() {
+        XCTAssertEqual(focusedScreen(focused: 70, cursor: 1), 1)
+    }
+
+    func testNoFocusedWindowUsesTheCursorScreen() {
+        XCTAssertEqual(focusedScreen(focused: 0, cursor: 1), 1)
+        XCTAssertEqual(focusedScreen(focused: 999, cursor: 0), 0)
+    }
+
+    func testNoCursorScreenUsesTheFirst() {
+        XCTAssertEqual(focusedScreen(focused: 0, cursor: nil), 0)
+        XCTAssertEqual(focusedScreen(focused: 0, cursor: 5), 0)
+        XCTAssertNil(focusedScreen(focused: 0, cursor: nil, visible: []))
+    }
+
+    // a hidden window still assigned to a showing workspace is not focus
+    func testHiddenFocusedWindowIsNotFocus() {
+        let index = StatusSnapshot.focusedScreenIndex(
+            visibleWorkspaces: [4, 2], assigned: [4: [11], 2: [20]], hidden: [11],
+            focusedWindowID: 11, cursorScreenIndex: 1)
+        XCTAssertEqual(index, 1)
+    }
+
+    // index based: two monitors of one model with the same name stay apart
+    func testSameNamedScreensAreToldApartByIndex() {
+        let input = StatusSnapshot.Input(
+            screens: [.init(name: "DELL", visibleWorkspace: 4), .init(name: "DELL", visibleWorkspace: 2)],
+            homeScreens: [:], assigned: [4: [11], 2: [20]], scratchpad: [], scratchpadVisible: false,
+            hidden: [], floating: [], focusedWindowID: 20, cursorScreen: "DELL", apps: [:], names: [:])
+        XCTAssertEqual(StatusSnapshot.build(input).focusedWorkspace, 2)
+        XCTAssertEqual(focusedScreen(focused: 0, cursor: 1), 1)
+    }
+
+    func testCompactSymbolForTheChosenWorkspace() {
+        let floating: Set<Int> = [2]
+        let maximized: Set<Int> = [4]
+        let labels = [4, 2].map {
+            compactLabel($0, floating: floating.contains($0), maximized: maximized.contains($0))
+        }
+        XCTAssertEqual(labels, [.symbol("4.square.fill"), .symbol("2.circle")])
+        XCTAssertEqual(focusedScreen(focused: 20, cursor: 0).map { labels[$0] }, .symbol("2.circle"))
+        XCTAssertEqual(focusedScreen(focused: 0, cursor: 0).map { labels[$0] }, .symbol("4.square.fill"))
+    }
+
+    // a burst of moves schedules one check; the next move after it schedules another
+    func testCursorScreenWatchSchedulesOneCheckPerBurst() {
+        var watch = CursorScreenWatch()
+        XCTAssertEqual(CursorScreenWatch.delay, 0.25)
+        XCTAssertTrue(watch.noteMove())
+        XCTAssertFalse(watch.noteMove())
+        XCTAssertFalse(watch.noteMove())
+        XCTAssertTrue(watch.checkScheduled)
+        _ = watch.check(screen: 1)
+        XCTAssertFalse(watch.checkScheduled)
+        XCTAssertTrue(watch.noteMove())
+    }
+
+    func testCursorScreenWatchReportsOnlyAChange() {
+        var watch = CursorScreenWatch()
+        XCTAssertTrue(watch.check(screen: 1))
+        XCTAssertFalse(watch.check(screen: 1))
+        XCTAssertTrue(watch.check(screen: 2))
+        XCTAssertFalse(watch.check(screen: 2))
+        XCTAssertTrue(watch.check(screen: 1))
+    }
+
+    func testMenuBarStyleMigratesFromOldToggles() {
+        XCTAssertEqual(MenuBarStyle.migrated(showIcon: false, showIndicator: true), .hidden)
+        XCTAssertEqual(MenuBarStyle.migrated(showIcon: true, showIndicator: false), .compact)
+        XCTAssertEqual(MenuBarStyle.migrated(showIcon: true, showIndicator: true), .full)
+    }
+
+    func testMenuBarStyleMigrationIgnoresIndicatorWhenIconIsOff() {
+        XCTAssertEqual(MenuBarStyle.migrated(showIcon: false, showIndicator: false), .hidden)
     }
 
     func testMonitorSnapshotCarriesActionableWorkspaceBadgeState() {
@@ -86,6 +267,55 @@ final class MenuBarPresentationTests: XCTestCase {
             [1, 2, 3, 4, 5],
             [6, 7, 8, 9, 10]
         ])
+    }
+
+    func testTheUpdateRowIsAPlainCheckUntilAnUpdateIsPending() {
+        XCTAssertEqual(MenuBarPresentation.updateRow(for: nil, currentVersion: "0.25.1"),
+                       .init(title: "Check for updates…", icon: "arrow.down.circle",
+                             version: "v0.25.1", highlighted: false))
+    }
+
+    // a pending update takes over the row and shows the version it brings
+    func testTheUpdateRowNamesThePendingUpdate() {
+        XCTAssertEqual(MenuBarPresentation.updateRow(for: .available(version: "0.26.0"), currentVersion: "0.25.1"),
+                       .init(title: "Update available", icon: "arrow.down.circle.fill",
+                             version: "v0.26.0", highlighted: true))
+        XCTAssertEqual(MenuBarPresentation.updateRow(for: .ready(version: "0.26.0"), currentVersion: "0.25.1"),
+                       .init(title: "Restart to update", icon: "arrow.clockwise.circle.fill",
+                             version: "v0.26.0", highlighted: true))
+    }
+
+    // an external manager replaces the update row with who updates HyprMac
+    func testTheManagedUpdatesRowNamesWhoUpdates() {
+        XCTAssertEqual(MenuBarPresentation.managedUpdatesTitle(nixInstall: true),
+                       "Updates are managed by Nix")
+        XCTAssertEqual(MenuBarPresentation.managedUpdatesTitle(nixInstall: false),
+                       "Updates are managed by your package manager")
+    }
+
+    // the Updates panel keeps the menu's wording; only the key can be undone
+    func testTheManagedUpdatesPanelSaysHowToTurnTheUpdaterBackOn() {
+        XCTAssertEqual(MenuBarPresentation.managedUpdatesHint(nixInstall: true),
+                       "Update HyprMac through Nix.")
+        XCTAssertNil(MenuBarPresentation.updaterBackOnCommand(nixInstall: true))
+        XCTAssertEqual(MenuBarPresentation.managedUpdatesHint(nixInstall: false),
+                       "To turn the in-app updater back on, run this in Terminal, then quit and reopen HyprMac.")
+        XCTAssertEqual(MenuBarPresentation.updaterBackOnCommand(nixInstall: false),
+                       "defaults delete com.zachgray.HyprMac HyprMacUpdatesManagedExternally")
+    }
+
+    func testTheMenuBarDotSaysWhatIsPending() {
+        XCTAssertEqual(MenuBarPresentation.updateHelp(for: .available(version: "0.26.0")),
+                       "HyprMac 0.26.0 is available")
+        XCTAssertEqual(MenuBarPresentation.updateHelp(for: .ready(version: "0.26.0")),
+                       "HyprMac 0.26.0 is ready to install")
+        XCTAssertEqual(UpdateNotice.ready(version: "0.26.0").version, "0.26.0")
+    }
+
+    // the menu bar draws label text at its own size, so the mark is a
+    // glyph that is small at any size
+    func testTheMenuBarDotIsABullet() {
+        XCTAssertEqual(MenuBarUpdateDot.glyph, "•")
     }
 
     private func monitor(_ id: Int, _ name: String, workspace: Int,

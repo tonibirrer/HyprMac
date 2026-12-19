@@ -1,5 +1,5 @@
 // "App Rules" panel (fork): per-app effects beside upstream's workspace
-// pins (Settings → General → Pin apps to workspaces). A rule can give the
+// pins (Settings → Workspaces → Pin apps). A rule can give the
 // app a tile sort priority — higher keeps its tiles further top-left,
 // lower further bottom-right — honor its own activations, make it sticky
 // (Hyprland's `pin`): its windows follow the user across every workspace
@@ -8,13 +8,13 @@
 
 import SwiftUI
 
-/// Per-app effect list, shown on the Layout tab.
+/// Per-app effect list, shown in Settings → Tiling.
 struct AppRulesPanel: View {
     @ObservedObject var config = UserConfig.shared
 
     var body: some View {
         HyprPanel("App Rules",
-                  footer: "Workspace pins live in General → Pin apps to workspaces. \"Activate\" honors the app's activation requests (URL opens) even without a user gesture. \"Sticky\" shows the app on every workspace that opts in (Workspaces panel below). \"Full height\" always gives the app a full-height column — other windows stack beside it, never above or below. Sort keeps the app's tiles in order: higher = top-left, lower = bottom-right.") {
+                  footer: "Workspace pins live in Workspaces → Pin apps. \"Activate\" honors the app's activation requests (URL opens) even without a user gesture. \"Sticky\" shows the app on every workspace that opts in (Settings → Workspaces). \"Full height\" always gives the app a full-height column — other windows stack beside it, never above or below. Sort keeps the app's tiles in order: higher = top-left, lower = bottom-right.") {
             if config.appRules.isEmpty {
                 HyprRow("No rules", icon: "circle.dashed",
                         subtitle: "Apps tile in insertion order", divider: false) { EmptyView() }

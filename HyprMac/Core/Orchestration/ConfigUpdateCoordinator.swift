@@ -12,8 +12,10 @@ struct RuntimeConfigState: Equatable {
     let disabledMonitors: Set<String>
     let outerPaddingPerMonitor: [String: EdgePadding]
     let workspaceMonitors: [String: [Int]]
+    let workspaceMonitorsPerDisplaySet: [DisplaySetWorkspaces]
     let overlayAppearance: OverlayAppearance
     let showFocusBorder: Bool
+    let focusBorderFlash: Bool
     let focusBorderColorHex: String?
     let floatingBorderColorHex: String?
     let focusBracketStyle: FocusBracketStyle
@@ -27,6 +29,7 @@ struct RuntimeConfigState: Equatable {
     let windowCornerRadius: CGFloat
     let scratchpadTileByDefault: Bool
     let scratchpadRegionInset: CGFloat
+    let doubleTapHyprTogglesCapsLock: Bool
 
     init(
         enabled: Bool, keybinds: [Keybind], hyprKey: HyprKey,
@@ -34,15 +37,19 @@ struct RuntimeConfigState: Equatable {
         maxSplitsPerMonitor: [String: Int], disabledMonitors: Set<String>,
         outerPaddingPerMonitor: [String: EdgePadding] = [:],
         workspaceMonitors: [String: [Int]] = [:],
+        workspaceMonitorsPerDisplaySet: [DisplaySetWorkspaces] = [],
         overlayAppearance: OverlayAppearance = UserConfigDefaults.overlayAppearance,
-        showFocusBorder: Bool, focusBorderColorHex: String?, floatingBorderColorHex: String?,
+        showFocusBorder: Bool,
+        focusBorderFlash: Bool = UserConfigDefaults.focusBorderFlash,
+        focusBorderColorHex: String?, floatingBorderColorHex: String?,
         focusBracketStyle: FocusBracketStyle, focusBracketColorHex: String?,
         focusBracketRadius: CGFloat,
         focusBracketThickness: CGFloat,
         focusBracketLength: CGFloat = UserConfigDefaults.focusBracketLength,
         dimInactiveWindows: Bool, dimIntensity: Double, chromeFadeDurationSec: Double,
         windowCornerRadius: CGFloat, scratchpadTileByDefault: Bool,
-        scratchpadRegionInset: CGFloat
+        scratchpadRegionInset: CGFloat,
+        doubleTapHyprTogglesCapsLock: Bool = UserConfigDefaults.doubleTapHyprTogglesCapsLock
     ) {
         self.enabled = enabled
         self.keybinds = keybinds
@@ -53,8 +60,10 @@ struct RuntimeConfigState: Equatable {
         self.disabledMonitors = disabledMonitors
         self.outerPaddingPerMonitor = outerPaddingPerMonitor
         self.workspaceMonitors = workspaceMonitors
+        self.workspaceMonitorsPerDisplaySet = workspaceMonitorsPerDisplaySet
         self.overlayAppearance = overlayAppearance
         self.showFocusBorder = showFocusBorder
+        self.focusBorderFlash = focusBorderFlash
         self.focusBorderColorHex = focusBorderColorHex
         self.floatingBorderColorHex = floatingBorderColorHex
         self.focusBracketStyle = focusBracketStyle
@@ -68,6 +77,7 @@ struct RuntimeConfigState: Equatable {
         self.windowCornerRadius = windowCornerRadius
         self.scratchpadTileByDefault = scratchpadTileByDefault
         self.scratchpadRegionInset = scratchpadRegionInset
+        self.doubleTapHyprTogglesCapsLock = doubleTapHyprTogglesCapsLock
     }
 
     init(_ config: UserConfig) {
@@ -78,8 +88,10 @@ struct RuntimeConfigState: Equatable {
             disabledMonitors: config.disabledMonitors,
             outerPaddingPerMonitor: config.outerPaddingPerMonitor,
             workspaceMonitors: config.workspaceMonitors,
+            workspaceMonitorsPerDisplaySet: config.workspaceMonitorsPerDisplaySet,
             overlayAppearance: config.overlayAppearance,
             showFocusBorder: config.showFocusBorder,
+            focusBorderFlash: config.focusBorderFlash,
             focusBorderColorHex: config.focusBorderColorHex,
             floatingBorderColorHex: config.floatingBorderColorHex,
             focusBracketStyle: config.focusBracketStyle,
@@ -92,7 +104,8 @@ struct RuntimeConfigState: Equatable {
             chromeFadeDurationSec: config.chromeFadeDurationSec,
             windowCornerRadius: config.windowCornerRadius,
             scratchpadTileByDefault: config.scratchpadTileByDefault,
-            scratchpadRegionInset: config.scratchpadRegionInset)
+            scratchpadRegionInset: config.scratchpadRegionInset,
+            doubleTapHyprTogglesCapsLock: config.doubleTapHyprTogglesCapsLock)
     }
 }
 
@@ -106,6 +119,7 @@ struct ChromeConfigChanges: OptionSet, Equatable {
     static let windowCornerRadius = Self(rawValue: 1 << 4)
     static let bracketAppearance = Self(rawValue: 1 << 5)
     static let overlayAppearance = Self(rawValue: 1 << 6)
+    static let focusFlash = Self(rawValue: 1 << 7)
 }
 
 enum FocusBracketAppearanceUpdate {
@@ -129,10 +143,13 @@ final class ConfigUpdateCoordinator {
     var onMaximumSplits: ([String: Int]) -> Void = { _ in }
     var onDisabledMonitors: (Set<String>) -> Void = { _ in }
     var onOuterPaddingOverride: ([String: EdgePadding]) -> Void = { _ in }
-    var onWorkspaceMonitors: ([String: [Int]]) -> Void = { _ in }
+    // the fallback mapping and the per-display-set ones, together: either
+    // changing is one reconcile
+    var onWorkspaceMonitors: ([String: [Int]], [DisplaySetWorkspaces]) -> Void = { _, _ in }
     var onChrome: (RuntimeConfigState, ChromeConfigChanges) -> Void = { _, _ in }
     var onScratchpadRegion: (CGFloat) -> Void = { _ in }
     var onScratchpadEntryMode: (Bool) -> Void = { _ in }
+    var onDoubleTapCapsLock: (Bool) -> Void = { _ in }
 
     private var current: RuntimeConfigState
     private var observation: AnyCancellable?
@@ -169,12 +186,14 @@ final class ConfigUpdateCoordinator {
         if next.outerPaddingPerMonitor != previous.outerPaddingPerMonitor {
             onOuterPaddingOverride(next.outerPaddingPerMonitor)
         }
-        if next.workspaceMonitors != previous.workspaceMonitors {
-            onWorkspaceMonitors(next.workspaceMonitors)
+        if next.workspaceMonitors != previous.workspaceMonitors
+            || next.workspaceMonitorsPerDisplaySet != previous.workspaceMonitorsPerDisplaySet {
+            onWorkspaceMonitors(next.workspaceMonitors, next.workspaceMonitorsPerDisplaySet)
         }
 
         var chrome: ChromeConfigChanges = []
         if next.showFocusBorder != previous.showFocusBorder { chrome.insert(.visibility) }
+        if next.focusBorderFlash != previous.focusBorderFlash { chrome.insert(.focusFlash) }
         if next.focusBorderColorHex != previous.focusBorderColorHex
             || next.floatingBorderColorHex != previous.floatingBorderColorHex {
             chrome.insert(.colors)
@@ -206,6 +225,9 @@ final class ConfigUpdateCoordinator {
         }
         if next.scratchpadTileByDefault != previous.scratchpadTileByDefault {
             onScratchpadEntryMode(next.scratchpadTileByDefault)
+        }
+        if next.doubleTapHyprTogglesCapsLock != previous.doubleTapHyprTogglesCapsLock {
+            onDoubleTapCapsLock(next.doubleTapHyprTogglesCapsLock)
         }
     }
 }

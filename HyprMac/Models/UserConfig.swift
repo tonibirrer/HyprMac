@@ -50,6 +50,15 @@ class UserConfig: ObservableObject {
     @Published var keepCursorOnWorkspaceSwitch: Bool {
         didSet { persistRuntimeChange() }
     }
+    /// A covered floater shows through a HyprMac stand-in panel above the
+    /// tiles (`FloaterStandIn`). Off by default.
+    @Published var keepFloatingWindowsInFront: Bool {
+        didSet { persistRuntimeChange() }
+    }
+    /// Two quick taps of the Hypr key alone toggle Caps Lock. Off by default.
+    @Published var doubleTapHyprTogglesCapsLock: Bool {
+        didSet { persistRuntimeChange() }
+    }
     @Published var animateFocusIndicator: Bool {
         didSet { persistRuntimeChange() }
     }
@@ -60,7 +69,11 @@ class UserConfig: ObservableObject {
         didSet { persistRuntimeChange() }
     }
     @Published var excludedBundleIDs: Set<String> {
-        didSet { persistRuntimeChange() }
+        didSet {
+            guard !isReloading else { return }
+            persistRuntimeChange()
+            floatingRulesEdited.send()
+        }
     }
     @Published var showMenuBarIndicator: Bool {
         didSet { persistRuntimeChange() }
@@ -110,11 +123,20 @@ class UserConfig: ObservableObject {
     @Published var outerPaddingPerMonitor: [String: EdgePadding] {
         didSet { persistRuntimeChange() }
     }
-    // monitor name → workspaces that live there. empty = the formula homes
+    // monitor name → workspaces that live there. empty = the formula homes.
+    // hand-written or Nix only now; the fallback for display sets below
     @Published var workspaceMonitors: [String: [Int]] {
         didSet { persistRuntimeChange() }
     }
+    // the mapping per set of connected displays. Settings edits this
+    @Published var workspaceMonitorsPerDisplaySet: [DisplaySetWorkspaces] {
+        didSet { persistRuntimeChange() }
+    }
     @Published var showFocusBorder: Bool {
+        didSet { persistRuntimeChange() }
+    }
+    // the window border tints the window briefly when focus lands on it
+    @Published var focusBorderFlash: Bool {
         didSet { persistRuntimeChange() }
     }
     // hex string like "007AFF" — nil means brand cyan
@@ -229,6 +251,25 @@ class UserConfig: ObservableObject {
         didSet { guard !isReloading else { return }; save() }
     }
 
+    // float and tile rules beyond the app-wide float list in
+    // excludedBundleIDs. WindowManager watches both lists and re-applies a
+    // change to the open windows it touches
+    @Published var floatingRules: [FloatingRule] {
+        didSet {
+            guard !isReloading else { return }
+            save()
+            floatingRulesEdited.send()
+        }
+    }
+
+    /// A float or tile rule edit made on this Mac (Settings, the menu bar,
+    /// an action). Open windows follow it at once.
+    let floatingRulesEdited = PassthroughSubject<Void, Never>()
+    /// The rules were replaced by a reload from disk (iCloud, Nix, a hand
+    /// edit) or a reset. As before rules existed, that reaches new windows,
+    /// Hypr+T and Retile All, and moves nothing open.
+    let floatingRulesReloaded = PassthroughSubject<Void, Never>()
+
     // custom names for workspaces 1–10, keyed "1"…"10". display only:
     // every reader looks it up through `workspaceDisplayName`
     // one accent for the overlays. nil keeps the brand cyan and magenta pair
@@ -258,12 +299,62 @@ class UserConfig: ObservableObject {
     // iCloud sync state — stored in UserDefaults, not config.json
     @Published var iCloudSyncEnabled: Bool {
         didSet {
-            UserDefaults.standard.set(iCloudSyncEnabled, forKey: "iCloudSyncEnabled")
+            // another tool's link or folder is not ours to move into iCloud.
+            // the switch goes back off, so it never shows a sync that isn't
+            // happening. setting it here doesn't run didSet again
+            if iCloudSyncEnabled, store.isLinkedByAnotherTool {
+                iCloudSyncEnabled = false
+            }
             if iCloudSyncEnabled {
-                store.enableICloudSync(snapshot: { [weak self] in self?.makeSavedConfig() ?? .empty })
+                // joined a copy already in iCloud: its settings are the live ones now
+                if store.enableICloudSync(snapshot: { [weak self] in self?.makeSavedConfig() ?? .empty },
+                                          cloudWins: !joinUsesThisMac) {
+                    reloadFromDisk()
+                }
+                // nothing set up, say a copy in iCloud not downloaded yet. the
+                // switch must not show a sync that isn't happening
+                if !store.isLinkedToICloud { iCloudSyncEnabled = false }
             } else {
                 store.disableICloudSync(snapshot: { [weak self] in self?.makeSavedConfig() ?? .empty })
             }
+            UserDefaults.standard.set(iCloudSyncEnabled, forKey: "iCloudSyncEnabled")
+        }
+    }
+
+    private var joinUsesThisMac = false
+
+    // the path changed while running: another tool's link, or a file that
+    // can't be written, took the place of the iCloud link. the switch and
+    // its preference follow the disk, as at launch
+    private func matchSyncSwitchToDisk() {
+        guard iCloudSyncEnabled, isICloudSyncLocked, !store.isLinkedToICloud else { return }
+        iCloudSyncEnabled = false
+    }
+
+    /// Turns sync on after the user picked a side, when this Mac and iCloud
+    /// hold different settings. The other side is kept as config.json.replaced.
+    func turnOnICloudSync(usingThisMac: Bool) {
+        joinUsesThisMac = usingThisMac
+        iCloudSyncEnabled = true
+        joinUsesThisMac = false
+    }
+
+    /// True when turning sync on should ask which settings to keep.
+    var iCloudCopyDiffersFromLocal: Bool { store.iCloudCopyDiffersFromLocal }
+
+    static let showDockIconKey = "showDockIcon"
+    // old per Mac on/off for the menu bar item. only read to migrate
+    static let showMenuBarIconKey = "showMenuBarIcon"
+    // per Mac too. read through @AppStorage by the menu bar scene and the
+    // Settings picker; a direct UserDefaults write can miss the first update
+    static let menuBarStyleKey = "menuBarStyle"
+
+    // per Mac like iCloud sync: stored in UserDefaults, not config.json.
+    // off (the default) keeps HyprMac out of the Dock; AppDelegate applies it
+    @Published var showDockIcon: Bool {
+        didSet {
+            UserDefaults.standard.set(showDockIcon, forKey: Self.showDockIconKey)
+            NotificationCenter.default.post(name: .hyprMacDockIconChanged, object: nil)
         }
     }
 
@@ -278,21 +369,39 @@ class UserConfig: ObservableObject {
     private var isReloading = false
 
     private let store: ConfigStore
+    /// config.json was there (readable or not) when this launch loaded it,
+    /// or the iCloud relink brought in one from another Mac. Onboarding shows
+    /// only when it wasn't, among other signs.
+    private(set) var hadConfigFileAtLoad: Bool
 
     var configURL: URL { store.localConfigURL }
 
     var isICloudDriveAvailable: Bool { store.isICloudDriveAvailable }
 
+    /// True when a config file can't be saved, as when Nix manages it.
+    /// Changes made in Settings then last until the next load.
+    var isConfigReadOnly: Bool { store.isConfigReadOnly || store.isMonitorConfigReadOnly }
+
+    /// True when the iCloud switch can't be used: the config is read-only,
+    /// or another tool put it where it is.
+    var isICloudSyncLocked: Bool { store.isConfigReadOnly || store.isLinkedByAnotherTool }
+
     /// `repairsOnLaunch: false` skips the iCloud relink and the monitor-file
     /// migration, the only writes a launch makes before anything changes.
     init(store: ConfigStore = ConfigStore(),
          iCloudSyncEnabled: Bool = RuntimeVariant.inheritedBool(forKey: "iCloudSyncEnabled"),
-         repairsOnLaunch: Bool = true) {
+         showDockIcon: Bool = RuntimeVariant.inheritedBool(forKey: UserConfig.showDockIconKey),
+         repairsOnLaunch: Bool = true,
+         freshInstall: Bool = RuntimeVariant.looksLikeFreshInstall()) {
         self.store = store
-        self.iCloudSyncEnabled = iCloudSyncEnabled
+        self.iCloudSyncEnabled = iCloudSyncEnabled && !store.isLinkedByAnotherTool
+        self.showDockIcon = showDockIcon
 
         let monitorConfig = store.loadSavedMonitorConfig()
-        let savedConfig = store.loadSavedConfig()
+        let savedRead = store.readSavedConfig()
+        let savedConfig = savedRead.value
+        // an unreadable file still means this Mac ran HyprMac before
+        if case .missing = savedRead { self.hadConfigFileAtLoad = false } else { self.hadConfigFileAtLoad = true }
         // local-only from the start, so the synced config has nothing to migrate.
         // set before the other stored properties: once init is complete, the
         // optional hook command goes through its setter and didSet saves
@@ -308,6 +417,8 @@ class UserConfig: ObservableObject {
             self.enabled = saved.enabled
             self.focusFollowsMouse = saved.focusFollowsMouse ?? UserConfigDefaults.focusFollowsMouse
             self.keepCursorOnWorkspaceSwitch = saved.keepCursorOnWorkspaceSwitch ?? UserConfigDefaults.keepCursorOnWorkspaceSwitch
+            self.keepFloatingWindowsInFront = saved.keepFloatingWindowsInFront ?? UserConfigDefaults.keepFloatingWindowsInFront
+            self.doubleTapHyprTogglesCapsLock = saved.doubleTapHyprTogglesCapsLock ?? UserConfigDefaults.doubleTapHyprTogglesCapsLock
             self.animateFocusIndicator = saved.animateFocusIndicator ?? UserConfigDefaults.animateFocusIndicator
             self.mouseHoverPollHz = saved.mouseHoverPollHz ?? UserConfigDefaults.mouseHoverPollHz
             self.hyprKey = saved.hyprKey ?? UserConfigDefaults.hyprKey
@@ -315,6 +426,7 @@ class UserConfig: ObservableObject {
             self.showMenuBarIndicator = saved.showMenuBarIndicator ?? UserConfigDefaults.showMenuBarIndicator
             self.overlayAppearance = saved.overlayAppearance ?? UserConfigDefaults.overlayAppearance
             self.showFocusBorder = saved.showFocusBorder ?? UserConfigDefaults.showFocusBorder
+            self.focusBorderFlash = saved.focusBorderFlash ?? UserConfigDefaults.focusBorderFlash
             self.focusBorderColorHex = saved.focusBorderColorHex
             self.floatingBorderColorHex = saved.floatingBorderColorHex
             self.focusBracketStyle = saved.focusBracketStyle ?? UserConfigDefaults.focusBracketStyle
@@ -336,6 +448,7 @@ class UserConfig: ObservableObject {
             self.stickyWorkspaces = Set(saved.stickyWorkspaces ?? [])
             self.restoreLayoutOnLaunch = saved.restoreLayoutOnLaunch ?? UserConfigDefaults.restoreLayoutOnLaunch
             self.windowRules = saved.windowRules ?? []
+            self.floatingRules = saved.floatingRules ?? []
             self.overlayAccentHex = saved.overlayAccentHex
             self.workspaceNames = saved.workspaceNames ?? [:]
         } else {
@@ -345,6 +458,12 @@ class UserConfig: ObservableObject {
             self.enabled = UserConfigDefaults.enabled
             self.focusFollowsMouse = UserConfigDefaults.focusFollowsMouse
             self.keepCursorOnWorkspaceSwitch = UserConfigDefaults.keepCursorOnWorkspaceSwitch
+            self.keepFloatingWindowsInFront = UserConfigDefaults.keepFloatingWindowsInFront
+            // no config.json: a new install, or an upgrader who never changed
+            // a setting and so never had one. only the new install gets it on
+            self.doubleTapHyprTogglesCapsLock = freshInstall
+                ? UserConfigDefaults.freshInstallDoubleTapHyprTogglesCapsLock
+                : UserConfigDefaults.doubleTapHyprTogglesCapsLock
             self.animateFocusIndicator = UserConfigDefaults.animateFocusIndicator
             self.mouseHoverPollHz = UserConfigDefaults.mouseHoverPollHz
             self.hyprKey = UserConfigDefaults.hyprKey
@@ -352,6 +471,7 @@ class UserConfig: ObservableObject {
             self.showMenuBarIndicator = UserConfigDefaults.showMenuBarIndicator
             self.overlayAppearance = UserConfigDefaults.overlayAppearance
             self.showFocusBorder = UserConfigDefaults.showFocusBorder
+            self.focusBorderFlash = UserConfigDefaults.focusBorderFlash
             self.focusBorderColorHex = nil
             self.floatingBorderColorHex = nil
             self.focusBracketStyle = UserConfigDefaults.focusBracketStyle
@@ -371,6 +491,7 @@ class UserConfig: ObservableObject {
             self.stickyWorkspaces = []
             self.restoreLayoutOnLaunch = UserConfigDefaults.restoreLayoutOnLaunch
             self.windowRules = []
+            self.floatingRules = []
             self.overlayAccentHex = nil
             self.workspaceNames = [:]
         }
@@ -402,6 +523,7 @@ class UserConfig: ObservableObject {
                                                         monitors: knownMonitors)
         self.outerPaddingPerMonitor = padding.padding
         self.workspaceMonitors = monitorConfig?.workspaceMonitors ?? [:]
+        self.workspaceMonitorsPerDisplaySet = monitorConfig?.workspaceMonitorsPerDisplaySet ?? []
 
         var relinked = false
         if iCloudSyncEnabled, repairsOnLaunch {
@@ -423,10 +545,15 @@ class UserConfig: ObservableObject {
         // the values above came from the local file the link just replaced.
         // saving them would write old settings over iCloud
         if relinked {
+            // the link only lands on a copy already in iCloud: another Mac's
+            hadConfigFileAtLoad = true
             reloadFromDisk()
         }
 
-        store.onFileChanged = { [weak self] in self?.reloadFromDisk() }
+        store.onFileChanged = { [weak self] in
+            self?.matchSyncSwitchToDisk()
+            self?.reloadFromDisk()
+        }
         store.startFileWatcher()
     }
 
@@ -511,11 +638,16 @@ class UserConfig: ObservableObject {
         let savedPadding = outerPaddingPerMonitor.filter { !$0.value.isEmpty }
         // same for a monitor with no workspaces; none at all is no mapping
         let savedWorkspaces = workspaceMonitors.filter { !$0.value.isEmpty }
+        // an entry with an empty mapping stays: it means the formula on that set
+        let savedSets = workspaceMonitorsPerDisplaySet.map {
+            DisplaySetWorkspaces(displays: $0.displays, workspaceMonitors: $0.workspaceMonitors.filter { !$0.value.isEmpty })
+        }
         return SavedMonitorConfig(
             maxSplitsPerMonitor: maxSplitsPerMonitor,
             disabledMonitors: Array(disabledMonitors),
             outerPaddingPerMonitor: savedPadding.isEmpty ? nil : savedPadding,
             workspaceMonitors: savedWorkspaces.isEmpty ? nil : savedWorkspaces,
+            workspaceMonitorsPerDisplaySet: savedSets.isEmpty ? nil : savedSets,
             // off and empty write no key, so a machine that never opts in is unchanged
             statusExportEnabled: statusExportEnabled ? true : nil,
             statusHookCommand: statusHookCommand?.isEmpty == false ? statusHookCommand : nil,
@@ -570,17 +702,22 @@ class UserConfig: ObservableObject {
             stickyWorkspaces: stickyWorkspaces.isEmpty ? nil : stickyWorkspaces.sorted(),
             restoreLayoutOnLaunch: restoreLayoutOnLaunch,
             windowRules: windowRules.isEmpty ? nil : windowRules,
+            floatingRules: floatingRules.isEmpty ? nil : floatingRules,
             workspaceNames: workspaceNames.isEmpty ? nil : workspaceNames,
             overlayAccentHex: overlayAccentHex,
             keepCursorOnWorkspaceSwitch: keepCursorOnWorkspaceSwitch,
+            keepFloatingWindowsInFront: keepFloatingWindowsInFront,
             animateFocusIndicator: animateFocusIndicator,
+            focusBorderFlash: focusBorderFlash,
+            doubleTapHyprTogglesCapsLock: doubleTapHyprTogglesCapsLock,
             appRules: appRules.isEmpty ? nil : appRules)
     }
 
     // one update: one save and one runtime signal, like resetAppearanceToDefaults.
-    // the button has no confirmation, so what it replaces gets a copy
+    // the button has no confirmation, so what it replaces gets a copy.
+    // no copy, no reset
     func resetToDefaults() {
-        store.keepCopiesBeforeReset()
+        guard store.keepCopiesBeforeReset() else { return }
         isReloading = true
         keybinds = Keybind.defaults
         gapSize = UserConfigDefaults.gapSize
@@ -588,6 +725,9 @@ class UserConfig: ObservableObject {
         enabled = UserConfigDefaults.enabled
         focusFollowsMouse = UserConfigDefaults.focusFollowsMouse
         keepCursorOnWorkspaceSwitch = UserConfigDefaults.keepCursorOnWorkspaceSwitch
+        keepFloatingWindowsInFront = UserConfigDefaults.keepFloatingWindowsInFront
+        // a reset matches a new install
+        doubleTapHyprTogglesCapsLock = UserConfigDefaults.freshInstallDoubleTapHyprTogglesCapsLock
         animateFocusIndicator = UserConfigDefaults.animateFocusIndicator
         mouseHoverPollHz = UserConfigDefaults.mouseHoverPollHz
         hyprKey = UserConfigDefaults.hyprKey
@@ -605,7 +745,9 @@ class UserConfig: ObservableObject {
         gameBundleIDs = []
         outerPaddingPerMonitor = [:]
         workspaceMonitors = [:]
+        workspaceMonitorsPerDisplaySet = []
         showFocusBorder = UserConfigDefaults.showFocusBorder
+        focusBorderFlash = UserConfigDefaults.focusBorderFlash
         focusBorderColorHex = nil
         floatingBorderColorHex = nil
         overlayAccentHex = nil
@@ -626,6 +768,7 @@ class UserConfig: ObservableObject {
         stickyWorkspaces = []
         restoreLayoutOnLaunch = UserConfigDefaults.restoreLayoutOnLaunch
         windowRules = []
+        floatingRules = []
         workspaceNames = [:]
         statusExportEnabled = false
         statusHookCommand = nil
@@ -633,12 +776,28 @@ class UserConfig: ObservableObject {
         isReloading = false
         save()
         didApplyRuntimeChange.send()
+        floatingRulesReloaded.send()
     }
 
-    /// Restore the controls in Focus Chrome without changing layout,
-    /// keybind, monitor, or scratchpad preferences.
+    // Keys → Reset keybinds. it drops every launcher and command bind, so
+    // keep config.json.replaced first, like resetToDefaults. double tap goes
+    // back on, as on a new install
+    func resetKeybindsToDefaults() {
+        let doubleTap = UserConfigDefaults.freshInstallDoubleTapHyprTogglesCapsLock
+        guard keybinds != Keybind.defaults || doubleTapHyprTogglesCapsLock != doubleTap,
+              store.keepCopiesBeforeReset(includingMonitorConfig: false) else { return }
+        keybinds = Keybind.defaults
+        doubleTapHyprTogglesCapsLock = doubleTap
+    }
+
+    /// Restore everything in Settings → Appearance, overlays included,
+    /// without changing layout, keybind, monitor, or scratchpad preferences.
     func resetAppearanceToDefaults() {
+        // copies of both files first, like every other reset
+        guard store.keepCopiesBeforeReset() else { return }
         isReloading = true
+        overlayAppearance = UserConfigDefaults.overlayAppearance
+        animateFocusIndicator = UserConfigDefaults.animateFocusIndicator
         dimInactiveWindows = UserConfigDefaults.dimInactiveWindows
         dimIntensity = UserConfigDefaults.dimIntensity
         focusBracketStyle = UserConfigDefaults.focusBracketStyle
@@ -648,6 +807,7 @@ class UserConfig: ObservableObject {
         focusBracketLengthOverride = nil
         windowCornerRadiusOverride = nil
         showFocusBorder = UserConfigDefaults.showFocusBorder
+        focusBorderFlash = UserConfigDefaults.focusBorderFlash
         focusBorderColorHex = nil
         floatingBorderColorHex = nil
         overlayAccentHex = nil
@@ -655,6 +815,51 @@ class UserConfig: ObservableObject {
         isReloading = false
         save()
         didApplyRuntimeChange.send()
+    }
+
+    /// Settings sections with their own reset. Keys and Appearance have
+    /// theirs above; Advanced has Reset all.
+    enum ResetScope: CaseIterable {
+        case general, tiling, workspaces, monitors, mouse
+    }
+
+    /// Reset one Settings section. Per-Mac settings in UserDefaults (Dock,
+    /// menu bar, login item, iCloud, updates, logging) are never touched.
+    /// Copies of both files are kept first, as for Reset all, since a
+    /// section can hold lists the user built by hand.
+    func resetToDefaults(_ scope: ResetScope) {
+        guard store.keepCopiesBeforeReset() else { return }
+        isReloading = true
+        switch scope {
+        case .general:
+            enabled = UserConfigDefaults.enabled
+            restoreLayoutOnLaunch = UserConfigDefaults.restoreLayoutOnLaunch
+        case .tiling:
+            gapSize = UserConfigDefaults.gapSize
+            outerPadding = UserConfigDefaults.outerPadding
+            excludedBundleIDs = Set(Self.defaultExcludedBundleIDs)
+            floatingRules = []
+            keepFloatingWindowsInFront = UserConfigDefaults.keepFloatingWindowsInFront
+        case .workspaces:
+            workspaceNames = [:]
+            windowRules = []
+            scratchpadTileByDefault = UserConfigDefaults.scratchpadTileByDefault
+            scratchpadRegionInset = UserConfigDefaults.scratchpadRegionInset
+        case .monitors:
+            maxSplitsPerMonitor = [:]
+            disabledMonitors = []
+            outerPaddingPerMonitor = [:]
+            workspaceMonitors = [:]
+            workspaceMonitorsPerDisplaySet = []
+        case .mouse:
+            focusFollowsMouse = UserConfigDefaults.focusFollowsMouse
+            mouseHoverPollHz = UserConfigDefaults.mouseHoverPollHz
+            keepCursorOnWorkspaceSwitch = UserConfigDefaults.keepCursorOnWorkspaceSwitch
+        }
+        isReloading = false
+        save()
+        didApplyRuntimeChange.send()
+        if scope == .tiling { floatingRulesReloaded.send() }
     }
 
     func setFocusIndicators(showCorners: Bool, showBorders: Bool) {
@@ -705,7 +910,16 @@ class UserConfig: ObservableObject {
         // pending save then wrote that older value out: a setting jumped
         // back while its slider was still moving. write it, then read
         flushPendingSave()
-        guard let saved = store.loadSavedConfig() else { return }
+        // each file loads on its own. Nix can manage monitor-config.json
+        // with no config.json at all
+        guard let saved = store.loadSavedConfig() else {
+            guard let mc = store.loadSavedMonitorConfig() else { return }
+            isReloading = true
+            applyMonitorConfig(mc)
+            isReloading = false
+            didApplyRuntimeChange.send()
+            return
+        }
 
         isReloading = true
         keybinds = Self.mergeNewDefaults(saved: saved.keybinds,
@@ -715,6 +929,8 @@ class UserConfig: ObservableObject {
         enabled = saved.enabled
         focusFollowsMouse = saved.focusFollowsMouse ?? UserConfigDefaults.focusFollowsMouse
         keepCursorOnWorkspaceSwitch = saved.keepCursorOnWorkspaceSwitch ?? UserConfigDefaults.keepCursorOnWorkspaceSwitch
+        keepFloatingWindowsInFront = saved.keepFloatingWindowsInFront ?? UserConfigDefaults.keepFloatingWindowsInFront
+        doubleTapHyprTogglesCapsLock = saved.doubleTapHyprTogglesCapsLock ?? UserConfigDefaults.doubleTapHyprTogglesCapsLock
         animateFocusIndicator = saved.animateFocusIndicator ?? UserConfigDefaults.animateFocusIndicator
         mouseHoverPollHz = saved.mouseHoverPollHz ?? UserConfigDefaults.mouseHoverPollHz
         hyprKey = saved.hyprKey ?? UserConfigDefaults.hyprKey
@@ -722,6 +938,7 @@ class UserConfig: ObservableObject {
         showMenuBarIndicator = saved.showMenuBarIndicator ?? UserConfigDefaults.showMenuBarIndicator
         overlayAppearance = saved.overlayAppearance ?? UserConfigDefaults.overlayAppearance
         showFocusBorder = saved.showFocusBorder ?? UserConfigDefaults.showFocusBorder
+        focusBorderFlash = saved.focusBorderFlash ?? UserConfigDefaults.focusBorderFlash
         focusBorderColorHex = saved.focusBorderColorHex
         floatingBorderColorHex = saved.floatingBorderColorHex
         focusBracketStyle = saved.focusBracketStyle ?? UserConfigDefaults.focusBracketStyle
@@ -741,30 +958,38 @@ class UserConfig: ObservableObject {
         stickyWorkspaces = Set(saved.stickyWorkspaces ?? [])
         restoreLayoutOnLaunch = saved.restoreLayoutOnLaunch ?? UserConfigDefaults.restoreLayoutOnLaunch
         windowRules = saved.windowRules ?? []
+        floatingRules = saved.floatingRules ?? []
         overlayAccentHex = saved.overlayAccentHex
         workspaceNames = saved.workspaceNames ?? [:]
 
         // monitor settings come from the local file, not the synced config
         if let mc = store.loadSavedMonitorConfig() {
-            maxSplitsPerMonitor = mc.maxSplitsPerMonitor ?? [:]
-            disabledMonitors = Set(mc.disabledMonitors ?? [])
-            linkedMonitors = mc.linkedMonitors ?? UserConfigDefaults.linkedMonitors
-            accordionMode = mc.accordionMode ?? UserConfigDefaults.accordionMode
-            accordionMonitor = mc.accordionMonitor
-            accordionOverlap = mc.accordionOverlap ?? UserConfigDefaults.accordionOverlap
-            singleScreenRestore = mc.singleScreenRestore
-            gameMonitor = mc.gameMonitor
-            gameBundleIDs = Set(mc.gameBundleIDs ?? [])
-            outerPaddingPerMonitor = mc.outerPaddingPerMonitor ?? [:]
-            workspaceMonitors = mc.workspaceMonitors ?? [:]
-            statusExportEnabled = mc.statusExportEnabled ?? false
-            statusHookCommand = mc.statusHookCommand
-            externalControlEnabled = mc.externalControlEnabled ?? false
+            applyMonitorConfig(mc)
         }
         // else keep current values — don't overwrite with synced defaults
 
         isReloading = false
         didApplyRuntimeChange.send()
+        floatingRulesReloaded.send()
+    }
+
+    private func applyMonitorConfig(_ mc: SavedMonitorConfig) {
+        maxSplitsPerMonitor = mc.maxSplitsPerMonitor ?? [:]
+        disabledMonitors = Set(mc.disabledMonitors ?? [])
+        // fork: machine-local layout modes
+        linkedMonitors = mc.linkedMonitors ?? UserConfigDefaults.linkedMonitors
+        accordionMode = mc.accordionMode ?? UserConfigDefaults.accordionMode
+        accordionMonitor = mc.accordionMonitor
+        accordionOverlap = mc.accordionOverlap ?? UserConfigDefaults.accordionOverlap
+        singleScreenRestore = mc.singleScreenRestore
+        gameMonitor = mc.gameMonitor
+        gameBundleIDs = Set(mc.gameBundleIDs ?? [])
+        outerPaddingPerMonitor = mc.outerPaddingPerMonitor ?? [:]
+        workspaceMonitors = mc.workspaceMonitors ?? [:]
+        workspaceMonitorsPerDisplaySet = mc.workspaceMonitorsPerDisplaySet ?? []
+        statusExportEnabled = mc.statusExportEnabled ?? false
+        statusHookCommand = mc.statusHookCommand
+        externalControlEnabled = mc.externalControlEnabled ?? false
     }
 }
 
@@ -835,5 +1060,27 @@ extension NSColor {
                       Int(c.redComponent * 255),
                       Int(c.greenComponent * 255),
                       Int(c.blueComponent * 255))
+    }
+}
+
+// MARK: - workspace homes in Settings
+
+extension UserConfig {
+    /// The workspaces Settings shows on `name` with `connectedNames`
+    /// connected. A read: it writes nothing.
+    func workspaces(on name: String, connectedNames: [String]) -> Set<Int> {
+        Set(WorkspaceHomeResolver.mapping(forDisplays: connectedNames,
+                                          perSet: workspaceMonitorsPerDisplaySet,
+                                          fallback: workspaceMonitors)[name] ?? [])
+    }
+
+    /// A Settings edit: `name` holds exactly `workspaces` on the connected
+    /// display set. Only that set's entry changes; `workspaceMonitors` never
+    /// does. No change, no write.
+    func setWorkspaces(_ workspaces: Set<Int>, on name: String, connectedNames: [String]) {
+        guard let next = WorkspaceHomeResolver.editing(workspaces, for: name, connectedNames: connectedNames,
+                                                       perSet: workspaceMonitorsPerDisplaySet,
+                                                       fallback: workspaceMonitors) else { return }
+        workspaceMonitorsPerDisplaySet = next
     }
 }

@@ -21,11 +21,13 @@ final class KeyRemapperTests: XCTestCase {
 
     private var defaults: UserDefaults!
     private var suiteName: String!
+    private var pending: PendingOwnMappings!
 
     override func setUp() {
         super.setUp()
         suiteName = "KeyRemapperTests.\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suiteName)
+        pending = PendingOwnMappings()
     }
 
     override func tearDown() {
@@ -56,20 +58,23 @@ final class KeyRemapperTests: XCTestCase {
         var written: [[HIDKeyMapping]] = []
         let present: Any = KeyMappingMerge.propertyList([KeyMappingMerge.ours])
 
-        XCTAssertFalse(KeyRemapper.reassertHyprKey(.capsLock, read: { present },
+        XCTAssertFalse(KeyRemapper.reassertHyprKey(.capsLock, enabled: true, read: { present },
                                                    write: { written.append($0); return true },
-                                                   defaults: defaults))
+                                                   defaults: defaults, capsLockOff: {},
+                                                   keyboards: { [] }, pushToKeyboard: { _, _ in false }))
         XCTAssertTrue(written.isEmpty, "present: nothing to write")
 
-        XCTAssertTrue(KeyRemapper.reassertHyprKey(.capsLock, read: { nil },
+        XCTAssertTrue(KeyRemapper.reassertHyprKey(.capsLock, enabled: true, read: { nil },
                                                   write: { written.append($0); return true },
-                                                  defaults: defaults))
+                                                  defaults: defaults, capsLockOff: {},
+                                                  keyboards: { [] }, pushToKeyboard: { _, _ in false }))
         XCTAssertEqual(written, [[KeyMappingMerge.ours]], "gone: put back")
 
         written = []
-        XCTAssertFalse(KeyRemapper.reassertHyprKey(.capsLock, read: { [["bogus": 1]] },
+        XCTAssertFalse(KeyRemapper.reassertHyprKey(.capsLock, enabled: true, read: { [["bogus": 1]] },
                                                    write: { written.append($0); return true },
-                                                   defaults: defaults))
+                                                   defaults: defaults, capsLockOff: {},
+                                                   keyboards: { [] }, pushToKeyboard: { _, _ in false }))
         XCTAssertTrue(written.isEmpty, "unreadable: untouched")
     }
 
@@ -77,9 +82,121 @@ final class KeyRemapperTests: XCTestCase {
         var written = 0
         let other = HyprKey.allCases.first { !$0.usesCapsLockRemap }
         guard let other else { return }
-        XCTAssertFalse(KeyRemapper.reassertHyprKey(other, read: { nil },
-                                                   write: { _ in written += 1; return true }))
+        XCTAssertFalse(KeyRemapper.reassertHyprKey(other, enabled: true, read: { nil },
+                                                   write: { _ in written += 1; return true },
+                                                   capsLockOff: {}, keyboards: { [] },
+                                                   pushToKeyboard: { _, _ in false }))
         XCTAssertEqual(written, 0)
+    }
+
+    /// paused, the remap is gone on purpose (#94); a wake must not put it back
+    func testReassertDoesNothingWhilePaused() {
+        var written = 0
+        XCTAssertFalse(KeyRemapper.reassertHyprKey(.capsLock, enabled: false, read: { nil },
+                                                   write: { _ in written += 1; return true },
+                                                   capsLockOff: {}, keyboards: { [] },
+                                                   pushToKeyboard: { _, _ in false }))
+        XCTAssertEqual(written, 0)
+    }
+
+    // MARK: - keyboards without a copy of the list (#103)
+
+    private struct KeyboardPush: Equatable {
+        let id: UInt64
+        let mapping: [HIDKeyMapping]
+    }
+
+    private func reassert(list: [HIDKeyMapping], keyboards: [HIDKeyboardMapping],
+                          key: HyprKey = .capsLock, enabled: Bool = true,
+                          pushSucceeds: Bool = true,
+                          written: inout [[HIDKeyMapping]], pushes: inout [KeyboardPush],
+                          keyboardReads: inout Int) -> Bool {
+        let raw = raw(list)
+        var w: [[HIDKeyMapping]] = []
+        var p: [KeyboardPush] = []
+        var reads = 0
+        let result = KeyRemapper.reassertHyprKey(
+            key, enabled: enabled, read: { raw }, write: { w.append($0); return true },
+            defaults: defaults, capsLockOff: {},
+            keyboards: { reads += 1; return keyboards },
+            pushToKeyboard: { p.append(KeyboardPush(id: $0, mapping: $1)); return pushSucceeds },
+            pending: pending)
+        written += w
+        pushes += p
+        keyboardReads += reads
+        return result
+    }
+
+    /// the issue's wake: the list still has ours, the keyboards from before
+    /// the sleep keep their copy, and the one the system made on wake has
+    /// none. only that keyboard gets the list, and the list isn't rewritten
+    func testReassertGivesTheListToAKeyboardWithoutOne() {
+        var written: [[HIDKeyMapping]] = []
+        var pushes: [KeyboardPush] = []
+        var reads = 0
+        let keyboards = [HIDKeyboardMapping(id: 0x100000953, name: "old", hasList: true),
+                         HIDKeyboardMapping(id: 0x10000516C, name: "new", hasList: false)]
+        XCTAssertTrue(reassert(list: [f20, ours], keyboards: keyboards,
+                               written: &written, pushes: &pushes, keyboardReads: &reads))
+        XCTAssertEqual(pushes, [KeyboardPush(id: 0x10000516C, mapping: [f20, ours])])
+        XCTAssertTrue(written.isEmpty, "the system list is already right")
+    }
+
+    /// a keyboard with any list of its own, even one without ours, was set by
+    /// someone (hidutil --matching, another tool). it is left alone
+    func testReassertLeavesKeyboardsWithTheirOwnList() {
+        var written: [[HIDKeyMapping]] = []
+        var pushes: [KeyboardPush] = []
+        var reads = 0
+        let keyboards = [HIDKeyboardMapping(id: 1, name: "a", hasList: true),
+                         HIDKeyboardMapping(id: 2, name: "b", hasList: true)]
+        XCTAssertFalse(reassert(list: [ours], keyboards: keyboards,
+                                written: &written, pushes: &pushes, keyboardReads: &reads))
+        XCTAssertTrue(pushes.isEmpty)
+        XCTAssertTrue(written.isEmpty)
+    }
+
+    /// a failed push counts as nothing written; the next check tries again
+    func testReassertReportsAFailedKeyboardPush() {
+        var written: [[HIDKeyMapping]] = []
+        var pushes: [KeyboardPush] = []
+        var reads = 0
+        let keyboards = [HIDKeyboardMapping(id: 7, name: "new", hasList: false)]
+        XCTAssertFalse(reassert(list: [ours], keyboards: keyboards, pushSucceeds: false,
+                                written: &written, pushes: &pushes, keyboardReads: &reads))
+        XCTAssertEqual(pushes.count, 1)
+    }
+
+    /// paused or another Hypr key: keyboards aren't read. a missing entry
+    /// reads them once, before the system-wide write, to keep any keyboard's
+    /// own mapping; a keyboard without a copy needs no push, the write
+    /// reaches it
+    func testReassertReadsKeyboardsOnlyWhenTheRemapIsWanted() {
+        var written: [[HIDKeyMapping]] = []
+        var pushes: [KeyboardPush] = []
+        var reads = 0
+        let keyboards = [HIDKeyboardMapping(id: 7, name: "new", hasList: false)]
+        _ = reassert(list: [ours], keyboards: keyboards, enabled: false,
+                     written: &written, pushes: &pushes, keyboardReads: &reads)
+        if let other = HyprKey.allCases.first(where: { !$0.usesCapsLockRemap }) {
+            _ = reassert(list: [ours], keyboards: keyboards, key: other,
+                         written: &written, pushes: &pushes, keyboardReads: &reads)
+        }
+        XCTAssertEqual(reads, 0)
+        XCTAssertTrue(reassert(list: [f20], keyboards: keyboards,
+                               written: &written, pushes: &pushes, keyboardReads: &reads))
+        XCTAssertEqual(written, [[f20, ours]])
+        XCTAssertEqual(reads, 1)
+        XCTAssertTrue(pushes.isEmpty)
+    }
+
+    /// the one live read here: it only reads. a service is only usable
+    /// while the event system client that listed it is alive; reading one
+    /// after the client went away aborted the app on the first wake check
+    func testLiveKeyboardReadOutlivesItsClient() {
+        let first = KeyRemapper.readKeyboardMappings()
+        let second = KeyRemapper.readKeyboardMappings()
+        XCTAssertEqual(first.map(\.id), second.map(\.id))
     }
 
     func testOurEntryIsCapsLockToF18() {
@@ -284,10 +401,18 @@ final class KeyRemapperTests: XCTestCase {
 
     // MARK: - update with fake IO
 
+    // the system list plus each keyboard's own copy. a system-wide write
+    // replaces every keyboard's copy, own mappings included: measured with
+    // hidutil on macOS 15.8 (architecture.md, "Each keyboard's copy")
     private final class FakeHID {
         var current: Any?
         var writes: [[HIDKeyMapping]] = []
         var writeSucceeds = true
+        var capsLockOffCalls = 0
+        var keyboards: [HIDKeyboardMapping] = []
+        var pushes: [KeyboardPush] = []
+        /// pushes each keyboard refuses before it takes one
+        var refusals: [UInt64: Int] = [:]
 
         func read() -> Any? { current }
 
@@ -295,12 +420,260 @@ final class KeyRemapperTests: XCTestCase {
             writes.append(mapping)
             guard writeSucceeds else { return false }
             current = KeyMappingMerge.propertyList(mapping) as NSArray
+            keyboards = keyboards.map { HIDKeyboardMapping(id: $0.id, name: $0.name, hasList: true, list: mapping) }
             return true
+        }
+
+        func readKeyboards() -> [HIDKeyboardMapping] { keyboards }
+
+        func push(_ id: UInt64, _ mapping: [HIDKeyMapping]) -> Bool {
+            pushes.append(KeyboardPush(id: id, mapping: mapping))
+            guard keyboards.contains(where: { $0.id == id }) else { return false }
+            if let left = refusals[id], left > 0 {
+                refusals[id] = left - 1
+                return false
+            }
+            keyboards = keyboards.map {
+                $0.id == id ? HIDKeyboardMapping(id: id, name: $0.name, hasList: true, list: mapping) : $0
+            }
+            return true
+        }
+
+        func keyboard(_ id: UInt64) -> [HIDKeyMapping]? {
+            keyboards.first { $0.id == id }?.list
         }
     }
 
     private func update(_ op: KeyMappingMerge.Operation, _ hid: FakeHID) {
-        KeyRemapper.update(op, read: hid.read, write: hid.write, defaults: defaults)
+        KeyRemapper.update(op, read: hid.read, write: hid.write, defaults: defaults,
+                           capsLockOff: { hid.capsLockOffCalls += 1 },
+                           keyboards: hid.readKeyboards, pushToKeyboard: hid.push, pending: pending)
+    }
+
+    private func apply(_ key: HyprKey, enabled: Bool, _ hid: FakeHID) {
+        KeyRemapper.applyHyprKey(key, enabled: enabled, read: hid.read, write: hid.write,
+                                 defaults: defaults, capsLockOff: { hid.capsLockOffCalls += 1 },
+                                 keyboards: hid.readKeyboards, pushToKeyboard: hid.push, pending: pending)
+    }
+
+    // MARK: - a keyboard's own mapping
+
+    // keyboard 1 follows the list; keyboard 2 has its own, set with
+    // hidutil --matching or another tool
+    private func keyboards(following list: [HIDKeyMapping], own: [HIDKeyMapping]) -> [HIDKeyboardMapping] {
+        [HIDKeyboardMapping(id: 1, name: "follows", hasList: true, list: list),
+         HIDKeyboardMapping(id: 2, name: "own", hasList: true, list: own)]
+    }
+
+    /// another HyprMac quit and took ours out of the list; a keyboard then
+    /// arrives and the check puts ours back with a system-wide write. that
+    /// write must not take keyboard 2's own mapping with it
+    func testPuttingTheEntryBackKeepsAKeyboardsOwnMapping() {
+        let hid = FakeHID()
+        hid.current = raw([f20])
+        hid.keyboards = keyboards(following: [f20], own: [f19])
+        XCTAssertTrue(KeyRemapper.reassertHyprKey(.capsLock, enabled: true, read: hid.read, write: hid.write,
+                                                  defaults: defaults, capsLockOff: {},
+                                                  keyboards: hid.readKeyboards, pushToKeyboard: hid.push,
+                                                  pending: pending))
+        XCTAssertEqual(KeyMappingMerge.parse(hid.current), [f20, ours])
+        XCTAssertEqual(hid.keyboard(1), [f20, ours])
+        XCTAssertEqual(hid.keyboard(2), [f19], "own mapping put back as it was")
+        XCTAssertEqual(hid.pushes, [KeyboardPush(id: 2, mapping: [f19])])
+    }
+
+    /// the same for every write: launch, pause, resume, quit
+    func testInstallAndRemoveKeepAKeyboardsOwnMapping() {
+        let hid = FakeHID()
+        hid.current = raw([f20])
+        hid.keyboards = keyboards(following: [f20], own: [capsToEscape])
+        apply(.capsLock, enabled: true, hid)
+        XCTAssertEqual(hid.keyboard(1), [f20, ours])
+        XCTAssertEqual(hid.keyboard(2), [capsToEscape])
+        apply(.capsLock, enabled: false, hid)
+        XCTAssertEqual(hid.keyboard(1), [f20])
+        XCTAssertEqual(hid.keyboard(2), [capsToEscape])
+    }
+
+    /// no write, nothing replaced, nothing to put back
+    func testACurrentListTouchesNoKeyboard() {
+        let hid = FakeHID()
+        hid.current = raw([f20, ours])
+        hid.keyboards = keyboards(following: [f20, ours], own: [f19])
+        update(.install, hid)
+        XCTAssertTrue(hid.writes.isEmpty)
+        XCTAssertTrue(hid.pushes.isEmpty)
+    }
+
+    private func check(_ hid: FakeHID, enabled: Bool = true) {
+        KeyRemapper.reassertHyprKey(.capsLock, enabled: enabled, read: hid.read, write: hid.write,
+                                    defaults: defaults, capsLockOff: {},
+                                    keyboards: hid.readKeyboards, pushToKeyboard: hid.push, pending: pending)
+    }
+
+    /// keyboard 2 refuses its own mapping once after the install's write.
+    /// it now holds the list, so it looks like any other keyboard; the next
+    /// check must still give its mapping back
+    func testARefusedPutBackIsRetriedOnTheNextCheck() {
+        let hid = FakeHID()
+        hid.current = raw([f20])
+        hid.keyboards = keyboards(following: [f20], own: [f19])
+        hid.refusals = [2: 1]
+        apply(.capsLock, enabled: true, hid)
+        XCTAssertEqual(hid.keyboard(2), [f20, ours], "refused: it has the list for now")
+        check(hid)
+        XCTAssertEqual(hid.keyboard(2), [f19])
+        XCTAssertTrue(pending.isEmpty)
+        let pushes = hid.pushes.count
+        check(hid)
+        XCTAssertEqual(hid.pushes.count, pushes, "put back once, then left alone")
+    }
+
+    /// refused again by the pause's write: still kept, and the check while
+    /// paused puts it back
+    func testARefusedPutBackSurvivesAnotherWrite() {
+        let hid = FakeHID()
+        hid.current = raw([f20])
+        hid.keyboards = keyboards(following: [f20], own: [f19])
+        hid.refusals = [2: 2]
+        apply(.capsLock, enabled: true, hid)
+        apply(.capsLock, enabled: false, hid)
+        XCTAssertEqual(hid.keyboard(2), [f20], "refused twice")
+        check(hid, enabled: false)
+        XCTAssertEqual(hid.keyboard(2), [f19])
+        XCTAssertTrue(pending.isEmpty)
+    }
+
+    /// an unplugged keyboard's own mapping went with it; nothing to retry
+    func testAPendingPutBackForAGoneKeyboardIsDropped() {
+        let hid = FakeHID()
+        hid.current = raw([f20])
+        hid.keyboards = keyboards(following: [f20], own: [f19])
+        hid.refusals = [2: 1]
+        apply(.capsLock, enabled: true, hid)
+        hid.keyboards.removeAll { $0.id == 2 }
+        let pushes = hid.pushes.count
+        check(hid)
+        XCTAssertEqual(hid.pushes.count, pushes)
+        XCTAssertTrue(pending.isEmpty)
+    }
+
+    // MARK: - keyboard arrivals
+
+    /// a keyboard plugged in between the launch write and the watcher's
+    /// registration is no arrival; starting the watcher checks once. the
+    /// registration is an IOKit registry notification, no permission
+    func testStartingTheWatcherChecksOnce() {
+        var reasons: [String] = []
+        let watcher = KeyboardArrivalWatcher(schedule: { _, _ in }, onCheck: { reasons.append($0) })
+        watcher.start()
+        watcher.stop()
+        XCTAssertEqual(reasons.count, 1)
+    }
+
+    /// a keyboard already present at the start that the event system lists
+    /// late misses the first check, so the start looks again like an arrival
+    func testStartingTheWatcherLooksAgainLater() {
+        var scheduled: [(TimeInterval, DispatchWorkItem)] = []
+        var reasons: [String] = []
+        let watcher = KeyboardArrivalWatcher(schedule: { scheduled.append(($0, $1)) },
+                                             onCheck: { reasons.append($0) })
+        watcher.start()
+        XCTAssertEqual(scheduled.map(\.0), KeyboardArrivalWatcher.checkDelays)
+        scheduled.forEach { $0.1.perform() }
+        XCTAssertEqual(reasons, Array(repeating: "keyboard watch started", count: 3))
+        watcher.stop()
+    }
+
+    /// a keyboard the event system hasn't listed yet at the first check, or
+    /// one that refused the list, gets one more look a few seconds later
+    func testAnArrivalBurstChecksTwice() {
+        var scheduled: [(TimeInterval, DispatchWorkItem)] = []
+        var checks = 0
+        let watcher = KeyboardArrivalWatcher(schedule: { scheduled.append(($0, $1)) },
+                                             onCheck: { _ in checks += 1 })
+        watcher.noteArrivals()
+        watcher.noteArrivals()
+        XCTAssertEqual(scheduled.map(\.0), [1, 4, 1, 4])
+        scheduled.forEach { if !$0.1.isCancelled { $0.1.perform() } }
+        XCTAssertEqual(checks, 2, "the second burst replaces the first one's checks")
+    }
+
+
+    // MARK: - paused (#94)
+
+    func testOnlyAnActiveCapsLockHyprKeyWantsTheRemap() {
+        for key in HyprKey.allCases {
+            XCTAssertEqual(KeyRemapper.wantsRemap(key, enabled: true), key == .capsLock, key.rawValue)
+            XCTAssertFalse(KeyRemapper.wantsRemap(key, enabled: false), key.rawValue)
+        }
+    }
+
+    func testPausingRemovesTheRemapAndResumingPutsItBack() {
+        let hid = FakeHID()
+        hid.current = raw([f20])
+
+        apply(.capsLock, enabled: true, hid)
+        XCTAssertEqual(KeyMappingMerge.parse(hid.current), [f20, ours])
+
+        apply(.capsLock, enabled: false, hid)
+        XCTAssertEqual(KeyMappingMerge.parse(hid.current), [f20], "paused: Caps Lock is Caps Lock again")
+
+        apply(.capsLock, enabled: true, hid)
+        XCTAssertEqual(KeyMappingMerge.parse(hid.current), [f20, ours])
+        XCTAssertEqual(hid.writes.count, 3)
+    }
+
+    func testPausingGivesBackTheUsersOwnCapsLockMapping() {
+        let hid = FakeHID()
+        hid.current = raw([f20, capsToEscape, f19])
+
+        apply(.capsLock, enabled: true, hid)
+        XCTAssertEqual(KeyMappingMerge.parse(hid.current), [f20, ours, f19])
+
+        apply(.capsLock, enabled: false, hid)
+        XCTAssertEqual(KeyMappingMerge.parse(hid.current), [f20, capsToEscape, f19])
+        XCTAssertEqual(KeyRemapper.loadHeld(from: defaults), [])
+
+        apply(.capsLock, enabled: true, hid)
+        XCTAssertEqual(KeyMappingMerge.parse(hid.current), [f20, ours, f19])
+        XCTAssertEqual(KeyRemapper.loadHeld(from: defaults), [capsToEscape])
+    }
+
+    func testLaunchingPausedClearsARemapLeftByAKilledCopy() {
+        let hid = FakeHID()
+        hid.current = raw([f20, ours])
+        apply(.capsLock, enabled: false, hid)
+        XCTAssertEqual(KeyMappingMerge.parse(hid.current), [f20])
+    }
+
+    func testAnotherHyprKeyNeverInstallsTheRemap() {
+        let hid = FakeHID()
+        hid.current = raw([f20])
+        apply(.f13, enabled: true, hid)
+        apply(.f13, enabled: false, hid)
+        apply(.rightCommand, enabled: true, hid)
+        XCTAssertEqual(hid.writes, [])
+        XCTAssertEqual(hid.capsLockOffCalls, 0)
+    }
+
+    /// with the remap in, the key can't turn a lock off any more, so one
+    /// left on while paused is turned off as the remap goes back
+    func testCapsLockIsTurnedOffOnlyWhenTheRemapIsWritten() {
+        let hid = FakeHID()
+
+        apply(.capsLock, enabled: true, hid)
+        XCTAssertEqual(hid.capsLockOffCalls, 1, "installed")
+
+        apply(.capsLock, enabled: true, hid)
+        XCTAssertEqual(hid.capsLockOffCalls, 1, "already current: the lock is left alone")
+
+        apply(.capsLock, enabled: false, hid)
+        XCTAssertEqual(hid.capsLockOffCalls, 1, "removed: the key is the user's again")
+
+        hid.writeSucceeds = false
+        apply(.capsLock, enabled: true, hid)
+        XCTAssertEqual(hid.capsLockOffCalls, 1, "a failed write leaves Caps Lock working, so the lock stays")
     }
 
     func testUpdateWritesNothingWhenTheReadIsUnreadable() {

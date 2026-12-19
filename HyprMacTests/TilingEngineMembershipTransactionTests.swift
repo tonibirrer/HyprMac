@@ -57,6 +57,38 @@ final class TilingEngineMembershipTransactionTests: XCTestCase {
         XCTAssertEqual(engine.releaseHeldWindows(readable: [951, 952, 953]), [])
     }
 
+    /// a switch asks which members of the workspace it showed are held,
+    /// to retry their apps. another workspace's holds are not its
+    func testHeldMembersAreReportedPerWorkspaceUntilReleased() {
+        let screen = MembershipTestScreen()
+        let trace = MembershipTrace()
+        let engine = TilingEngine(displayManager: DisplayManager(screenSource: { [screen] }),
+                                  frameSizingIOFactory: { _, generation in trace.io(generation) })
+        let one = [makeWindow(id: 971), makeWindow(id: 972)]
+        let two = [makeWindow(id: 973), makeWindow(id: 974)]
+        let rect = engine.displayManager.cgRect(for: screen)
+        for w in one + two { trace.frames[w.windowID] = rect.insetBy(dx: 100, dy: 100) }
+        XCTAssertTrue(engine.tileWindows(one, onWorkspace: 1, screen: screen).published)
+        XCTAssertTrue(engine.tileWindows(two, onWorkspace: 2, screen: screen).published)
+        XCTAssertTrue(engine.heldMembers(onWorkspace: 1).isEmpty)
+
+        engine.heldWindowIDsSource = { [972, 974] }
+        engine.tileWindows([one[0]], onWorkspace: 1, screen: screen)
+        engine.tileWindows([two[0]], onWorkspace: 2, screen: screen)
+
+        XCTAssertEqual(engine.heldMembers(onWorkspace: 1), [972])
+        XCTAssertEqual(engine.heldMembers(onWorkspace: 2), [974])
+        XCTAssertTrue(engine.heldMembers(onWorkspace: 3).isEmpty)
+
+        // a pass whose list carries it writes it; the caller releases the record
+        engine.heldWindowIDsSource = { [] }
+        trace.written = []
+        engine.tileWindows(one, onWorkspace: 1, screen: screen)
+        XCTAssertEqual(engine.releaseHeldWindows(readable: [971, 972]), [972])
+        XCTAssertTrue(engine.heldMembers(onWorkspace: 1).isEmpty)
+        XCTAssertEqual(engine.heldMembers(onWorkspace: 2), [974])
+    }
+
     /// a send to the scratchpad takes a window out and retiles the rest.
     /// that pass is given no list, so it asks the source too: a hung app's
     /// window keeps its leaf and is not read, and the retile is accepted.
@@ -109,6 +141,73 @@ final class TilingEngineMembershipTransactionTests: XCTestCase {
         XCTAssertTrue(engine.unverifiedLayouts.isEmpty)
         XCTAssertTrue(trace.written.contains(a.windowID))
         XCTAssertFalse(trace.written.contains(held.windowID), "nothing goes out to a window on another space")
+    }
+
+    /// issue #104: a tile in native full screen stands at the display's
+    /// frame, and a size write ends full screen. the walk lists it, so it is
+    /// no hold, but every pass keeps its leaf and writes it nothing, and the
+    /// poll that reads it asks for no retile
+    func testAMemberInNativeFullScreenKeepsItsLeafAndIsNotWritten() {
+        let screen = MembershipTestScreen()
+        let trace = MembershipTrace()
+        let engine = TilingEngine(displayManager: DisplayManager(screenSource: { [screen] }),
+                                  frameSizingIOFactory: { _, generation in trace.io(generation) })
+        let a = makeWindow(id: 981), b = makeWindow(id: 982), full = makeWindow(id: 983)
+        let rect = engine.displayManager.cgRect(for: screen)
+        for w in [a, b, full] { trace.frames[w.windowID] = rect.insetBy(dx: 100, dy: 100) }
+        XCTAssertTrue(engine.tileWindows([a, b, full], onWorkspace: 1, screen: screen).published)
+        trace.written = []
+
+        // the green button: the window takes the whole display
+        trace.frames[full.windowID] = rect
+        engine.isInNativeFullScreen = { $0.windowID == full.windowID }
+        for id in [a.windowID, b.windowID] { trace.frames[id] = rect.insetBy(dx: 100, dy: 100) }
+        XCTAssertTrue(engine.tileWindows([a, b, full], onWorkspace: 1, screen: screen).published)
+        XCTAssertTrue(engine.swapWindows(a, b, onWorkspace: 1, screen: screen))
+        engine.toggleSplit(a, onWorkspace: 1, screen: screen)
+
+        XCTAssertEqual(Set(engine.existingTree(forWorkspace: 1, screen: screen)?.allWindows.map(\.windowID) ?? []),
+                       [981, 982, 983])
+        XCTAssertTrue(engine.unverifiedLayouts.isEmpty, "the passes are accepted around it")
+        XCTAssertTrue(trace.written.contains(a.windowID))
+        XCTAssertFalse(trace.written.contains(full.windowID), "no write ends full screen")
+        XCTAssertEqual(trace.frames[full.windowID], rect)
+        XCTAssertNotNil(engine.intendedTileRects()[full.windowID], "it keeps a slot to come back to")
+        XCTAssertEqual(engine.releaseHeldWindows(readable: [981, 982, 983]), [],
+                       "a full-screen tile is not a hold the next poll releases into a retile")
+
+        // out of full screen, the next pass writes it like any member
+        engine.isInNativeFullScreen = { _ in false }
+        XCTAssertTrue(engine.tileWindows([a, b, full], onWorkspace: 1, screen: screen).published)
+        XCTAssertTrue(trace.written.contains(full.windowID))
+    }
+
+    /// a member whose app could not say whether it is in full screen gets no
+    /// write on the guess: the pass keeps its leaf, as for full screen, and
+    /// the next pass writes it once the app answers. the tutorial's desk
+    /// restore ends in such a pass over every tile
+    func testAMemberWhoseFullScreenReadFailsIsNotWrittenUntilItsAppAnswers() {
+        let screen = MembershipTestScreen()
+        let trace = MembershipTrace()
+        let engine = TilingEngine(displayManager: DisplayManager(screenSource: { [screen] }),
+                                  frameSizingIOFactory: { _, generation in trace.io(generation) })
+        let a = makeWindow(id: 984), busy = makeWindow(id: 985)
+        let rect = engine.displayManager.cgRect(for: screen)
+        for w in [a, busy] { trace.frames[w.windowID] = rect.insetBy(dx: 100, dy: 100) }
+        XCTAssertTrue(engine.tileWindows([a, busy], onWorkspace: 1, screen: screen).published)
+
+        trace.written = []
+        trace.frames[busy.windowID] = rect
+        for w in [a] { trace.frames[w.windowID] = rect.insetBy(dx: 100, dy: 100) }
+        engine.isInNativeFullScreen = { $0.windowID == busy.windowID ? nil : false }
+        XCTAssertTrue(engine.tileWindows([a, busy], onWorkspace: 1, screen: screen).published)
+        XCTAssertTrue(trace.written.contains(a.windowID))
+        XCTAssertFalse(trace.written.contains(busy.windowID), "no write on a guess")
+        XCTAssertEqual(trace.frames[busy.windowID], rect)
+
+        engine.isInNativeFullScreen = { _ in false }
+        XCTAssertTrue(engine.tileWindows([a, busy], onWorkspace: 1, screen: screen).published)
+        XCTAssertTrue(trace.written.contains(busy.windowID), "written once its app says no")
     }
 
     /// a window that rounds a cell wider than its slot passes its own match
@@ -174,6 +273,36 @@ final class TilingEngineMembershipTransactionTests: XCTestCase {
         XCTAssertEqual(engine.forceInsertWindow(b, toWorkspace: 1, on: screen), .inserted)
         XCTAssertNil(engine.fixedSize(for: b))
         XCTAssertTrue(engine.knownFixedSizeApps.isEmpty)
+    }
+
+    /// live check, CARROT Weather: every Hypr+T on a window that keeps its
+    /// height resized and rolled back two slots. honoring its record, the
+    /// toggle is refused before any write; an explicit second ask tries
+    func testAHandTileHonoringAKeptLengthWritesNothing() {
+        let screen = MembershipHomeScreen()
+        let trace = MembershipTrace()
+        let engine = TilingEngine(displayManager: DisplayManager(screenSource: { [screen] }),
+                                  frameSizingIOFactory: { _, generation in trace.io(generation) })
+        let a = makeWindow(id: 1201), b = makeWindow(id: 1202)
+        let rect = engine.displayManager.cgRect(for: screen)
+        trace.frames[a.windowID] = rect.insetBy(dx: 100, dy: 100)
+        XCTAssertTrue(engine.tileWindows([a], onWorkspace: 1, screen: screen).published)
+        b.bundleID = "com.grailr.CARROTweather"
+        trace.frames[b.windowID] = CGRect(x: rect.minX + 300, y: rect.minY + 200, width: 400, height: 300)
+        trace.fixedWidth[b.windowID] = 400
+        _ = engine.tileWindows([a, b], onWorkspace: 1, screen: screen)
+        let fixed = FixedSize(bundleID: "com.grailr.CARROTweather", axis: .width, length: 400)
+        XCTAssertEqual(engine.fixedSize(for: b), fixed)
+
+        trace.written = []
+        XCTAssertEqual(engine.forceInsertWindow(b, toWorkspace: 1, on: screen, honoringFixedSize: true),
+                       .failed(.keepsFixedSize(fixed)))
+        XCTAssertTrue(trace.written.isEmpty, "nothing moves")
+        XCTAssertEqual(engine.fixedSize(for: b), fixed, "the record stands")
+
+        // asked again: the real try, which the app refuses as before
+        XCTAssertNotEqual(engine.forceInsertWindow(b, toWorkspace: 1, on: screen), .inserted)
+        XCTAssertTrue(trace.written.contains(b.windowID))
     }
 
     /// the hint outlives the engine, so a restart doesn't try the app again
@@ -1326,6 +1455,119 @@ final class TilingEngineMembershipTransactionTests: XCTestCase {
         XCTAssertEqual(Set(engine.windowIDs(inTreeForWorkspace: 1, screen: screen)), retry.publishedIDs)
     }
 
+    // MARK: - the Dia incident, 2026-11-15
+
+    /// Messages left, Dia right, and a second Dia window opens. Dia refuses
+    /// anything under 500x446 and nothing knew it yet. The admission split
+    /// Dia's leaf top and bottom and learned the height; the retry split the
+    /// same leaf side by side and learned the width; and the newcomer
+    /// floated, although the leaf beside Messages had room for it.
+    private struct DiaIncident {
+        let engine: TilingEngine
+        let trace: MembershipTrace
+        let screen: NSScreen
+        let messages: HyprWindow
+        let dia: HyprWindow
+        let newcomer: HyprWindow
+        let admission: TilingEngine.AdmissionResult
+    }
+
+    private func diaIncident(bundleID: String? = nil) -> DiaIncident {
+        let screen = DiaIncidentScreen()
+        let trace = MembershipTrace()
+        let engine = TilingEngine(displayManager: DisplayManager(screenSource: { [screen] }),
+                                  frameSizingIOFactory: { _, generation in trace.io(generation) })
+        engine.gapSize = 8
+        engine.outerPadding = 8
+        let messages = makeWindow(id: 46_001)
+        let dia = makeWindow(id: 46_002)
+        let newcomer = makeWindow(id: 46_003)
+        dia.bundleID = bundleID
+        newcomer.bundleID = bundleID
+        let rect = engine.displayManager.cgRect(for: screen)
+        trace.frames[messages.windowID] = rect
+        trace.frames[dia.windowID] = rect
+        let floor = CGSize(width: 500, height: 446)
+        trace.minSize[dia.windowID] = floor
+        trace.minSize[newcomer.windowID] = floor
+        XCTAssertTrue(engine.tileWindows([messages, dia], onWorkspace: 1, screen: screen).published)
+        XCTAssertEqual(trace.frames[dia.windowID]?.size, CGSize(width: 744, height: 835))
+        trace.frames[newcomer.windowID] = CGRect(x: rect.minX + 14, y: rect.minY, width: 744, height: 835)
+
+        let admission = engine.tileWindows([messages, dia, newcomer], onWorkspace: 1, screen: screen)
+        return DiaIncident(engine: engine, trace: trace, screen: screen, messages: messages,
+                           dia: dia, newcomer: newcomer, admission: admission)
+    }
+
+    func testARetryTilesTheNewcomerWhereTheMinimaItLearnedFitInsteadOfFloatingIt() throws {
+        let f = diaIncident()
+        XCTAssertFalse(f.admission.published)
+        XCTAssertEqual(f.admission.failedInsertedIDs, [f.newcomer.windowID])
+
+        let retry = f.engine.retryAdmission([f.messages, f.dia, f.newcomer], onWorkspace: 1, screen: f.screen,
+                                            bypassingMinimaBefore: [f.newcomer.windowID: f.admission.generation],
+                                            refusingImpossibleArrangements: true)
+
+        XCTAssertTrue(retry.published, "failure=\(String(describing: retry.failure)) minima=\(f.engine.knownMinimumSizes)")
+        XCTAssertEqual(retry.publishedIDs, [f.messages.windowID, f.dia.windowID, f.newcomer.windowID])
+        XCTAssertTrue(retry.refusedIDs.isEmpty)
+        let tree = try XCTUnwrap(f.engine.existingTree(forWorkspace: 1, screen: f.screen))
+        let parent = try XCTUnwrap(tree.root.find(f.newcomer)?.parent)
+        let siblingIDs = [parent.left?.window?.windowID, parent.right?.window?.windowID].compactMap { $0 }
+        XCTAssertEqual(Set(siblingIDs), [f.messages.windowID, f.newcomer.windowID],
+                       "the newcomer shares Messages' half")
+        XCTAssertEqual(f.trace.frames[f.dia.windowID]?.size, CGSize(width: 744, height: 835))
+        XCTAssertGreaterThanOrEqual(f.trace.frames[f.newcomer.windowID]?.height ?? 0, 446)
+    }
+
+    func testTheNextWindowOfTheAppGetsItsHintedFloorOnTheFirstWrite() throws {
+        // the app's hint is pre-applied like an observed bound, so the third
+        // Dia window is not asked for the 413.5 its sibling already refused
+        let f = diaIncident(bundleID: "company.thebrowser.dia")
+        let retry = f.engine.retryAdmission([f.messages, f.dia, f.newcomer], onWorkspace: 1, screen: f.screen,
+                                            bypassingMinimaBefore: [f.newcomer.windowID: f.admission.generation],
+                                            refusingImpossibleArrangements: true)
+        XCTAssertTrue(retry.published)
+        // the newcomer closes, and Messages has its half back
+        XCTAssertTrue(f.engine.tileWindows([f.messages, f.dia], onWorkspace: 1, screen: f.screen).published)
+        let third = makeWindow(id: 46_005)
+        third.bundleID = "company.thebrowser.dia"
+        let rect = f.engine.displayManager.cgRect(for: f.screen)
+        f.trace.frames[third.windowID] = CGRect(x: rect.minX + 29, y: rect.minY + 14, width: 744, height: 835)
+        f.trace.minSize[third.windowID] = CGSize(width: 500, height: 446)
+
+        let result = f.engine.tileWindows([f.messages, f.dia, third], onWorkspace: 1, screen: f.screen)
+
+        XCTAssertTrue(result.published, "failure=\(String(describing: result.failure))")
+        XCTAssertEqual(f.engine.knownMinimumSizes[third.windowID]?.provenance, .appHint,
+                       "accepted on the first write: no refusal taught it anything")
+        XCTAssertGreaterThanOrEqual(f.trace.requested[third.windowID]?.height ?? 0, 446)
+    }
+
+    func testTheFitChecksAfterAFailedRetryJudgeThePassOrderNotTheListedOrder() {
+        // both checks take the pass's order, so the newcomer given up on does
+        // not change with the order the window server lists the windows in
+        func refused(reversed: Bool) -> Set<CGWindowID> {
+            let screen = MembershipHomeScreen()
+            let trace = MembershipTrace()
+            let engine = TilingEngine(displayManager: DisplayManager(screenSource: { [screen] }),
+                                      frameSizingIOFactory: { _, generation in trace.io(generation) })
+            var windows = (1...4).map { makeWindow(id: CGWindowID(88_200 + $0)) }
+            let rect = engine.displayManager.cgRect(for: screen)
+            for window in windows { trace.frames[window.windowID] = rect }
+            trace.minSize[windows[0].windowID] = CGSize(width: 1000, height: 700)
+            trace.minSize[windows[1].windowID] = CGSize(width: 1000, height: 700)
+            if reversed { windows.reverse() }
+            let admission = engine.tileWindows(windows, onWorkspace: 1, screen: screen)
+            let bypass = Dictionary(uniqueKeysWithValues: windows.map { ($0.windowID, admission.generation &+ 1) })
+            return engine.retryAdmission(windows, onWorkspace: 1, screen: screen,
+                                         bypassingMinimaBefore: bypass,
+                                         refusingImpossibleArrangements: true).refusedIDs
+        }
+
+        XCTAssertEqual(refused(reversed: true), refused(reversed: false))
+    }
+
     func testStartupRecoveryFloatsOnlyTheWindowThatDoesNotFit() {
         let screen = MembershipHomeScreen()
         let trace = MembershipTrace()
@@ -2066,6 +2308,33 @@ final class TilingEngineMembershipTransactionTests: XCTestCase {
         }
         return (engine, tree, windows, screen, trace)
     }
+
+    /// the live state after a TV unplug and Retile All: the redistribute moved
+    /// two windows from hidden ws4 to ws1, ws4's tree kept them, and the stale
+    /// slots won in intendedTileRects. retile all drops them from ws4 only
+    func testRetileAllDropsMembersReassignedOffAHiddenTree() {
+        let screen = MembershipTestScreen()
+        let engine = TilingEngine(displayManager: DisplayManager(screenSource: { [screen] }))
+        let messages = makeWindow(id: 85636)
+        let dia = makeWindow(id: 97553)
+        let orca = makeWindow(id: 97727)
+        let unassigned = makeWindow(id: 97800)
+        let pinned = makeWindow(id: 97900)
+        _ = engine.seedTree([dia, orca, unassigned], onWorkspace: 4, screen: screen)
+        _ = engine.seedTree([messages, dia, orca], onWorkspace: 1, screen: screen)
+        _ = engine.seedTree([pinned], onWorkspace: TilingEngine.scratchpadWorkspace, screen: screen)
+        let assigned: [CGWindowID: Int] = [85636: 1, 97553: 1, 97727: 1, 97900: 5]
+
+        let dropped = engine.dropMisassignedMembers(workspaceFor: { assigned[$0] })
+
+        XCTAssertEqual(Set(dropped), [97553, 97727])
+        XCTAssertEqual(engine.windowIDs(inTreeForWorkspace: 4, screen: screen), [97800],
+                       "a member with no assignment is not this pass's call")
+        XCTAssertEqual(Set(engine.windowIDs(inTreeForWorkspace: 1, screen: screen)), [85636, 97553, 97727])
+        XCTAssertEqual(engine.windowIDs(inTreeForWorkspace: TilingEngine.scratchpadWorkspace, screen: screen),
+                       [97900], "the scratchpad layer keeps its own members")
+        XCTAssertTrue(engine.dropMisassignedMembers(workspaceFor: { assigned[$0] }).isEmpty)
+    }
 }
 
 final class TilingEngineSwapRevalidationTests: XCTestCase {
@@ -2273,6 +2542,13 @@ private final class MembershipTestScreen: SyntheticScreen {
 
 private final class PortraitMembershipTestScreen: SyntheticScreen {
     override var frame: NSRect { NSRect(x: 4000, y: 0, width: 1080, height: 1890) }
+    override var visibleFrame: NSRect { frame }
+}
+
+/// the MacBook's usable frame in the Dia incident: 1512x851, which with
+/// 8 pt padding leaves two 744x835 halves
+private final class DiaIncidentScreen: SyntheticScreen {
+    override var frame: NSRect { NSRect(x: 0, y: 0, width: 1512, height: 851) }
     override var visibleFrame: NSRect { frame }
 }
 

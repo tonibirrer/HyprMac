@@ -29,7 +29,7 @@ final class FocusBorderTests: XCTestCase {
         // the tint: that is the "window lights up on every click" flash.
         let b = makeBorder()
         b.show(around: rect, windowID: 7)
-        b.hide(animated: false)
+        b.hide(fade: false)
         XCTAssertFalse(b.isShowingBorder)
         b.show(around: rect, windowID: 7, settled: true)
         XCTAssertTrue(b.isShowingBorder)

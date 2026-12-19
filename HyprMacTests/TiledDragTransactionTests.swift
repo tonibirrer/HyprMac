@@ -234,6 +234,45 @@ final class TiledDragTransactionTests: XCTestCase {
         }
     }
 
+    func testPointerCaptureInTheGapTakesTheNearerTileAndItsEdge() {
+        // macOS starts a resize a few points outside the window
+        let (tree, _, context) = fixture()
+        let frames = layoutFrames(tree, context)
+        let gapStart = frames[1]!.maxX
+        let y = frames[2]!.midY
+        let transaction = TiledDragTransaction(ioFactory: FakeAX(frames: frames).factory)
+        func capture(_ x: CGFloat) -> TiledDragCaptureResult {
+            transaction.capture(pointer: CGPoint(x: x, y: y), tree: tree, context: context,
+                                occludingWindows: [], generation: 1, currentContext: { context })
+        }
+        guard case let .captured(left) = capture(gapStart + 3) else {
+            return XCTFail("a press 3 pt right of tile 1 must capture it")
+        }
+        XCTAssertEqual(left.draggedID, 1)
+        XCTAssertEqual(left.pressedEdges, [.right])
+        guard case let .captured(right) = capture(gapStart + 5) else {
+            return XCTFail("a press 3 pt left of tile 2 must capture it")
+        }
+        XCTAssertEqual(right.draggedID, 2)
+        XCTAssertEqual(right.pressedEdges, [.left])
+        guard case .ineligible(.noTarget) = capture(gapStart + 4) else {
+            return XCTFail("the middle of the gap belongs to neither tile")
+        }
+    }
+
+    func testPointerCaptureInTheGapUnderAFloaterIsNotATilePress() {
+        let (tree, _, context) = fixture()
+        let floater = makeWindow(id: 40)
+        var frames = layoutFrames(tree, context)
+        let press = CGPoint(x: frames[1]!.maxX + 3, y: frames[2]!.midY)
+        frames[40] = CGRect(x: press.x - 50, y: press.y - 50, width: 100, height: 100)
+        guard case .ineligible(.noTarget) = TiledDragTransaction(ioFactory: FakeAX(frames: frames).factory)
+            .capture(pointer: press, tree: tree, context: context, occludingWindows: [floater],
+                     generation: 1, currentContext: { context }) else {
+            return XCTFail("a press on a floater over the gap must not capture a tile")
+        }
+    }
+
     func testPointerCaptureReadFailureIsUnknownAndDoesNotPublish() {
         let (tree, _, context) = fixture()
         let frames = layoutFrames(tree, context)
@@ -716,6 +755,55 @@ final class TiledDragTransactionTests: XCTestCase {
             return XCTFail("known fitting minimum must not reject the insertion")
         }
         XCTAssertGreaterThanOrEqual(actualFrames[1]?.width ?? 0, 619)
+    }
+
+    func testSameTreeInsertThatCannotFitKnownMinimumsIsRefusedBeforeAnyWrite() {
+        // two dia windows side by side; stacking them in one 835 pt column
+        // needs 446 + 446 + gap, which no ratio can give
+        let tree = BSPTree()
+        let windows = [makeWindow(id: 1), makeWindow(id: 2)]
+        windows.forEach { _ = tree.insert($0, maxDepth: 3) }
+        let context = TiledDragContext(
+            workspace: 1, physicalDisplayID: 77,
+            usableFrame: CGRect(x: 0, y: 0, width: 1512, height: 835),
+            gap: 8, padding: 8, maxDepth: 3,
+            memberIDs: Set(windows.map(\.windowID)), floatingIDs: [],
+            fingerprint: tree.structuralFingerprint()
+        )
+        let originals = layoutFrames(tree, context)
+        let fake = FakeAX(frames: originals)
+        let transaction = TiledDragTransaction(
+            ioFactory: fake.factory,
+            minimumSize: { _ in CGSize(width: 500, height: 446) }
+        )
+        guard case let .captured(snapshot) = transaction.capture(
+            draggedID: 2, tree: tree, context: context, generation: 1,
+            currentContext: { context }) else { return XCTFail("capture failed") }
+        let hit = TiledDragTarget(windowID: 1, edge: .bottom)
+
+        XCTAssertNil(transaction.previewFrame(snapshot, plan: .sameTree(hit), swap: false,
+                                              target: nil),
+                     "the preview shows nothing where the drop would refuse")
+
+        fake.frames[2]!.origin.x -= 100
+        let outcome = transaction.drop(snapshot, mode: .insert(targetID: 1, edge: .bottom),
+                                       currentContext: { context })
+        guard case let .rejectedRestored(reason, _) = outcome else {
+            return XCTFail("expected a no-room restore, got \(outcome)")
+        }
+        XCTAssertEqual(reason, .preflight(.noRoom))
+        XCTAssertEqual(fake.frames, originals)
+        XCTAssertEqual(fake.writes.count, originals.count * 3,
+                       "only the resize-move-resize restoration is written, no candidate")
+        XCTAssertEqual(tree.structuralFingerprint(), context.fingerprint)
+
+        // minimums that fit the column still preview and drop
+        let roomy = TiledDragTransaction(
+            ioFactory: FakeAX(frames: originals).factory,
+            minimumSize: { _ in CGSize(width: 500, height: 400) }
+        )
+        XCTAssertNotNil(roomy.previewFrame(snapshot, plan: .sameTree(hit), swap: false,
+                                           target: nil))
     }
 
     func testDropReleaseAtThresholdUsesOrdinaryNoTargetRestoration() {
@@ -1318,7 +1406,10 @@ final class TiledDragTransactionTests: XCTestCase {
         XCTAssertEqual(edges(CGPoint(x: frame.maxX - 3, y: frame.midY)), [.right])
         XCTAssertEqual(edges(CGPoint(x: frame.midX, y: frame.maxY - 1)), [.bottom])
         XCTAssertEqual(edges(CGPoint(x: frame.maxX - 2, y: frame.maxY - 2)), [.right, .bottom])
-        XCTAssertEqual(edges(CGPoint(x: frame.midX, y: frame.minY - 3)), [], "outside is not a capture")
+        // the fixture's 8 pt gap gives a 4 pt band outside the frame
+        XCTAssertEqual(edges(CGPoint(x: frame.midX, y: frame.minY - 3)), [.top], "outside, in the band")
+        XCTAssertEqual(edges(CGPoint(x: frame.maxX + 4, y: frame.midY)), [.right], "the band's far side")
+        XCTAssertEqual(edges(CGPoint(x: frame.midX, y: frame.minY - 5)), [], "beyond the band")
         XCTAssertNil(edges(nil), "a capture by id does not know")
     }
 

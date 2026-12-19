@@ -145,6 +145,9 @@ class TilingEngine {
         case noFittingSlot
         /// the window fit the tree but the screen did not accept the layout.
         case layoutRejected(FrameSizingFailure)
+        /// it keeps a length no slot here can hold, as it showed before;
+        /// refused before writing anything
+        case keepsFixedSize(FixedSize)
     }
 
     /// One slot's reason for refusing an incoming window, with where the
@@ -256,6 +259,22 @@ class TilingEngine {
     /// tiles as a real BSP layout on every screen, so it keeps this one.
     func configuredMaxDepth(for screen: NSScreen) -> Int {
         maxSplitsPerMonitor[screen.localizedName] ?? TilingConfig.defaultMaxDepth
+    }
+
+    /// Extra room at the bottom of one workspace's tiles, in points. Only
+    /// the tutorial sets it, for its practice workspace, so the lesson card
+    /// covers no tile; it lives in memory and is cleared when practice ends.
+    var workspaceBottomInsets: [Int: CGFloat] = [:] {
+        didSet { if workspaceBottomInsets != oldValue { beginLayoutGeneration() } }
+    }
+
+    /// `rect` (CG, y down) with `bottom` taken off its lower edge, keeping
+    /// at least half its height.
+    static func insetBottom(_ rect: CGRect, by bottom: CGFloat?) -> CGRect {
+        guard let bottom, bottom > 0 else { return rect }
+        var out = rect
+        out.size.height -= min(bottom, rect.height / 2)
+        return out
     }
 
     /// Per-screen outer padding overrides, keyed by `NSScreen.localizedName`.
@@ -455,6 +474,19 @@ class TilingEngine {
     /// generation at which each window last had an `.observed` minimum
     /// recorded. Only the bypass reads it.
     private var observedMinimumGeneration: [CGWindowID: UInt64] = [:]
+    /// the declared minimum each window last logged as not enforced
+    private var declaredFloorReported: [CGWindowID: CGSize] = [:]
+    /// uptime at each window's assignment, for the declared-limits timing logs
+    private var declaredLimitsAssignedAt: [CGWindowID: TimeInterval] = [:]
+    /// windows whose declared limits at their first pass were logged
+    private var declaredFirstPassLogged: Set<CGWindowID> = []
+    /// Injected so tests can drive the re-reads. Production hands it to the
+    /// main queue.
+    var scheduleDeclaredLimitsRead: (TimeInterval, @escaping () -> Void) -> Void = { delay, body in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: body)
+    }
+    /// when an empty assign-time read is tried again, in ms after assignment
+    static let declaredLimitsRereadMilliseconds = [50, 100, 200, 400, 800, 1600, 3200, 6400]
     /// windows whose older observed minima one pass is ignoring, each with
     /// the generation to ignore them below. Per window, because two newcomers
     /// retried together were admitted at different generations and one must
@@ -524,10 +556,16 @@ class TilingEngine {
     /// Drop any stored min-size memory for `windowID`. Called when a
     /// window is forgotten by the discovery layer.
     func forgetMinimumSize(windowID: CGWindowID) {
+        // discovery forgot the window: its suspect mark goes with it. leaving
+        // a tree, hiding and minimizing do not come through here
+        FrameSuspects.shared.forget(windowID: windowID)
         forgetAdmittedIdentity(windowID: windowID)
         slotMemory.removeValue(forKey: windowID)
         minSizes.forget(windowID: windowID)
         observedMinimumGeneration.removeValue(forKey: windowID)
+        declaredFloorReported.removeValue(forKey: windowID)
+        declaredLimitsAssignedAt.removeValue(forKey: windowID)
+        declaredFirstPassLogged.remove(windowID)
     }
 
     /// Record `ids` as verified incumbents of `workspace`. A window belongs
@@ -599,6 +637,47 @@ class TilingEngine {
         return windows.map(\.windowID)
     }
 
+    /// A native tab switch: `shown` takes the leaf of `hiddenID`, a tab of
+    /// the same group that went to the background. The tree keeps its shape
+    /// and ratios and nothing is written: the shown tab already stands in
+    /// that frame. What belongs to the place moves with it: a maximize, the
+    /// verified admission, a hold, and the slot memories of other windows
+    /// that name the hidden tab as their neighbour.
+    ///
+    /// - Returns: false, with nothing changed, when no tree holds `hiddenID`
+    ///   or one already holds `shown`.
+    @discardableResult
+    func handOverLeaf(from hiddenID: CGWindowID, to shown: HyprWindow) -> Bool {
+        let shownID = shown.windowID
+        guard hiddenID != shownID,
+              !trees.values.contains(where: { $0.allWindows.contains { $0.windowID == shownID } }) else {
+            return false
+        }
+        for (key, tree) in trees {
+            guard let hidden = tree.allWindows.first(where: { $0.windowID == hiddenID }),
+                  let leaf = tree.root.find(hidden) else { continue }
+            leaf.window = shown
+            forgetHeld(hiddenID)
+            maximized = maximized.mapValues { $0 == hiddenID ? shownID : $0 }
+            // a recycled id's old admission goes first
+            forgetAdmittedIdentity(windowID: shownID)
+            for workspace in Array(admittedWindowIDs.keys)
+            where admittedWindowIDs[workspace]?.remove(hiddenID) != nil {
+                admittedWindowIDs[workspace]?.insert(shownID)
+            }
+            slotMemory.removeValue(forKey: hiddenID)
+            slotMemory.removeValue(forKey: shownID)
+            for (id, memory) in slotMemory where memory.besideIDs.contains(hiddenID) {
+                slotMemory[id] = memory.naming(shownID, insteadOf: hiddenID)
+            }
+            ledger.replaceWindowID(hiddenID, with: shownID, in: key)
+            hyprLog(.debug, .tiling, "tab switch: \(shownID) takes the leaf of \(hiddenID) on ws\(key.workspace)"
+                    + " — tree and ratios kept, nothing written")
+            return true
+        }
+        return false
+    }
+
     /// The bound a fit check should honour for `window`.
     ///
     /// A bypass sets aside an observed bound recorded *before* its own
@@ -658,6 +737,48 @@ class TilingEngine {
     /// callers that need one created go through `tree(for:)`.
     internal func existingTree(forWorkspace workspace: Int, screen: NSScreen) -> BSPTree? {
         trees[TilingKey(workspace: workspace, screen: screen)]
+    }
+
+    /// The object each live tree holds for its windows. A layout pass writes
+    /// and reads back through these, not through the walk it was handed, so
+    /// their `cachedFrame` is the newest after a pass. A window in two trees
+    /// gives the object stamped last.
+    func treeWindowObjects() -> [CGWindowID: HyprWindow] {
+        var out: [CGWindowID: HyprWindow] = [:]
+        for tree in trees.values {
+            for window in tree.allWindows {
+                if let seen = out[window.windowID], seen.cachedFrameStamp >= window.cachedFrameStamp { continue }
+                out[window.windowID] = window
+            }
+        }
+        return out
+    }
+
+    /// Replace the object a tree holds for every window in `walk` whose app
+    /// re-created its AX element since (`HyprWindow.wasRecreated`). The
+    /// trees keep an object across walks, and every layout, frame read and
+    /// drag capture goes through it, so a dead one fails them all with
+    /// `windowUnavailable`. Topology, ratios and membership are untouched.
+    ///
+    /// - Returns: the ids replaced.
+    @discardableResult
+    func adoptRecreatedWindows(from walk: [HyprWindow]) -> Set<CGWindowID> {
+        var replaced: Set<CGWindowID> = []
+        for tree in trees.values {
+            replaced.formUnion(Self.adoptRecreatedWindows(in: tree, from: walk))
+        }
+        return replaced
+    }
+
+    private static func adoptRecreatedWindows(in tree: BSPTree, from walk: [HyprWindow]) -> Set<CGWindowID> {
+        let members = Dictionary(tree.allWindows.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
+        var replaced: Set<CGWindowID> = []
+        for window in walk {
+            guard let old = members[window.windowID], old.wasRecreated(as: window) else { continue }
+            window.inheritMirrors(from: old)
+            if tree.replaceWindowObject(with: window) { replaced.insert(window.windowID) }
+        }
+        return replaced
     }
 
     /// Leaf window ids of the live tree for `(workspace, screen)`, in
@@ -869,7 +990,7 @@ class TilingEngine {
         return max(maxLeafDepth(l, depth: depth + 1), maxLeafDepth(r, depth: depth + 1))
     }
 
-    private static func failure(of outcome: LayoutApplicationOutcome) -> FrameSizingFailure? {
+    static func failure(of outcome: LayoutApplicationOutcome) -> FrameSizingFailure? {
         switch outcome {
         case .accepted: return nil
         case let .rejectedRestored(reason, _, _): return reason
@@ -963,8 +1084,9 @@ class TilingEngine {
             }
             return generation
         }
-        let captured = FrameSizingAttempt(io: io).captureFrames(
-            windowIDs: windows.map(\.windowID), generation: generation)
+        let captured = FrameSizingAttempt(io: io, configuration: FrameReadbackPoller.captureConfiguration(
+            FrameSizingConfiguration(), for: windows.count))
+            .captureFrames(windowIDs: windows.map(\.windowID), generation: generation)
         guard case .accepted = captured.verdict,
               captured.actualFrames.count == windows.count,
               layoutGeneration == generation,
@@ -1552,6 +1674,26 @@ class TilingEngine {
                                       restorationUsableFrame suppliedRestorationFrame: CGRect? = nil,
                                       topologyRecoveryMaxDepth: Int? = nil,
                                       newcomerIDs: Set<CGWindowID> = []) -> LayoutApplicationOutcome {
+        // a member in native full screen stands at the display's frame, and
+        // a size write ends full screen (#104). it keeps its leaf and gets no
+        // frame, like a held member, until a pass finds it out again
+        // one whose app could not say gets no write on the guess either: the
+        // next pass writes it once the app answers
+        let previousFullScreen = passFullScreenIDs
+        let states = tree.allWindows.filter { !heldWindowIDs.contains($0.windowID) }
+            .map { ($0.windowID, isInNativeFullScreen($0)) }
+        let unknown = states.filter { $0.1 == nil }.map(\.0)
+        passFullScreenIDs = Set(states.filter { $0.1 != false }.map(\.0))
+        defer { passFullScreenIDs = previousFullScreen }
+        let full = passFullScreenIDs.subtracting(unknown)
+        if !full.isEmpty {
+            hyprLog(.notice, .tiling, "layout: \(full.sorted()) in native full screen"
+                    + " — leaves kept, no frame written")
+        }
+        if !unknown.isEmpty {
+            hyprLog(.notice, .tiling, "layout: \(unknown.sorted()) full screen unknown"
+                    + " — leaves kept, no frame written")
+        }
         let outcome = applyVerifiedLayoutAttempt(tree, in: rect, generation: generation,
                                                   originalFrames: suppliedOriginalFrames,
                                                   restorationUsableFrame: suppliedRestorationFrame,
@@ -1711,6 +1853,9 @@ class TilingEngine {
         let restorationFrame: CGRect
         let newcomerIDs: Set<CGWindowID>
         let firstLayouts: [(HyprWindow, CGRect)]
+        /// the ratios `firstLayouts` came from, when a known minimum moved
+        /// them off the tree's. nil when they are the tree's own
+        let firstRatios: BSPTree?
         let scaleChanges: [CGWindowID: (from: CGFloat, to: CGFloat)]
         let budget: PassBudget
         let scalePoller: FrameReadbackPoller
@@ -1779,14 +1924,19 @@ class TilingEngine {
             onTeleportWillWrite(TeleportPlanner.moves(originals: originalFrames,
                                                       targets: firstLayouts.map { ($0.0.windowID, $0.1) }))
         }
+        // a snapshot: the adjusted pass may move the candidate's ratios
+        // again, and a pass that writes the first layouts must publish
+        // these, whichever path accepts or keeps it
         let attempt = VerifiedAttempt(tree: tree, candidate: candidate, rect: rect, generation: generation,
                                       windows: windows, originalFrames: originalFrames,
                                       restorationFrame: restorationFrame, newcomerIDs: newcomerIDs,
-                                      firstLayouts: firstLayouts, scaleChanges: scaleChanges,
+                                      firstLayouts: firstLayouts,
+                                      firstRatios: known.isEmpty ? nil : candidate.deepClone(),
+                                      scaleChanges: scaleChanges,
                                       budget: budget, scalePoller: scalePoller, poller: poller)
         let first = runFirstPass(attempt)
         if case .accepted = first.verdict {
-            if !known.isEmpty { copyVerifiedRatios(from: candidate.root, to: tree.root) }
+            adoptFirstRatios(attempt)
             return .accepted(actualFrames: first.actualFrames,
                              progress: FrameSizingProgressReport(candidate: first.progress))
         }
@@ -1842,9 +1992,11 @@ class TilingEngine {
     private func runFirstPass(_ attempt: VerifiedAttempt) -> FrameReadbackPoller.Result {
         let positionFirstIDs = positionFirstWindowIDs(attempt.originalFrames, layouts: attempt.firstLayouts,
                                                       destination: attempt.rect)
+        let inPlaceStaging = inPlaceStagingOrigins(attempt.originalFrames, layouts: attempt.firstLayouts,
+                                                   destination: attempt.rect)
         // the first pass gets the captured originals: a layout every window
         // already stands on is accepted from them, without a write
-        return !positionFirstIDs.isEmpty
+        return !positionFirstIDs.isEmpty || !inPlaceStaging.isEmpty
             ? reconcile(attempt.poller.applyWorkspaceReveal(attempt.firstLayouts,
                                                             positionFirstWindowIDs: positionFirstIDs,
                                                             firstReadWindowIDs: Self.firstReadWindowIDs(
@@ -1861,6 +2013,7 @@ class TilingEngine {
                                                                     positionFirstIDs.contains($0.0.windowID)
                                                                 }.map { ($0.0.windowID, $0.1) },
                                                                 destination: attempt.rect),
+                                                            inPlaceStagingOrigins: inPlaceStaging,
                                                             usableFrame: attempt.rect, gap: gapSize,
                                                             generation: attempt.generation,
                                                             originalFrames: attempt.originalFrames),
@@ -1875,16 +2028,32 @@ class TilingEngine {
                                topologyRecoveryMaxDepth: Int?) -> AttemptStep<TerminalPass> {
         let candidate = attempt.candidate, tree = attempt.tree
         let rect = attempt.rect, generation = attempt.generation
-        var terminal = TerminalPass(result: first, layouts: attempt.firstLayouts)
+        var terminal = TerminalPass(result: first, layouts: attempt.firstLayouts,
+                                    adopt: { self.adoptFirstRatios(attempt) })
         if case .rejected = first.verdict, !first.conflicts.isEmpty,
            layoutGeneration == generation {
             let conflicts = first.conflicts.map { (window: $0.window, actual: $0.actual) }
             candidate.adjustForMinSizes(conflicts, in: rect, gap: gapSize, padding: outerPadding,
                                         givingWayOnUserSet: true)
-            let adjusted = writable(candidate.layout(in: rect, gap: gapSize, padding: outerPadding))
+            var adjusted = writable(candidate.layout(in: rect, gap: gapSize, padding: outerPadding))
+            // a floor an earlier pass taught still counts. one more try for
+            // the windows it rules out, then the layout must pass both checks
+            var broken = knownMinimumConflicts(in: adjusted)
+            if !broken.isEmpty {
+                candidate.adjustForMinSizes(broken, in: rect, gap: gapSize, padding: outerPadding,
+                                            givingWayOnUserSet: true)
+                adjusted = writable(candidate.layout(in: rect, gap: gapSize, padding: outerPadding))
+                broken = knownMinimumConflicts(in: adjusted)
+            }
             let frames = Dictionary(uniqueKeysWithValues: adjusted.map { ($0.0.windowID, $0.1) })
+            if let ruling = broken.first {
+                hyprLog(.notice, .tiling, "adjusted layout skipped: wid=\(ruling.window.windowID)"
+                        + " floor=\(Self.sizeText(ruling.actual))"
+                        + " slot=\(Self.sizeText(frames[ruling.window.windowID]?.size ?? .zero))"
+                        + " — a known minimum rules it out")
+            }
             let tolerance = FrameSizingConfiguration().sizeOvershootTolerance
-            let resolves = first.observations.allSatisfy { observation in
+            let resolves = broken.isEmpty && first.observations.allSatisfy { observation in
                 guard let frame = frames[observation.window.windowID] else { return false }
                 return (!observation.widthConflict || observation.actual.width <= frame.width + tolerance)
                     && (!observation.heightConflict || observation.actual.height <= frame.height + tolerance)
@@ -1969,6 +2138,22 @@ class TilingEngine {
             // an original parked off the usable frame is not a restoration
             // target, so the candidate writes stay where they landed. the
             // tree keeps its prior ratios: nothing here was verified
+            // fork: a reveal from the hide corner always ends here, so the
+            // one longer retry an AX timeout gets runs without a rollback.
+            // without it every window after the slow one stayed parked
+            // (2026-12-01: Zen answered late after a 2x→1x hop on every
+            // switch, and Mattermost behind it never came back)
+            if terminalResult.progress.phase == .candidate,
+               terminalResult.progress.timeoutShapedCannotComplete,
+               reason.isDirectCannotComplete,
+               let relaxedPoller = laterPass(attempt.scaleChanges.isEmpty
+                                                 ? timeoutRecoveryPoller
+                                                 : timeoutRecoveryPoller.withScaleChangeBudget(),
+                                             "AX timeout recovery", budget: attempt.budget) {
+                return retryAfterAXTimeout(reason, attempt, poller: relaxedPoller,
+                                           restorationPoller: relaxedPoller,
+                                           originals: [], parkedOriginalID: invalidOriginalID)
+            }
             return .degraded(candidateReason: reason,
                              restorationReason: .outsideUsableFrame(invalidOriginalID),
                              restorationAttempted: false,
@@ -2022,19 +2207,38 @@ class TilingEngine {
 
     /// A rollback that verified after what looks like an AX timeout: one
     /// more try on the longer budget, with its own rollback.
+    ///
+    /// `parkedOriginalID` (fork): the originals stood at the hide corner,
+    /// so nothing was rolled back and a refused retry is not rolled back
+    /// either: that would hide the windows it did place again.
     private func retryAfterAXTimeout(_ reason: FrameSizingFailure, _ attempt: VerifiedAttempt,
                                      poller relaxedPoller: FrameReadbackPoller,
                                      restorationPoller relaxedRestorationPoller: FrameReadbackPoller,
-                                     originals: [(HyprWindow, CGRect)]) -> LayoutApplicationOutcome {
+                                     originals: [(HyprWindow, CGRect)],
+                                     parkedOriginalID: CGWindowID? = nil) -> LayoutApplicationOutcome {
         let generation = attempt.generation, rect = attempt.rect, firstLayouts = attempt.firstLayouts
         hyprLog(.notice, .tiling, "verified layout AX timeout recovery: reason=\(reason) ids="
                 + "[" + attempt.windows.map { String($0.windowID) }.joined(separator: ", ") + "]")
         // a pass like any other: what it reads back about a floor is
         // kept, or the admission retry 250 ms later writes the same
         // refused frames again and learns them a second time
-        let retry = applyLayout(firstLayouts, usableFrame: rect, generation: generation,
-                                poller: relaxedPoller)
+        // the rollback put the windows back on their originals, so a target
+        // that hung off the screen from there still does: stage it as the
+        // first pass did, or the retry sizes it in place and is clamped
+        let standing = Dictionary(originals.map { ($0.0.windowID, $0.1) },
+                                  uniquingKeysWith: { first, _ in first })
+        let inPlaceStaging = inPlaceStagingOrigins(standing, layouts: firstLayouts, destination: rect)
+        let retry = inPlaceStaging.isEmpty
+            ? applyLayout(firstLayouts, usableFrame: rect, generation: generation,
+                          poller: relaxedPoller)
+            : reconcile(relaxedPoller.applyWorkspaceReveal(firstLayouts, positionFirstWindowIDs: [],
+                                                           inPlaceStagingOrigins: inPlaceStaging,
+                                                           usableFrame: rect, gap: gapSize,
+                                                           generation: generation),
+                        generation: generation)
         if case .accepted = retry.verdict {
+            // it wrote the first layouts, so it publishes their ratios
+            adoptFirstRatios(attempt)
             hyprLog(.notice, .tiling, "verified layout AX timeout recovery accepted")
             return .accepted(actualFrames: retry.actualFrames,
                              progress: FrameSizingProgressReport(candidate: retry.progress))
@@ -2048,6 +2252,13 @@ class TilingEngine {
         guard layoutGeneration == generation else {
             return .degraded(candidateReason: .superseded,
                              restorationReason: nil,
+                             restorationAttempted: false,
+                             actualFrames: retry.actualFrames,
+                             progress: retryProgress)
+        }
+        if let parkedOriginalID {
+            return .degraded(candidateReason: retryReason,
+                             restorationReason: .outsideUsableFrame(parkedOriginalID),
                              restorationAttempted: false,
                              actualFrames: retry.actualFrames,
                              progress: retryProgress)
@@ -2090,16 +2301,37 @@ class TilingEngine {
         return layoutCanAccommodateKnownMinimums(recovered, rect: rect) ? recovered : nil
     }
 
-    /// The members whose observed minimum does not fit the slot the tree
+    /// The members whose known minimum does not fit the slot the tree
     /// gives them, with that minimum as the size to make room for.
+    ///
+    /// An observed bound and an app hint both count: the hint is what this
+    /// app's other window just refused, and writing the slot anyway only
+    /// repeats that refusal on a window the user is watching. A window
+    /// that took a smaller size has its entry lowered to it, and an explicit
+    /// request's bypass reads the hint as zero, so neither is held to a
+    /// sibling's floor. A seeded guess still goes out as the plain layout.
     private func knownMinimumConflicts(in tree: BSPTree, rect: CGRect) -> [(window: HyprWindow, actual: CGSize)] {
+        knownMinimumConflicts(in: tree.layout(in: rect, gap: gapSize, padding: outerPadding))
+    }
+
+    /// The same rule over layouts already computed: the adjusted pass
+    /// checks its frames with it before writing them.
+    private func knownMinimumConflicts(in layouts: [(HyprWindow, CGRect)]) -> [(window: HyprWindow, actual: CGSize)] {
         let slack = TilingConfig.minSizeConflictSlackPx
-        return tree.layout(in: rect, gap: gapSize, padding: outerPadding).compactMap { window, frame in
-            guard minSizes.entry(for: window.windowID)?.provenance == .observed else { return nil }
+        return layouts.compactMap { window, frame in
+            guard let provenance = minSizes.entry(for: window.windowID)?.provenance,
+                  provenance != .seeded else { return nil }
             let minimum = minimumSize(for: window)
             guard minimum.width > frame.width + slack || minimum.height > frame.height + slack else { return nil }
             return (window, minimum)
         }
+    }
+
+    /// Carry the ratios the first layouts were written from back to the
+    /// tree. Every path that accepts or keeps those layouts calls this.
+    private func adoptFirstRatios(_ attempt: VerifiedAttempt) {
+        guard let ratios = attempt.firstRatios else { return }
+        copyVerifiedRatios(from: ratios.root, to: attempt.tree.root)
     }
 
     private func copyVerifiedRatios(from source: BSPNode, to destination: BSPNode) {
@@ -2169,6 +2401,10 @@ class TilingEngine {
     /// be clamped by that screen: it is parked, hidden or on no screen, or
     /// its target is bigger than the screen. That is the reveal onto the
     /// portrait that settled 1528 tall against an 1874 target.
+    ///
+    /// A window already on `rect` is never position-first. One whose target
+    /// hangs off the screen from where it stands gets a staging origin
+    /// instead: see `inPlaceStagingOrigins`.
     private func positionFirstWindowIDs(_ originals: [CGWindowID: CGRect],
                                         layouts: [(HyprWindow, CGRect)],
                                         destination rect: CGRect) -> Set<CGWindowID> {
@@ -2183,6 +2419,36 @@ class TilingEngine {
             ids.insert(window.windowID)
         }
         return ids
+    }
+
+    /// Where each window that stays on `rect` stands while its size is
+    /// written, when its target would hang off the screen from the window's
+    /// current origin (see `CrossScreenWriteOrder.decideInPlace`): its
+    /// target origin, pulled in just far enough that its old size stands
+    /// inside `rect`.
+    ///
+    /// This is not position-first. The window waits for no settle, and what
+    /// it reads back still teaches the size memory: it never left its
+    /// screen, so nothing but the app decided its size. Marking these
+    /// windows position-first stopped fixed-size hints being recorded.
+    private func inPlaceStagingOrigins(_ originals: [CGWindowID: CGRect],
+                                       layouts: [(HyprWindow, CGRect)],
+                                       destination rect: CGRect) -> [CGWindowID: CGPoint] {
+        var origins: [CGWindowID: CGPoint] = [:]
+        for (window, target) in layouts {
+            guard let original = originals[window.windowID],
+                  original.isSubstantiallyVisible(on: rect, threshold: 0.5),
+                  original.width <= rect.width, original.height <= rect.height,
+                  let order = inPlaceWriteOrder(from: original, targetSize: target.size) else { continue }
+            let staged = Self.stagingOrigins(originals: originals,
+                                             targets: [(window.windowID, target)],
+                                             destination: rect)[window.windowID] ?? target.origin
+            hyprLog(.debug, .tiling, "write order: wid=\(window.windowID) \(order) "
+                    + String(format: "target=%gx%g via=(%g,%g)", Double(target.width),
+                             Double(target.height), Double(staged.x), Double(staged.y)))
+            origins[window.windowID] = staged
+        }
+        return origins
     }
 
     /// Position-first windows whose target fits the screen they stand on, even
@@ -2228,13 +2494,22 @@ class TilingEngine {
 
     private func crossScreenWriteOrder(from original: CGRect,
                                        targetSize: CGSize) -> CrossScreenWriteOrder {
-        let source = displayManager.screen(containingMostOf: original).map { screen in
+        .decide(from: original, targetSize: targetSize, source: writeOrderSource(for: original),
+                sizeSlack: FrameSizingConfiguration().sizeTolerance)
+    }
+
+    private func inPlaceWriteOrder(from original: CGRect,
+                                   targetSize: CGSize) -> CrossScreenWriteOrder? {
+        .decideInPlace(from: original, targetSize: targetSize, source: writeOrderSource(for: original),
+                       sizeSlack: FrameSizingConfiguration().sizeTolerance)
+    }
+
+    private func writeOrderSource(for original: CGRect) -> CrossScreenWriteOrder.Source? {
+        displayManager.screen(containingMostOf: original).map { screen in
             CrossScreenWriteOrder.Source(name: screen.localizedName,
                                          fullFrame: displayManager.cgFullRect(for: screen),
                                          usableFrame: displayManager.cgRect(for: screen))
         }
-        return .decide(from: original, targetSize: targetSize, source: source,
-                       sizeSlack: FrameSizingConfiguration().sizeTolerance)
     }
 
     // both passes teach the same memory. the adjusted pass is where a
@@ -2252,6 +2527,7 @@ class TilingEngine {
                                        phase: result.progress.phase,
                                        sharedWithApp: !obs.positionFirst) {
                 observedMinimumGeneration[obs.window.windowID] = generation
+                logDeclaredVersusEnforced(obs)
             }
         }
         for fixed in result.fixedSizes {
@@ -2259,6 +2535,7 @@ class TilingEngine {
                                      target: fixed.target, proven: fixed.proven)
         }
         for (window, size) in result.accepted {
+            logDeclaredFloorNotEnforced(window, actual: size)
             // a window whose app hint this pass set aside has now been
             // measured on its own, so its entry stops being somebody else's
             if minimaBypass?[window.windowID] != nil {
@@ -2267,6 +2544,74 @@ class TilingEngine {
             minSizes.lowerIfAccepted(window, actual: size)
         }
         return result
+    }
+
+    // measurement only: the declared limits never feed the memory or a fit
+    private func logDeclaredVersusEnforced(_ obs: FrameReadbackPoller.Observation) {
+        let declared = DeclaredSizeLimits.read(obs.window.windowID)
+        let verdict = DeclaredSizeLimits.verdict(declared: declared, enforced: obs.actual,
+                                                 widthRefused: obs.widthConflict,
+                                                 heightRefused: obs.heightConflict)
+        hyprLog(.notice, .tiling, "declared vs enforced: wid=\(obs.window.windowID)"
+                + " bundle=\(obs.window.bundleID ?? "none")"
+                + " declared=\(declared.map { DeclaredSizeLimits.text($0.min) } ?? "none")"
+                + " enforced=\(Self.sizeText(obs.actual)) verdict=\(verdict.rawValue)")
+    }
+
+    // a declared floor the app took less than is the one that would refuse
+    // slots it fits. once per window per declared value
+    private func logDeclaredFloorNotEnforced(_ window: HyprWindow, actual: CGSize) {
+        guard let declared = DeclaredSizeLimits.read(window.windowID),
+              declared.min.width > actual.width + 1 || declared.min.height > actual.height + 1,
+              declaredFloorReported[window.windowID] != declared.min else { return }
+        declaredFloorReported[window.windowID] = declared.min
+        hyprLog(.notice, .tiling, "declared floor not enforced: wid=\(window.windowID)"
+                + " bundle=\(window.bundleID ?? "none")"
+                + " declared=\(DeclaredSizeLimits.text(declared.min)) actual=\(Self.sizeText(actual))")
+    }
+
+    // measurement only: how long a new window takes to declare its limits.
+    // an empty assign-time read is tried again until one arrives or the
+    // schedule runs out. nothing reads the result but the log
+    func watchDeclaredLimits(_ window: HyprWindow, readAtAssign: DeclaredSizeLimits?) {
+        let assignedAt = ProcessInfo.processInfo.systemUptime
+        declaredLimitsAssignedAt[window.windowID] = assignedAt
+        guard DeclaredSizeLimits.isEmpty(readAtAssign) else { return }
+        rereadDeclaredLimits(window.windowID, bundle: window.bundleID ?? "none",
+                             assignedAt: assignedAt, step: 0)
+    }
+
+    private func rereadDeclaredLimits(_ windowID: CGWindowID, bundle: String,
+                                      assignedAt: TimeInterval, step: Int) {
+        let delays = Self.declaredLimitsRereadMilliseconds
+        let after = delays[step]
+        let wait = after - (step == 0 ? 0 : delays[step - 1])
+        scheduleDeclaredLimitsRead(Double(wait) / 1000) { [weak self] in
+            // forgotten, or assigned again since
+            guard let self, self.declaredLimitsAssignedAt[windowID] == assignedAt else { return }
+            let read = DeclaredSizeLimits.read(windowID)
+            if let read, !DeclaredSizeLimits.isEmpty(read) {
+                hyprLog(.notice, .tiling, "declared limits arrived: wid=\(windowID) bundle=\(bundle)"
+                        + " after=\(after)ms \(read.logText)")
+            } else if step + 1 == delays.count {
+                hyprLog(.notice, .tiling, "declared limits never arrived: wid=\(windowID) bundle=\(bundle)"
+                        + " after=\(after)ms last=\(read?.logText ?? "none")")
+            } else {
+                self.rereadDeclaredLimits(windowID, bundle: bundle, assignedAt: assignedAt, step: step + 1)
+            }
+        }
+    }
+
+    // measurement only, once per window: what it declares when a pass first
+    // tries to fit it, before any frame is written
+    private func logDeclaredLimitsAtFirstPass(_ window: HyprWindow) {
+        guard declaredFirstPassLogged.insert(window.windowID).inserted else { return }
+        let age = declaredLimitsAssignedAt[window.windowID].map {
+            String(Int(((ProcessInfo.processInfo.systemUptime - $0) * 1000).rounded()))
+        } ?? "unknown"
+        hyprLog(.notice, .tiling, "declared limits at first pass: wid=\(window.windowID)"
+                + " bundle=\(window.bundleID ?? "none") age=\(age)ms"
+                + " \(DeclaredSizeLimits.read(window.windowID)?.logText ?? "none")")
     }
 
     private func overflowingWindows(in layouts: [(HyprWindow, CGRect)]) -> [HyprWindow] {
@@ -2303,16 +2648,30 @@ class TilingEngine {
     /// which minimums the fit check judges (see `fitMinimum`).
     private func smartInsertFitting(_ window: HyprWindow, into tree: BSPTree,
                                     maxDepth: Int, rect: CGRect, on screen: NSScreen?,
-                                    skippingTenants: Set<CGWindowID> = []) -> Bool {
-        layoutEngine.smartInsertFitting(window, into: tree, maxDepth: maxDepth,
+                                    skippingTenants: Set<CGWindowID> = [],
+                                    splitting target: CGWindowID? = nil) -> Bool {
+        logDeclaredLimitsAtFirstPass(window)
+        return layoutEngine.smartInsertFitting(window, into: tree, maxDepth: maxDepth,
                                         rect: rect, skippingTenants: skippingTenants,
+                                        preferringTenant: target,
                                         minimumSize: fitMinimum(on: screen, in: rect))
+    }
+
+    /// The focused tile a membership pass splits first: the source's window,
+    /// only while `tree` already holds it as a leaf. A pass filling an empty
+    /// tree, or one for another workspace or screen, gets nil and inserts as
+    /// it always did.
+    private func splitTarget(in tree: BSPTree) -> CGWindowID? {
+        guard let id = splitTargetSource(),
+              tree.allWindows.contains(where: { $0.windowID == id }) else { return nil }
+        return id
     }
 
     /// A kept length only rules out a slot longer than it. A window opened at
     /// its maximum can still fill a slot at or under that, so it gets the try.
     private func fixedLengthRefuses(_ fixed: FixedSize, _ window: HyprWindow, tree: BSPTree,
-                                    maxDepth: Int, rect: CGRect, on screen: NSScreen?) -> Bool {
+                                    maxDepth: Int, rect: CGRect, on screen: NSScreen?,
+                                    splitting target: CGWindowID?) -> Bool {
         // fork, accordion: the window gets the accordion frame, not a tile
         // slot, so that frame is the length to judge
         if let screen, accordionActive(screen) {
@@ -2322,7 +2681,8 @@ class TilingEngine {
             return length > fixed.length + TilingConfig.frameToleranceXPx
         }
         let probe = tree.deepClone()
-        guard smartInsertFitting(window, into: probe, maxDepth: maxDepth, rect: rect, on: screen),
+        guard smartInsertFitting(window, into: probe, maxDepth: maxDepth, rect: rect, on: screen,
+                                 splitting: target),
               let slot = probe.layout(in: rect, gap: gapSize, padding: outerPadding)
                 .first(where: { $0.0.windowID == window.windowID })?.1 else { return true }
         let length = fixed.axis == .width ? slot.width : slot.height
@@ -2410,6 +2770,9 @@ class TilingEngine {
         t.dropAutomaticSplitOverrides(ifTurnedTo: rect)
 
         let tileWindows = windows.filter { !$0.isFloating }
+        // a member whose app re-created its AX element since: this pass
+        // must write through the live one, whether or not a poll got there
+        Self.adoptRecreatedWindows(in: t, from: tileWindows)
         let treeWindows = t.allWindows
         let currentIDs = Set(tileWindows.map { $0.windowID })
         let treeIDs = Set(treeWindows.map { $0.windowID })
@@ -2455,6 +2818,10 @@ class TilingEngine {
         var insertedWindows: [HyprWindow] = []
         var refusedWindows: [HyprWindow] = []
         var pending = toInsert
+        // the focused tile, read once the leavers are gone. each newcomer
+        // smart insert places takes it over, as if it had opened and taken
+        // focus, so a batch spirals out from the focused tile
+        var target = splitTarget(in: t)
         while !pending.isEmpty {
             if let index = pending.firstIndex(where: { w in
                 restoreRememberedSlot(for: w, in: t, key: key, rect: rect,
@@ -2469,7 +2836,8 @@ class TilingEngine {
             // a window that keeps its own length fills no slot, and asking
             // again only repeats the resize and rollback the user watched
             if let fixed = minSizes.fixedSize(for: w),
-               fixedLengthRefuses(fixed, w, tree: t, maxDepth: maxDepth(for: screen), rect: rect, on: screen) {
+               fixedLengthRefuses(fixed, w, tree: t, maxDepth: maxDepth(for: screen), rect: rect, on: screen,
+                                  splitting: target) {
                 refusedWindows.append(w)
                 hyprLog(.notice, .tiling, "no fitting tile slot: wid=\(w.windowID) ws\(workspace)"
                         + " keeps its \(fixed.axis.rawValue) at \(String(format: "%g", Double(fixed.length)))"
@@ -2477,12 +2845,23 @@ class TilingEngine {
                 continue
             }
             let insert = {
-                self.smartInsertFitting(w, into: t, maxDepth: self.maxDepth(for: screen), rect: rect, on: screen)
+                self.smartInsertFitting(w, into: t, maxDepth: self.maxDepth(for: screen), rect: rect, on: screen,
+                                        splitting: target)
             }
             // an unrelated newcomer must not inherit another request's bypass.
             let fits = minimaBypass?[w.windowID] == nil ? withoutMinimaBypass(insert) : insert()
             if fits {
                 insertedWindows.append(w)
+                if let focused = target {
+                    let split = Self.sibling(of: w, in: t)
+                    if split == focused {
+                        hyprLog(.debug, .tiling, "split focused tile: wid=\(w.windowID) beside \(focused)")
+                    } else {
+                        hyprLog(.debug, .tiling, "focused tile \(focused) passed over: wid=\(w.windowID)"
+                                + " split \(split.map(String.init) ?? "another tile")")
+                    }
+                    target = w.windowID
+                }
             } else {
                 refusedWindows.append(w)
                 hyprLog(.notice, .tiling, "no fitting tile slot: wid=\(w.windowID) ws\(workspace) — staying in place")
@@ -2624,9 +3003,12 @@ class TilingEngine {
                                    generation: generation, inserted: inserted,
                                    refused: Set(m.refusedWindows.map(\.windowID)).subtracting(incumbents))
         }
+        // a newcomer sent here from another screen rolls back to where it opened
+        let reach = m.insertedWindows.compactMap { newcomerOriginSource($0.windowID) }
+            .reduce(extraReach) { union, rect in union.map { $0.union(rect) } ?? rect }
         let outcome = applyTrackedLayout(t, in: rect, generation: generation, key: key,
                                          inserted: m.insertedWindows.map(\.windowID).filter { !incumbents.contains($0) },
-                                         restorationUsableFrame: extraReach.map { restorationRect(for: rect).union($0) },
+                                         restorationUsableFrame: reach.map { restorationRect(for: rect).union($0) },
                                          topologyRecoveryMaxDepth: admissionTopologyRecovery
                                              && live == nil && incumbents.isEmpty
                                              && m.insertedWindows.count
@@ -2732,6 +3114,12 @@ class TilingEngine {
     /// resize the user just watched. An explicit revalidation does not set
     /// it — the user asking by hand is asking for a real attempt.
     ///
+    /// The same retry runs another pass when an attempt is refused but
+    /// learned a floor that leaves the fit check a slot: the slot the
+    /// check found is the placement, and floating the newcomer beside it
+    /// throws that away. Only on new evidence, and at most
+    /// `learnedFitPasses` times.
+    ///
     /// `keepingUnverifiedOnTimeout` is the recovery's last retry after
     /// timeouts. A pass that times out then keeps its writes, publishes its
     /// tree and leaves the key marked unverified: the app never answered,
@@ -2756,23 +3144,33 @@ class TilingEngine {
             admissionTopologyRecovery = previousTopologyRecovery
             keepsTimedOutAdmission = previousKeep
         }
-        if refusingImpossibleArrangements {
-            // only the newcomers this retry is for, against the live tree's
-            // incumbents. a held window or a second stranded newcomer beside
-            // them is not part of the arrangement being judged — the
-            // ordinary pass would simply leave it out.
-            let key = TilingKey(workspace: workspace, screen: screen)
+        // only the newcomers this retry is for, against the live tree's
+        // incumbents. a held window or a second stranded newcomer beside
+        // them is not part of the arrangement being judged — the ordinary
+        // pass would simply leave it out. in the order the pass inserts, so
+        // every check and the choice of the newcomer to give up on judge
+        // what the pass will do, and not the order the window server listed
+        // the windows in. each frame is read once: a rollback between two
+        // checks must not reorder them
+        let key = TilingKey(workspace: workspace, screen: screen)
+        var orderFrames: [CGWindowID: CGRect] = [:]
+        func judged() -> [HyprWindow] {
             let published = Set(trees[key]?.allWindows.map(\.windowID) ?? [])
-            var judged = windows.filter {
+            let members = windows.filter {
                 !$0.isFloating && (published.contains($0.windowID) || bypass[$0.windowID] != nil)
             }
-            // in the order the pass inserts, so the check and the choice of
-            // the newcomer to give up on judge what the pass will do, and
-            // not the order the window server listed the windows in
-            let judgedFrames = Dictionary(uniqueKeysWithValues: judged.map { ($0.windowID, $0.frame ?? .zero) })
-            judged.sort { insertionOrder($0, $1, frames: judgedFrames, workspace: workspace) }
-            if !fitWindows(judged, onWorkspace: workspace, screen: screen) {
-                if let dropped = newcomersToRefuse(judged, newcomers: Set(bypass.keys).subtracting(published),
+            for window in members where orderFrames[window.windowID] == nil {
+                orderFrames[window.windowID] = window.frame ?? .zero
+            }
+            return members.sorted { insertionOrder($0, $1, frames: orderFrames, workspace: workspace) }
+        }
+        func newcomers() -> Set<CGWindowID> {
+            Set(bypass.keys).subtracting(trees[key]?.allWindows.map(\.windowID) ?? [])
+        }
+        if refusingImpossibleArrangements {
+            let members = judged()
+            if !fitWindows(members, onWorkspace: workspace, screen: screen) {
+                if let dropped = newcomersToRefuse(members, newcomers: newcomers(),
                                                    onWorkspace: workspace, screen: screen) {
                     return admitAllBut(dropped, of: windows, onWorkspace: workspace, screen: screen,
                                        alsoRestoringWithin: restorationReach)
@@ -2780,25 +3178,48 @@ class TilingEngine {
                 return structuralRefusal(Set(bypass.keys), workspace: workspace, screen: screen)
             }
         }
-        let result = tileWindows(windows, onWorkspace: workspace, screen: screen,
-                                 alsoRestoringWithin: restorationReach)
-        // the attempt may have just learned floors that rule the whole set
-        // out. at startup every window is a newcomer, and floating them all
-        // because two of them cannot share the screen floats the workspace.
-        guard refusingImpossibleArrangements, let failure = result.failure,
-              !failure.isTimeout, failure != .superseded,
-              !result.failedInsertedIDs.isEmpty else { return result }
-        let key = TilingKey(workspace: workspace, screen: screen)
-        let published = Set(trees[key]?.allWindows.map(\.windowID) ?? [])
-        let judged = windows.filter {
-            !$0.isFloating && (published.contains($0.windowID) || bypass[$0.windowID] != nil)
+        var learnedFitPasses = 0
+        while true {
+            let before = minimumSizes(of: windows)
+            let result = tileWindows(windows, onWorkspace: workspace, screen: screen,
+                                     alsoRestoringWithin: restorationReach)
+            // the attempt may have just learned floors that rule the whole set
+            // out. at startup every window is a newcomer, and floating them all
+            // because two of them cannot share the screen floats the workspace.
+            guard refusingImpossibleArrangements, let failure = result.failure,
+                  !failure.isTimeout, failure != .superseded,
+                  !result.failedInsertedIDs.isEmpty else { return result }
+            let members = judged()
+            guard fitWindows(members, onWorkspace: workspace, screen: screen) else {
+                guard let dropped = newcomersToRefuse(members, newcomers: newcomers(),
+                                                      onWorkspace: workspace, screen: screen)
+                else { return result }
+                return admitAllBut(dropped, of: windows, onWorkspace: workspace, screen: screen,
+                                   alsoRestoringWithin: restorationReach)
+            }
+            // the floors this attempt learned leave a slot the attempt did not
+            // try: the Dia under Dia that refused its height, then its width,
+            // while the leaf beside Messages had room. place it there before
+            // anything floats. another pass only on new evidence, so a refusal
+            // that taught nothing cannot repeat the same slot
+            let learned = members.contains { minimumSize(for: $0) != before[$0.windowID] }
+            guard learned, learnedFitPasses < Self.learnedFitPasses, passBudgetLeft else { return result }
+            learnedFitPasses += 1
+            hyprLog(.notice, .tiling, "admission retry tries the slot the learned minima fit: ws\(workspace)"
+                    + " ids=[" + newcomers().sorted().map(String.init).joined(separator: ", ") + "]"
+                    + " cause=\(failure) pass=\(learnedFitPasses) of \(Self.learnedFitPasses)")
         }
-        guard !fitWindows(judged, onWorkspace: workspace, screen: screen),
-              let dropped = newcomersToRefuse(judged, newcomers: Set(bypass.keys).subtracting(published),
-                                              onWorkspace: workspace, screen: screen)
-        else { return result }
-        return admitAllBut(dropped, of: windows, onWorkspace: workspace, screen: screen,
-                           alsoRestoringWithin: restorationReach)
+    }
+
+    /// Passes a retry may add after a refusal that taught a new minimum and
+    /// left a slot the known floors fit. One per axis of a newcomer that
+    /// learns both on the way.
+    private static let learnedFitPasses = 2
+
+    /// What the fit checks read for each of `windows`, under the current
+    /// bypass. A change between two reads is new evidence.
+    private func minimumSizes(of windows: [HyprWindow]) -> [CGWindowID: CGSize] {
+        Dictionary(windows.map { ($0.windowID, minimumSize(for: $0)) }, uniquingKeysWith: { first, _ in first })
     }
 
     /// See `NewcomerRefusal`.
@@ -3143,8 +3564,9 @@ class TilingEngine {
         if key.workspace == Self.scratchpadWorkspace, let region = scratchpadRegions[key] {
             return region
         }
-        return Self.tilingRect(displayManager.cgRect(for: screen), outerPadding: outerPadding,
-                               padding: outerPaddingPerMonitor[screen.localizedName])
+        return Self.insetBottom(Self.tilingRect(displayManager.cgRect(for: screen), outerPadding: outerPadding,
+                                                padding: outerPaddingPerMonitor[screen.localizedName]),
+                                by: workspaceBottomInsets[key.workspace])
     }
 
     /// A padding override moves edges of `rect` off the usable frame,
@@ -3287,6 +3709,42 @@ class TilingEngine {
             t.remove(window)
             t.root.pruneEmptyNodes()
         }
+    }
+
+    /// Drop every tree member whose workspace assignment now names a
+    /// different workspace. Retile All rewrites assignments without touching
+    /// trees, and only visible trees are re-diffed afterwards, so a window
+    /// reassigned off a hidden workspace stayed in that hidden tree too.
+    /// `intendedTileRects` then had two slots for it and the stale one could
+    /// win, which sent directional focus and the drift check to the wrong
+    /// place. No retile here: a hidden tree is laid out when it is shown, and
+    /// the caller retiles the visible ones.
+    ///
+    /// - Returns: the dropped window ids, in no particular order.
+    @discardableResult
+    func dropMisassignedMembers(workspaceFor: (CGWindowID) -> Int?) -> [CGWindowID] {
+        var dropped: [CGWindowID] = []
+        for (key, t) in trees where key.workspace != Self.scratchpadWorkspace {
+            let stale = t.allWindows.filter {
+                guard let assigned = workspaceFor($0.windowID) else { return false }
+                return assigned != key.workspace
+            }
+            guard !stale.isEmpty else { continue }
+            beginLayoutGeneration()
+            for w in stale {
+                hyprLog(.notice, .tiling, "dropped stale tree member: wid=\(w.windowID) from ws\(key.workspace) sid=\(key.screenID), assigned to ws\(workspaceFor(w.windowID).map(String.init) ?? "?")")
+                t.remove(w)
+                admittedWindowIDs[key.workspace]?.remove(w.windowID)
+                forgetHeld(w.windowID)
+                slotMemory.removeValue(forKey: w.windowID)
+                if maximized[key] == w.windowID { maximized.removeValue(forKey: key) }
+                dropped.append(w.windowID)
+            }
+            t.root.pruneEmptyNodes()
+            t.root.resetSplitRatios()
+            ledger.noteVacated(key)
+        }
+        return dropped
     }
 
     // MARK: - maximize
@@ -3527,13 +3985,22 @@ class TilingEngine {
     /// or reverted after readback.
     @discardableResult
     func swapWindows(_ a: HyprWindow, _ b: HyprWindow, onWorkspace workspace: Int, screen: NSScreen) -> Bool {
+        if case .accepted = swapWindowsOutcome(a, b, onWorkspace: workspace, screen: screen) { return true }
+        return false
+    }
+
+    /// `swapWindows` with the layout's outcome, so the key can say which
+    /// window refused it. nil when the fit check refused before anything
+    /// moved.
+    func swapWindowsOutcome(_ a: HyprWindow, _ b: HyprWindow, onWorkspace workspace: Int,
+                            screen: NSScreen) -> LayoutApplicationOutcome? {
         let fit = swapFit(a, b, onWorkspace: workspace, screen: screen)
-        if case .refused = fit { return false }
+        if case .refused = fit { return nil }
         return performSwap(a, b, fit: fit, onWorkspace: workspace, screen: screen)
     }
 
     private func performSwap(_ a: HyprWindow, _ b: HyprWindow, fit: SwapFit,
-                             onWorkspace workspace: Int, screen: NSScreen) -> Bool {
+                             onWorkspace workspace: Int, screen: NSScreen) -> LayoutApplicationOutcome? {
         let key = TilingKey(workspace: workspace, screen: screen)
         let t = tree(for: key)
 
@@ -3558,21 +4025,20 @@ class TilingEngine {
         case let .revalidatable(bypass):
             outcome = withMinimaBypass(bypass, apply)
         case .refused:
-            return false
+            return nil
         }
-        switch outcome {
-        case .accepted:
-            return true
-        case .rejectedRestored, .degraded:
-            guard layoutGeneration == generation else { return false }
-            hyprLog(.debug, .lifecycle, "swap frame application failed — restoring tree")
-            t.restore(snapshot)
-            return false
-        }
+        if case .accepted = outcome { return outcome }
+        guard layoutGeneration == generation else { return outcome }
+        hyprLog(.debug, .lifecycle, "swap frame application failed — restoring tree")
+        t.restore(snapshot)
+        return outcome
     }
 
-    /// Split-direction toggle for `window`'s parent node.
-    func toggleSplit(_ window: HyprWindow, onWorkspace workspace: Int, screen: NSScreen) {
+    /// Split-direction toggle for `window`'s parent node. Returns the
+    /// layout's outcome, so the key can say which window refused it.
+    @discardableResult
+    func toggleSplit(_ window: HyprWindow, onWorkspace workspace: Int,
+                     screen: NSScreen) -> LayoutApplicationOutcome {
         let key = TilingKey(workspace: workspace, screen: screen)
         let t = tree(for: key)
         let rect = layoutRect(for: key, screen: screen)
@@ -3580,8 +4046,9 @@ class TilingEngine {
         let generation = beginLayoutGeneration()
         t.toggleSplit(for: window, in: rect, gap: gapSize, padding: outerPadding)
         let outcome = retile(key: key, screen: screen, generation: generation)
-        if case .accepted = outcome { return }
+        if case .accepted = outcome { return outcome }
         if layoutGeneration == generation { t.restore(snapshot) }
+        return outcome
     }
 
     /// Resize the focused window by moving the nearest matching-axis split
@@ -3589,13 +4056,16 @@ class TilingEngine {
     /// ancestor whose split direction matches the resize axis, then shifts
     /// its `splitRatio` by `resizeStep` toward the arrow. Flags the ancestor
     /// `userSetRatio = true` so the adjustment survives retiles.
+    ///
+    /// Returns the layout's outcome, or nil when no split moved.
+    @discardableResult
     func resizeInDirection(_ window: HyprWindow, direction: Direction,
-                           onWorkspace workspace: Int, screen: NSScreen) {
+                           onWorkspace workspace: Int, screen: NSScreen) -> LayoutApplicationOutcome? {
         let key = TilingKey(workspace: workspace, screen: screen)
         let t = tree(for: key)
         let rect = layoutRect(for: key, screen: screen)
 
-        guard let leaf = t.root.find(window) else { return }
+        guard let leaf = t.root.find(window) else { return nil }
         let snapshot = t.snapshot()
         let generation = beginLayoutGeneration()
 
@@ -3628,11 +4098,11 @@ class TilingEngine {
             break
         }
 
-        if didResize {
-            let outcome = retile(key: key, screen: screen, generation: generation)
-            if case .accepted = outcome { return }
-            if layoutGeneration == generation { t.restore(snapshot) }
-        }
+        guard didResize else { return nil }
+        let outcome = retile(key: key, screen: screen, generation: generation)
+        if case .accepted = outcome { return outcome }
+        if layoutGeneration == generation { t.restore(snapshot) }
+        return outcome
     }
 
     /// What an explicit user request should expect from `(workspace, screen)`.
@@ -3761,6 +4231,22 @@ class TilingEngine {
     /// read again.
     var heldWindowIDsSource: () -> Set<CGWindowID> = { [] }
 
+    /// Whether a member is in native full screen (green button, Ctrl-Cmd-F,
+    /// Split View), nil when its app could not say in time. Wired by
+    /// `WindowManager` to `AXFullScreen`.
+    var isInNativeFullScreen: (HyprWindow) -> Bool? = { _ in false }
+
+    /// The window HyprMac last focused, as the tile a new window splits.
+    /// Wired by `WindowManager` to the focus record. nil splits by the
+    /// right-to-left walk alone (see `splitTarget(in:)`).
+    var splitTargetSource: () -> CGWindowID? = { nil }
+
+    /// Where a newcomer HyprMac sent to the cursor's monitor stood when it
+    /// opened, so a refused pass rolls it back to that screen instead of
+    /// leaving it where the candidate put it. Wired by `WindowManager` to
+    /// the discovery pass under way. nil for every other window.
+    var newcomerOriginSource: (CGWindowID) -> CGRect? = { _ in nil }
+
     /// The held members of the pass under way: named by the source and
     /// absent from the list the pass was given. One the list carries is
     /// back, and not held. They keep their leaves, so the other members
@@ -3785,6 +4271,10 @@ class TilingEngine {
     /// The maximized window while `applyTrackedLayout` runs the tree's pass.
     private var passMaximizedID: CGWindowID?
     private var heldWindowIDs: Set<CGWindowID> { passHeldIDs ?? [] }
+    /// The members of the verified layout under way that are in native
+    /// full screen. Not a hold: the walk reads them, and no poll releases
+    /// them into a retile.
+    private var passFullScreenIDs: Set<CGWindowID> = []
 
     private func passHold(for windows: [HyprWindow]) -> Set<CGWindowID> {
         heldWindowIDsSource().subtracting(windows.map(\.windowID))
@@ -3809,6 +4299,12 @@ class TilingEngine {
         return released
     }
 
+    /// The held members of `workspace`'s trees: kept in their leaves, no
+    /// frame written yet. A switch retries their apps until one answers.
+    func heldMembers(onWorkspace workspace: Int) -> Set<CGWindowID> {
+        heldByKey.filter { $0.key.workspace == workspace }.values.reduce(into: []) { $0.formUnion($1) }
+    }
+
     private func forgetHeld(_ windowID: CGWindowID) {
         for (key, held) in heldByKey where held.contains(windowID) {
             let rest = held.subtracting([windowID])
@@ -3818,11 +4314,13 @@ class TilingEngine {
 
     /// The targets of a pass without its held members: their leaves stay
     /// reserved, their frames are not written.
-    /// Windows a pass neither reads nor writes: the held ones, and the
-    /// maximized one, which `applyTrackedLayout` writes on its own.
+    /// Windows a pass neither reads nor writes: the held ones, the ones in
+    /// native full screen, and the maximized one, which `applyTrackedLayout`
+    /// writes on its own.
     private var unwrittenWindowIDs: Set<CGWindowID> {
-        guard let passMaximizedID else { return heldWindowIDs }
-        return heldWindowIDs.union([passMaximizedID])
+        let unwritten = heldWindowIDs.union(passFullScreenIDs)
+        guard let passMaximizedID else { return unwritten }
+        return unwritten.union([passMaximizedID])
     }
 
     private func writable(_ layouts: [(HyprWindow, CGRect)]) -> [(HyprWindow, CGRect)] {
@@ -3844,6 +4342,12 @@ class TilingEngine {
         let directionIsAutomatic: Bool
         let ratio: CGFloat
         let userSet: Bool
+
+        func naming(_ new: CGWindowID, insteadOf old: CGWindowID) -> SlotMemory {
+            SlotMemory(key: key, besideIDs: besideIDs.subtracting([old]).union([new]), wasLeft: wasLeft,
+                       direction: direction, directionIsAutomatic: directionIsAutomatic,
+                       ratio: ratio, userSet: userSet)
+        }
     }
 
     private var slotMemory: [CGWindowID: SlotMemory] = [:]
@@ -3859,6 +4363,16 @@ class TilingEngine {
                                                  direction: parent.splitOverride,
                                                  directionIsAutomatic: parent.splitOverrideIsAutomatic,
                                                  ratio: parent.splitRatio, userSet: parent.userSetRatio)
+    }
+
+    /// Drop only the remembered slot of `windowID`, so its next insert is a
+    /// smart insert like a new window's. For a window that came back after
+    /// a verified close; its minimums and admission stay.
+    func forgetRememberedSlot(_ windowID: CGWindowID) {
+        // back after a verified close: a reused id starts clean
+        FrameSuspects.shared.forget(windowID: windowID)
+        guard slotMemory.removeValue(forKey: windowID) != nil else { return }
+        hyprLog(.debug, .tiling, "slot forgotten: \(windowID) reopened after a close")
     }
 
     /// Put `window` back beside the subtree it left, when those windows
@@ -4140,8 +4654,13 @@ class TilingEngine {
         candidate.root.resetSplitRatios()
         primeMinimumSizes(windows)
         let rect = layoutRect(for: key, screen: screen)
+        // the same focused tile and the same hand-over as the pass, so the
+        // answer describes what the pass will do
+        var target = splitTarget(in: candidate)
         for window in windows where !candidate.contains(window) {
-            guard smartInsertFitting(window, into: candidate, maxDepth: maxDepth(for: screen), rect: rect, on: screen) else { return false }
+            guard smartInsertFitting(window, into: candidate, maxDepth: maxDepth(for: screen), rect: rect, on: screen,
+                                     splitting: target) else { return false }
+            if target != nil { target = window.windowID }
         }
         return true
     }
@@ -4168,13 +4687,25 @@ class TilingEngine {
     /// the tenants already in the tree. Structure is untouched — the same
     /// depth, the same slot geometry, no eviction, and the same
     /// publication gate decide it.
+    /// `honoringFixedSize`: a window whose kept length (its own record, or
+    /// its app's hint at the length it stands at) no slot can hold is
+    /// refused before any write, instead of resized and rolled back once
+    /// more. The caller lets a repeated ask through without it.
     func forceInsertWindow(_ window: HyprWindow, toWorkspace workspace: Int, on screen: NSScreen,
-                           bypassingLearnedMinima: Bool = false) -> ForceInsertResult {
+                           bypassingLearnedMinima: Bool = false,
+                           honoringFixedSize: Bool = false) -> ForceInsertResult {
         let key = TilingKey(workspace: workspace, screen: screen)
         guard !bypassingLearnedMinima else {
             return withRevalidationBypass(incoming: [window.windowID], key: key) {
                 forceInsertWindow(window, toWorkspace: workspace, on: screen)
             }
+        }
+        if honoringFixedSize, trees[key]?.contains(window) != true, let fixed = minSizes.fixedSize(for: window),
+           fixedLengthRefuses(fixed, window, tree: trees[key] ?? BSPTree(), maxDepth: maxDepth(for: screen),
+                              rect: layoutRect(for: key, screen: screen), on: screen, splitting: nil) {
+            hyprLog(.notice, .tiling, "force insert refused before writing: \(window.windowID) keeps its"
+                    + " \(fixed.axis.rawValue) at \(String(format: "%g", Double(fixed.length)))")
+            return .failed(.keepsFixedSize(fixed))
         }
         minSizes.forgetFixedSize(window)
         primeMinimumSizes([window])
@@ -4263,6 +4794,16 @@ extension TilingEngine.LayoutApplicationOutcome {
         case let .accepted(_, progress): return progress
         case let .rejectedRestored(_, _, progress): return progress
         case let .degraded(_, _, _, _, progress): return progress
+        }
+    }
+
+    /// The frames read back last: the candidate's when accepted, the
+    /// rollback's when it ran.
+    var actualFrames: [CGWindowID: CGRect] {
+        switch self {
+        case let .accepted(frames, _): return frames
+        case let .rejectedRestored(_, frames, _): return frames
+        case let .degraded(_, _, _, frames, _): return frames
         }
     }
 }

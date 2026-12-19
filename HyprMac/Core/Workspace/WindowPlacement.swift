@@ -60,9 +60,10 @@ final class WindowPlacement {
             stateCache.knownWindowIDs.insert(w.windowID)
             stateCache.windowOwners[w.windowID] = w.ownerPID
 
-            // auto-float excluded apps and explicitly fixed-size windows
+            // auto-float excluded apps, float rules and explicitly
+            // fixed-size windows
             if let reason = floatingController.autoFloatReason(
-                w, excludedBundleIDs: Set(config.excludedBundleIDs)
+                w, excludedBundleIDs: Set(config.excludedBundleIDs), floatingRules: config.floatingRules
             ), !stateCache.floatingWindowIDs.contains(w.windowID) {
                 stateCache.setFloating(true, window: w)
                 hyprLog(.debug, .lifecycle, "auto-float \(reason.rawValue): '\(w.title ?? "?")'")
@@ -88,9 +89,11 @@ final class WindowPlacement {
     ///
     /// Workspaces fill in numeric order, with each workspace's capacity
     /// derived from its statically anchored monitor. Anything that does not
-    /// fit even in the tenth workspace is auto-floated. Called from every
-    /// `start()` (including resume from pause), Retile All and a Max Splits
-    /// change, through `snapshotAndTile`.
+    /// fit even in the tenth workspace is auto-floated. Called from the
+    /// first `start()` in a process, Retile All and a Max Splits change,
+    /// through `snapshotAndTile`. A resume from Pause never runs it
+    /// (`prepareResume`): with a full-screen Space in front, the walk misses
+    /// every desktop window, and this moved them onto the visible workspace.
     func distributeWindowsAcrossWorkspaces(_ allWindows: [HyprWindow]) {
         hyprLog(.notice, .lifecycle, "distributeWindowsAcrossWorkspaces ENTER — full redistribute about to run (this rewrites workspace assignments)")
         // the homes' order, so a stacked desk fills the primary first here too
@@ -105,9 +108,11 @@ final class WindowPlacement {
         // full redistribution: un-float everything except excluded apps and
         // non-standard windows (dialogs, sheets, floating panels).
         let excluded = Set(config.excludedBundleIDs)
+        let rules = config.floatingRules
         let keepFloating = Set(allWindows.filter {
             RetileAllPlanner.shouldRemainFloating(
-                isAutoFloat: floatingController.shouldAutoFloat($0, excludedBundleIDs: excluded),
+                isAutoFloat: floatingController.shouldAutoFloat($0, excludedBundleIDs: excluded,
+                                                                floatingRules: rules),
                 isOnDisabledMonitor: displayManager.screen(for: $0).map(workspaceManager.isMonitorUserDisabled) == true
             )
         }.map { $0.windowID })
@@ -218,6 +223,21 @@ final class WindowPlacement {
         }
     }
 
+    /// The resume half of placement. `stop()` put every listed window of a
+    /// hidden workspace back on screen, a floater at the frame it had saved.
+    /// Each goes back to the park corner on the workspace it had, and a
+    /// floater keeps the frame it has now for its next reveal. Nothing is
+    /// assigned, floated or unfloated: the poll that follows admits windows
+    /// opened while paused and drops closed ones.
+    func prepareResume(_ allWindows: [HyprWindow]) {
+        for w in allWindows where stateCache.floatingWindowIDs.contains(w.windowID) {
+            guard let ws = workspaceManager.workspaceFor(w.windowID),
+                  !workspaceManager.isWorkspaceVisible(ws) else { continue }
+            workspaceManager.saveFloatingFrame(w)
+        }
+        reparkHiddenWorkspaceWindows(allWindows)
+    }
+
     /// Re-park every window assigned to a hidden workspace at the current
     /// global hide position. After a monitor connect/disconnect the
     /// rightmost screen — and with it the park corner — can move; windows
@@ -274,7 +294,8 @@ final class WindowPlacement {
     /// windows. Runs after applyChanges so a just-reassigned returned
     /// window (recycled-id reopen) is already on its visible workspace and
     /// exempt. Re-parking is idempotent, so a stale AX read of a window
-    /// that is really parked just re-asserts the park.
+    /// that is really parked just re-asserts the park. The inverse, a
+    /// floater a switch could not reveal, is repaired here too.
     func repairParkedWindows(_ allWindows: [HyprWindow]) {
         for w in allWindows {
             guard let ws = workspaceManager.workspaceFor(w.windowID),
@@ -284,12 +305,24 @@ final class WindowPlacement {
             let substantiallyVisible = displayManager.screens.contains { screen in
                 frame.isSubstantiallyVisible(on: displayManager.cgRect(for: screen))
             }
-            guard substantiallyVisible,
+            // a full-screen window reads visible on its own Space; the park
+            // skips it, so the repair does too rather than log every poll.
+            // one whose app could not say is tried again
+            guard substantiallyVisible, workspaceManager.isInNativeFullScreen(w) != true,
                   let screen = workspaceManager.homeScreenForWorkspace(ws) ?? displayManager.screens.first
             else { continue }
             hyprLog(.notice, .lifecycle, "park repair: '\(w.title ?? "?")' (\(w.windowID)) on hidden ws\(ws) reads visible — re-parking")
+            // a floater hidden in native full screen kept no frame. one that
+            // left full screen since would stay in the corner on the reveal.
+            // a frame already saved is where the user put it, and stays
+            if stateCache.floatingWindowIDs.contains(w.windowID),
+               workspaceManager.savedFloatingFrame(for: w.windowID) == nil {
+                workspaceManager.setSavedFloatingFrame(frame, for: w.windowID)
+                hyprLog(.notice, .lifecycle, "park repair: \(w.windowID) had no saved frame — saved \(frame) for the reveal")
+            }
             workspaceManager.hideInCorner(w, on: screen)
         }
+        workspaceOrchestrator.repairUnrevealedFloaters(allWindows)
     }
 
     private func startupPlacement(windowIDs: [CGWindowID], windows: [HyprWindow], screens: [NSScreen]) -> RetileAllPlan {

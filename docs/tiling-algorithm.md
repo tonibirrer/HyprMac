@@ -43,6 +43,27 @@ it belongs to another key, by the membership pass's smart insert, or by
 `removeWindowMembershipOnly`, which ordinary moves use, keeps it. A pin the user
 set with `togglesplit` comes back as the user's pin.
 
+A window that comes back after a verified close does not use its slot. Its app
+no longer listed it when it went, so discovery never reserved it, and some apps
+(Teams) reuse the id when the window reopens. A window on a Space its display
+does not show is not a close, though its app does not list it either: the
+window server still has it on that Space (see `docs/architecture.md`). Discovery reports it in
+`WindowChanges.reopenedAfterClose`. `ActionDispatcher.applyChanges` drops the
+memory with `TilingEngine.forgetRememberedSlot` before the retile, and the
+window is placed like a new window: the focused tile first, then the walk. A
+window back from a minimize, a Cmd-H, another Space or an app that did not
+answer still goes back to its slot. A background tab shown again in its
+group's frame is a tab switch instead (see **Native tabs**).
+
+When such a return is on screen while its recorded workspace is hidden,
+discovery drifts it to the workspace visible on the screen it opened on
+(`WindowChanges.reopenedOntoHiddenWorkspace`). Drift skips floaters
+otherwise, but not this one. A floater keeps the frame its app gave it, with
+no tile, and `applyChanges` drops any floating frame its ghost saved before
+the close. Left on the hidden workspace, the window reads visible there, and
+the park repair (`WindowPlacement.repairParkedWindows`, after the pass) parks
+it in the corner. That hid never-tile apps like Spotify on reopen.
+
 A tiling pass resets ratios only when the membership changes. A split toggle,
 a keyboard resize and every scratchpad pass also reset ratios the user did not
 set. A pass over the same
@@ -78,12 +99,14 @@ ratios would put the layout math into states it is not designed for.
 
 ## Dwindle layout
 
-Each split picks the longer axis of the parent rect. By default the
-new window goes on the right (horizontal split) or bottom (vertical
-split); the one exception is a slot restoring a remembered boundary,
+A new window splits the focused tile when the pair fits there. Otherwise
+it splits the deepest-right tile that fits (see **Smart insert**). Each
+split picks the longer axis of the parent rect. The new window goes on
+the right (horizontal split) or bottom (vertical split) of the tile it
+splits. The one exception is a slot restoring a remembered boundary,
 where the new window takes the side the old one vacated (see
-**Ratio memory**). The pattern produces the characteristic dwindle
-spiral on wide monitors:
+**Ratio memory**). Windows opened one after another, each taking focus,
+produce the characteristic dwindle spiral on wide monitors:
 
 ```
    +---------+
@@ -101,11 +124,42 @@ spiral on wide monitors:
 focused leaf's parent via `splitOverride`. The override survives
 until the next sibling restructure (insert / remove on that node).
 
+### A refused layout key
+
+`togglesplit`, the keyboard resize and the keyboard swap run the same
+verified pass as any other layout, and only an accepted pass publishes. When the pass is refused,
+the tree goes back to its snapshot and the windows to their frames (issue
+#102 asked to keep the misfit layout instead; the rollback stays). So the
+key does not look dead, `ActionDispatcher` gives the red shake once per
+press, after the pass and all of its recoveries are done
+(`ActionDispatcher.refusalTarget`):
+
+- One window refused (`geometryMismatch`, `outsideUsableFrame`, or a
+  setter it turned down, like Dia's -25205): the shake goes on that
+  window, where the rollback left it. It need not be the focused one.
+- An overlap or an eaten gap names a pair that matched their own tiles one
+  by one, so neither is the misfit: the shake goes on the focused window.
+- A timeout (`cannotComplete`, a spent deadline, readback samples run
+  out), a gone or unreadable window, or a superseded pass refused
+  nothing: no shake. The press may work the next time.
+
+A refusal the adjusted pass fixes is accepted, not refused: a resize that
+asks a window to shrink below what it takes stops at that width, with no
+shake. Background passes (discovery retiles, admissions, the recovery's
+retries, drift re-applies) never shake.
+
+The keyboard swap follows the same rule after its readback, with its own
+text ("Not enough room to swap here") and a beep. A swap the fit check
+refuses before anything moves still shakes the focused window: the known
+minima rule out the swap as a whole and name no window. A move to a
+workspace has its own red shake and is unchanged.
+
 ## Ratio memory
 
-A native tab switch or a Cmd-H looks like a close followed by an open
-a poll or two later. Without help, the window comes back at 50/50 and
-the user's manual resize is gone.
+A Cmd-H looks like a close followed by an open a poll or two later.
+Without help, the window comes back at 50/50 and the user's manual
+resize is gone. A native tab switch takes no window out of its tree (see
+**Native tabs**); this memory covers a switch discovery could not pair.
 
 When a leaf leaves a split, `BSPNode.remove` promotes the sibling and,
 if the vanishing split was user-set and the sibling is a leaf, records
@@ -134,22 +188,128 @@ The memory has no expiry, so a Cmd-H and an unhide seconds later both
 work. Whichever window next inserts into that slot takes the boundary (a drag
 drop clears the memory instead), which is the intended trade: the slot is remembered, not the window.
 
+## Native tabs
+
+Every native window tab (Terminal, Finder, any app with "Prefer tabs") is
+its own window, and only the selected one is on screen. A background tab is
+ordered out and missing from its app's AX window list, so it reads as
+closed. macOS gives the selected tab the group's frame. A tab switch is
+therefore one window leaving and another of the same app standing in its
+frame. Treated as a close and an open, it retiled, put the shown tab in
+another slot, and with focus follows mouse on sent focus to whatever tile
+ended up under the pointer (#85).
+
+A tab group is one tile. `WindowDiscoveryService.computeChanges` pairs the
+two sides (`TabSwitchPairing`):
+
+- A **leaver** is a known window missing from the walk, not held as
+  unreadable, whose app runs and does not call it minimized or hidden with
+  the app.
+- An **arrival** is a window the walk read that discovery does not know:
+  new, or a ghost back from hidden.
+- They pair when they belong to one app and the arrival stands where the
+  leaver was last read (`tiledPositions`, or the last walk that read it):
+  origin within 4 points, width within 8, height within 32, since the tab
+  bar comes and goes when the tab count crosses one. A leaver or an arrival
+  with two candidates pairs with none and takes the ordinary path.
+
+A pair is reported in `WindowChanges.tabSwitches`, in neither `goneIDs` nor
+`newWindows` nor `returned`. The hidden tab becomes a ghost that holds no
+slot, and the shown one takes its floating state.
+`ActionDispatcher.applyTabSwitches` gives the shown tab the hidden one's
+workspace and calls `TilingEngine.handOverLeaf`: the leaf gets the shown
+window, with no removal, no insert and no retile. A maximize, the verified
+admission and the slot memories that name the hidden tab move with the
+leaf, as do a floater's maximize and saved frame and the scratchpad's
+member record. The focus record and the border follow when the hidden tab
+had them, and `refocusUnderCursor` does not run. A retile follows only when
+the shown tab's frame is off the one the hidden tab had. Learned minimum
+sizes stay per window. Switching back pairs the other way round.
+
+Under key repeat the two sides often land in different polls. A leaver
+with no arrival is held like an unreadable window (kept known and in its
+tree, nothing written to it) for one of three reasons
+(`TabHoldReason`), and `heldWindowIDs` carries it to the engine:
+
+| Reason | Evidence | Lasts |
+|---|---|---|
+| `standIn` | The window server shows a window of the app in the leaver's frame that discovery does not know and the walk did not read: the app is busy. | 5 s per stand-in. Another window in the frame starts it again, so a held key on a busy app keeps the tile. |
+| `unsized` | The walk read a new window of the app at 0×0: a new tab not sized yet. It is kept out of `newWindows` meanwhile. | 1 s |
+| `orderedOut` | Nothing stands in the frame, the app does not list the leaver, and the window server still has it off screen beside another off-screen window of the app (`WindowStacking.isOrderedOut`). | 0.5 s |
+
+Selecting a background tab sends only a main-window change. That event
+polls when the app's focused window is one discovery holds as hidden, so
+the tile takes the shown tab within a poll instead of at the next
+reconcile. The window a hold waits on gets the quick re-polls, and
+`secondsUntilAHoldEnds` asks for the poll that ends it. A hold that runs
+out is a close.
+
+What stays ordinary: a window its app destroyed with nothing in its frame
+closes in the same poll (the last tab, or any plain close), and so does a
+window its app keeps after a close when the app has nothing else off
+screen. A close of a kept window beside another off-screen window of its
+app (a minimized one counts) frees its space half a second late. Merge All
+Windows is several leavers and one arrival, so nothing pairs. Dragging a
+tab out leaves nothing missing. The admit-only pass during a workspace
+switch leaves a new window in a missing known window's frame to the full
+poll.
+
+Known gap: while a tab is held, the caches still name it. A keyboard focus
+move onto that tile focuses the background tab, and the app selects it
+again. Hover cannot: the shown tab is the window under the pointer, and
+it is not managed until it reads.
+
 ## Smart insert
 
-Plain dwindle always splits the deepest-right leaf. On constrained
-monitors — typically tall vertical displays — the deepest-right
-slot can fall below `TilingConfig.minSlotDimension` (500 px),
-producing unusable windows.
+A membership pass places each newcomer in this order:
 
-`LayoutEngine.smartInsertFitting` walks every leaf right-to-left
-(`allLeavesRightToLeft`), twice. The first pass skips any leaf where the
-resulting children would fall below `minSlotDimension` on either axis. The
-second pass drops that preference. In both, the two windows' known minimums
-must fit the split (`pairFit`), and a leaf with no axis pin or saved boundary
-may use the other axis when the longer one does not fit. The first leaf that
-fits accepts the insert. On a vertical 1440 px-wide display, this typically
-backtracks past the deepest-right leaves and produces a 2×2 grid layout
-instead of a degenerate dwindle spiral.
+1. **Remembered slot.** A window that left for a poll or two goes back
+   where it was (see **Ratio memory**). A window back after a verified close
+   has no remembered slot and is placed like a new window.
+2. **The focused tile.** The window HyprMac last focused
+   (`TilingEngine.splitTargetSource`, wired to the focus border's window
+   or else `FocusStateController.lastFocusedID`), when the pair fits there.
+3. **The walk.** The other leaves, deepest-right first.
+
+`LayoutEngine.smartInsertFitting` walks the leaves right to left
+(`allLeavesRightToLeft`), twice. The focused tile goes to the front of the
+list, so the order is the focused tile then the rest in the first pass, and
+the same again in the second. The first pass skips any leaf where the
+resulting children would fall below `TilingConfig.minSlotDimension` (500 px)
+on either axis. The second pass drops that preference. In both, the leaf
+must be above the depth limit, the two windows' known minimums must fit the
+split (`pairFit`), and a leaf with no axis pin or saved boundary may use the
+other axis when the longer one does not fit. The first leaf that fits accepts
+the insert. So a focused tile too small for the first pass loses to a roomier
+tile, and wins the second pass only when no tile passed the first. On a
+vertical 1440 px-wide display, the walk typically backtracks past the
+deepest-right leaves and produces a 2×2 grid layout instead of a degenerate
+dwindle spiral.
+
+The focused tile counts only when the pass's tree already holds it once the
+leavers are gone. A pass that fills an empty tree (startup, Retile All, a
+layout restore) and a pass for another workspace or screen than the focused
+window's insert by the walk alone. Within one pass, each newcomer smart insert
+places becomes the focused tile for the next, as if it had opened and taken
+focus. Several windows arriving together spiral out from the focused tile.
+The fit checks that predict a pass (`canFitWindows`, the admission retry's
+check, and the kept-length probe) use the same focused tile and hand-over.
+
+Other inserts use the walk alone: a float-to-tile toggle and a move to
+another workspace (the window being inserted is the focused one), the
+scratchpad's tree, a rebuild, and a display change.
+
+Two `.debug` tiling lines say which happened: `split focused tile: wid=<new>
+beside <focused>` and `focused tile <focused> passed over: wid=<new> split
+<tile>`. The `.debug` lifecycle line `smart insert fit at depth <n>` gives
+the depth and slot size of every insert, probes included.
+
+A newcomer macOS gives the keyboard takes HyprMac's focus record once it is
+tiled (`ActionDispatcher.adoptFocusedNewcomer`, reason `new-window`). Without
+that, a second window opened from the keyboard split the old tile again,
+because the record only followed a hover or a click. It does not apply while
+the scratchpad is up, while a menu is tracking, when a pin takes the user to
+another workspace, or to a newcomer the pass refused.
 
 If no leaf fits — every leaf is at the depth limit, or known minimums rule
 out each pair — the pass logs `no fitting tile slot: wid=<id> ws<N> — staying
@@ -248,7 +408,10 @@ the slot's geometry, `forceInsertWindow` rolls back and tries the next leaf, up
 to three in all, and logs `force insert slot refused: <id> beside <tenant>`. A
 refusal of 20 pt or less reads as rounding and teaches no minimum, so the fit
 check alone would choose the same slot on every toggle. A window that arrives
-on its own does not get this yet: after its admission retry it still floats.
+on its own gets a narrower version in its admission retry: another pass when a
+refusal taught a new minimum and the fit check then finds a slot (see
+[Admission recovery](#admission-recovery)). A refusal that taught nothing
+still ends in the float.
 
 ## Max depth
 
@@ -335,8 +498,17 @@ window's own padding and passes.
 Each attempt has a 0.36-second monotonic deadline and a 12-sample limit.
 Time inside AX calls counts toward that deadline. Individual AX calls use
 a 0.1-second messaging timeout; synchronous calls cannot be interrupted by
-the Swift deadline. Stable off-target frames wait at least 0.24 seconds
-before becoming a geometry rejection. Failed reads and superseded work
+the Swift deadline. A window stable off its target waits at least 0.24
+seconds before it is judged, counted from when its own last setter
+returned. Slow writes to the windows before it do not spend that wait, so
+a stale size read right after its write (Dia reports its old size for a
+while) is never judged a refusal or learned as a minimum. The one thing
+that may run past the deadline is that wait: when every window is stable
+and only an off-target window's settle is still running, the readback
+goes on until the last window's settle and two samples past it, within the
+pass's cap. Without that room, writes that ran long left a real refusal no
+time to be judged. A slow read or a window still moving gets no extra
+time. Failed reads and superseded work
 never become accepted geometry.
 
 A call that AX gives up on after using nearly all of its messaging timeout
@@ -344,7 +516,10 @@ returns `cannotComplete`. That covers a setter, a frame read, or the
 enhanced-UI read that opens a window's writes. Such a call is a timeout,
 not a refusal, and gets one more try with a 0.25-second call timeout and a
 0.75-second deadline (`withTimeoutRecoveryBudget`). A verified layout takes
-that try after its rollback verifies. A tiled drag takes it straight away,
+that try after its rollback verifies. Its rollback runs on the same
+0.25-second call timeout from the start, so it can wait out the write that
+timed out (see **Restoration correspondence is not tiled validity**). A
+tiled drag takes the try straight away,
 on the settle read, the release screen's read, each candidate and each
 rollback. A `cannotComplete` that comes back at once is AX refusing, and
 gets no second try.
@@ -377,10 +552,90 @@ off the destination screen moves first to a staging origin where that size
 stands on the screen, is sized there, then moves to its target and is sized
 again (`stagingOrigins`).
 
-An app can report the size it was last asked for and refuse an equal write
-with `attributeUnsupported` (-25205) without resizing. `HyprWindow.writeSize`
-answers that refusal by writing one point narrower and then the target
-(`resendRefusedSize`).
+A window that stays on its screen is staged too when its target size, put
+at its current origin, would hang past the usable frame's right or bottom
+edge (`CrossScreenWriteOrder.decideInPlace`, `inPlaceStagingOrigins`).
+AppKit clamps a size written there at that edge: a 900-wide write at
+x=1300 on the hub's 1920 screen landed 620 wide, and a tall one stopped at
+the Dock. The plain order's last size then has to cross the whole gap, and
+an app that changes its own frame on that write is not corrected. Telegram
+takes 32 pt off its height when a size carries it across its layout switch,
+so every togglesplit back to a stack was refused (issue #99). Staged, the
+window moves first to its target origin pulled in until its old size
+stands inside the rect, then takes size, position and size again
+(`position0`, `size`, `position`, `size2` in the trace). The crossing write
+is then the first size, and the last one puts the height back. This is not
+position-first: there is no settle wait, and its readback still teaches the
+size memory, since the window never left its screen. The AX timeout
+recovery's retry stages the same way, from where the rollback put the
+windows. The adjusted pass, the topology recovery and the tiled drag size in
+place as before. The staging is logged at `.debug`, in the file log only.
+
+A setter can answer `attributeUnsupported` (-25205) whatever the app did with
+it. Dia gives that answer to size writes it carried out (seen live 2026-11-18:
+the window server had the new size when the answer came back) and to a close
+press that closed the window. A note from 2026-10-30 also has it not applying
+an equal write. So the code is not evidence either way.
+
+`HyprWindow.writeSize` first answers it by writing one point narrower and then
+the target (`resendRefusedSize`). Either way the window becomes a suspect.
+
+Suspects live in `FrameSuspects`, keyed by owner pid and window id. The key is
+not the `HyprWindow` wrapper, because a fresh window walk builds new wrappers
+and an admission retry or a rollback must still find the mark. A mark is
+recorded as soon as the setter's answer returns, before any deadline check,
+and it lasts as long as the window does. Nothing expires and no pass clears
+it. It is retired only when discovery forgets the window
+(`forgetMinimumSize`) or the window comes back after a verified close
+(`forgetRememberedSlot`), so a reused id starts clean. Hiding, minimizing and
+leaving a tree keep it. The cost of a lasting mark is a 0.2 ms server lookup
+in place of two AX calls.
+
+Each window has one frame reader per operation (`FrameSizingAttempt.FrameSource`),
+used for every read of it: the capture, the in-place confirmation, the
+position settle, the readback and the rollback's readback. A suspect reads the
+window server (`FrameSizingIO.serverFrame`, a lookup by window id of the whole
+window bounds, in the same global coordinates as AX) and is never asked
+through AX, so a failing or slow AX read cannot veto or starve the verdict.
+Every other window reads AX. The one change of reader inside an operation is a
+setter answering -25205 during it, which moves that window to the server for
+the rest of it. So a rollback restores a suspect to what was on screen, and a
+layout still skips its writes when every window confirms on target through
+its own reader.
+
+- Only the attribute whose last setter still answered -25205 is held against
+  its target (`refusedSizes`, `refusedPositions`). Off target on the server
+  after `serverMismatchSettle` (360 ms from the window's last setter), the
+  attempt fails with `writeFailed(-25205)`, never as a geometry mismatch, so
+  no minimum is learned from it and no adjusted layout runs. The admission
+  recovery then floats the waiting newcomers after its retry: the refused
+  window itself when it is the newcomer, and the newcomers beside it when it
+  is an incumbent.
+- Everything else is judged like any other window, on the server's frame. A
+  size short of its target after a size setter that got a success code is
+  still a geometry mismatch, and still teaches the minimum. That holds when
+  only the position was refused, and when the last size setter succeeded.
+- A marked window can pass alone and still be on its way: 412 wide against a
+  400 target lies over its neighbour until the server catches up. An overlap,
+  gap or containment rejection that names a marked window waits for that
+  window's settle and judges the whole layout again. A valid layout returns
+  at once.
+- The pass budget ends first: `deadlineExceeded`, a timeout the admission
+  recovery retries.
+- The window server has no description twice running (the window closed):
+  `windowUnavailable`, not a refusal. A setter that returns
+  `invalidUIElement` is the same. When that window is an incumbent, the
+  admission recovery retries on the timeout backoff instead of floating the
+  newcomers at once (`AdmissionRecovery.unavailableIncumbent`).
+
+The capture before a pass reads an unmarked window through AX. The window
+server trails the app by tens of ms, so a server capture taken right after
+another pass's write could return the frame from before that write, and a
+rollback would then restore the wrong one. So a window that gets its first
+mark in the middle of a pass is rolled back to the frame AX gave before the
+refusal, which is the frame HyprMac last laid it out at. The next capture
+reads the server. The lookup costs about 0.2 ms (p99 0.25 ms over 3980 calls
+on the hub) and runs once per suspect window per sample.
 
 A position-first window whose target fits the screen it stands on sizes as
 soon as its first position read is on target, because that screen cannot clamp
@@ -392,9 +647,17 @@ that the size goes out anyway and the readback judges.  The cap is per window, a
 the deadline grows by it for every position-first target, so a reveal of
 several parked windows has the time their settles take.  A cut wait ends with the readback's verdict, and a `geometryMismatch` there is a refusal, which can float the window.
 
-The deadline grows by 80 ms for every target past three and by the
+The deadline grows by 100 ms for every target past three and by the
 position settle budget for every position-first target, and the sample
-limit with it.
+limit with it. 100 ms is two stable samples of a window's position and
+size at 25 ms a read; at 80 ms, eight such windows timed out after their
+writes. The capture before the first pass grows the same way, 100 ms
+for every window past three, up to `PassBudget.total`: it reads every
+window's position and size in turn, and eight windows at 25 ms a read ran
+out of the base 0.36 seconds before a single write. A tiled drag's press
+capture, its occluder capture and the release screen's read on a drop
+across monitors use the same per-window deadline
+(`FrameReadbackPoller.captureConfiguration`).
 
 The forward passes of one attempt share one cap (`PassBudget.total`,
 two seconds): the candidate, its adjusted pass, the topology recovery and
@@ -403,14 +666,21 @@ when it starts, and a pass after the candidate with less than a quarter
 second left does not start.  The rollbacks sit outside the cap.
 A rollback is the safety net, and one cut short stops mid-write with some
 windows still on candidate frames, so each keeps its own deadline of 0.75
-seconds plus 80 ms per target past three. The worst case for one attempt
-of eight windows is about 3.5 seconds: the capture, two seconds of passes,
+seconds plus 100 ms per target past three. The worst case for one attempt
+of eight windows is about 4.1 seconds: the capture, two seconds of passes,
 and one last rollback. Admission recovery's narrowing rounds for a key
 share one such cap between them, and stop narrowing once it is spent.
 
-A minimum the memory already knows (`observed` provenance) shapes the
-first pass: the candidate is adjusted for it before any frame is written,
-and its ratios are kept while the membership stays the same.
+A minimum the memory already knows (`observed` or `appHint` provenance)
+shapes the first pass: the candidate is adjusted for it before any frame is
+written, and its ratios are kept while the membership stays the same. The
+hint counts because it is what another window of the app just refused:
+without it the second Dia window was asked for the 413.5 pt its sibling had
+refused, and refused it too. A `seeded` guess does not shape the pass, and an
+explicit request's bypass reads a hint as zero here as everywhere. Every path
+that accepts or keeps those first layouts publishes the ratios they were
+laid out from: the first pass, the AX timeout recovery's retry, and a
+timed-out pass the admission recovery keeps.
 
 A window that rounds its size up by less than the size tolerance passes
 its own match and can still fail the pair or the screen: a terminal a
@@ -426,7 +696,22 @@ user set by hand is left alone as long as another ancestor on the axis
 can make room. When none can, the verified pass lets it give way by the
 minimum, since the alternative is a layout refused and rolled back on
 every retile. Fit checks never ask for that, so a hand-set ratio still
-refuses a swap or an arrival up front. The second
+refuses a swap or an arrival up front.
+
+The adjusted layout must also clear every minimum the memory already
+knows, by the same rule that shapes the first pass. Adjusting only for the
+pass's own refusals can push another window back under a floor an earlier
+pass taught. Fantastical arriving under Orca had its 480 pt floor from the
+slot under Teams, yet the adjusted pass wrote it at 427 pt to make room for
+Orca's 400 pt. When a known floor is crossed, `answerRefusal` adjusts once
+more for those windows and recomputes. If a known floor is still crossed,
+or the pass's own refusals no longer fit, the adjusted write is skipped
+with an `adjusted layout skipped: wid=… floor=… slot=…` notice, and the
+attempt goes on to the topology recovery or the rollback as before. A
+layout that clears every known floor goes out exactly as it did before
+this check.
+
+The second
 pass runs on the apparent conflict; what the memory is allowed to learn
 from it is a narrower question, decided per window under "Min-size
 memory" below. Membership and
@@ -479,10 +764,16 @@ and HyprMac's dim overlay makes that visible.
 A rollback asks every window to go back exactly where it was. It is verified
 per window against the strict one-point size and position bound. It gets
 at least the timeout recovery's 0.75-second deadline, not the candidate's
-0.36, and the attempt's pass cap never cuts it. It is the safety net: a rollback that
+0.36, and the attempt's pass cap never cuts it. Its AX calls use the
+recovery's 0.25-second timeout, not 0.1. A rollback often runs right after a
+setter that timed out, and the app is still carrying that write out. AX
+gave up on it at 100 ms, but the app applies it anyway and answers nothing
+else until it has. On a 100 ms timeout the rollback then timed out on the
+same window, before a single setter, and left the layout half-applied
+(issue #99: Telegram took 100 to 251 ms to narrow). It is the safety net: a rollback that
 fails leaves the candidate's frames under the old tree. It returns as soon
-as its frames read back stable, so the longer deadline costs a healthy
-rollback nothing. The
+as its frames read back stable, so the longer deadline and timeout cost a
+healthy rollback nothing. The
 pairwise checks are not verdicts on it: two originals that overlapped before
 the candidate ran still overlap after it, and calling that a failed rollback
 would be a lie about correspondence. The overlap is reported separately on
@@ -559,7 +850,21 @@ more when the app does not answer in time (step 3).
    the one whose removal makes the rest fit, else the one with the biggest
    floor, and again — tiles the rest in the same pass, and reports the
    dropped ones as `refusedIDs` (`admission retry tiles what fits`); it does
-   the same after an attempt that learned the floors itself.  Before acting the recovery
+   the same after an attempt that learned the floors itself.
+
+   An attempt that learned a new floor and still fits gets another pass.
+   On 2026-11-15 Messages held the left half and Dia the right, and a second
+   Dia window opened with nothing known about Dia's 500x446 floor. The
+   admission split Dia's leaf top and bottom and learned the height. The
+   retry split the same leaf side by side and learned the width. The fit
+   check after it found the slot beside Messages, and the newcomer floated
+   anyway. Now that check's verdict is run: one more ordinary pass into the
+   unchanged incumbent tree, with the floors just learned
+   (`admission retry tries the slot the learned minima fit`). A pass runs
+   only when the attempt before it changed a judged window's minimum, at most
+   `learnedFitPasses` (two) times, and only while the shared pass budget has
+   room. A refusal that taught nothing would only repeat its slot, so it
+   takes the fallback as before. Before acting the recovery
    re-checks the assignment, the workspace's home screen, whether the
    workspace is visible, whether the app is running, whether the window
    still exists and can be read, and whether the user has floated it.
@@ -585,9 +890,10 @@ more when the app does not answer in time (step 3).
    dropped pre-write floats as `noFittingSlot`, its own reason, not the
    verdict of the pass that tiled the rest. A pending window that the
    fallback retile or a newer layout tiled meanwhile is resolved, never
-   floated off its tile. The pre-write check takes the windows in the order
-   the pass inserts them (incumbents first, then left to right), so its
-   verdict does not change with the window server's z-order. The pass restores
+   floated off its tile. The pre-write check and the check after a failed
+   attempt both take the windows in the order the pass inserts them
+   (incumbents first, then left to right), from frames read once, so neither
+   verdict changes with the window server's z-order. The pass restores
    slot memories first and the check does not model them, so a live slot memory
    can change the order.
 
@@ -686,12 +992,53 @@ drifts again long after the re-apply held gets a fresh one. Nothing runs
 while something else owns the geometry: a mouse press, a tiled drag settling,
 a display reconfiguration, or a workspace transition.
 
+### Native full screen
+
+A tiled window in native full screen (the green button, Ctrl-Cmd-F, Split
+View) is never written. It stands at the display's frame, and a size write
+takes it out of full screen (issue #104). It keeps its leaf, so its
+neighbours keep their slots, and its tile is there when it comes back.
+
+- **Drift.** A drifted reading asks `AXFullScreen` before it counts. One in
+  full screen ends its episode and asks for nothing. Only a drifted window is
+  asked, so the AX read is not spent on every tile every poll. Leaving full
+  screen starts from scratch: macOS puts the window back on its tile, and if
+  the tile moved meanwhile, the usual two polls ask for one re-apply.
+- **Passes.** `applyVerifiedLayout` asks `TilingEngine.isInNativeFullScreen`
+  of every member and leaves the ones in full screen out of the attempt
+  (`unwrittenWindowIDs`), like a held member: nothing read, nothing written.
+  It is not a hold. The walk reads the window, so no poll releases it into a
+  retile, and the next pass after it leaves writes it like any member. A
+  member whose app could not answer the read in time (`-25204`) is left out
+  the same way, logged `full screen unknown — leaves kept, no frame written`,
+  and the next pass writes it once the app answers. This covers the pass that
+  ends the tutorial's desk restore, which tiles every member again.
+- **Parking.** A workspace switch parks the windows of the workspace it
+  leaves. `WorkspaceManager.hideInCorner` skips one in full screen: it lives
+  on its own Space, and the park write can take it out of full screen. When
+  the app does not answer the `AXFullScreen` read in time (`-25204`, a busy
+  app), no write goes out on the guess: the park counts as failed, logs
+  `full screen unknown, no write`, and the repair poll tries again. A window
+  with no such attribute answers no and is parked as before. The reveal and
+  the tutorial's desk restore follow the same rule: a reveal keeps the saved
+  frame and asks for a poll, whose reveal repair tries again, and the desk
+  restore waits for the next poll, up to three times, then leaves that
+  window alone like a full-screen one. The
+  park repair skips a full-screen window too, so a full-screen window on a hidden workspace is
+  not re-parked every poll. A floater hidden in full screen keeps no saved
+  frame, and a reveal drops a saved frame instead of writing it while the
+  floater is in full screen. One that leaves full screen while its
+  workspace is hidden comes back on the desktop, and the park repair parks
+  it. With no saved frame, the repair saves the frame it reads first, so
+  the reveal brings it out of the corner. A frame already saved stays.
+
 ### Forced insertion
 
 `forceInsertWindow` is the float→tile entry point. It works on a private
 candidate and returns `.alreadyPresent`, `.inserted` or `.failed(reason)`.
-It never evicts anyone. It looks for a free slot the same way an ordinary
-insert does, and the only thing it adds is that the user asked explicitly,
+It never evicts anyone. It looks for a free slot with the same walk an
+ordinary insert uses, without the focused tile first, since the window being
+inserted is the focused one. The only thing it adds is that the user asked explicitly,
 so a capacity refusal from smart insert is worth one attempt anyway.
 
 Two things can refuse it. `.failed(.noFittingSlot)` means no leaf took the
@@ -721,10 +1068,49 @@ Retile All first fill each monitor's visible workspace in stable screen,
 focus, and frame order. Only the excess probes later workspace numbers across
 monitor homes, wrapping after workspace 10.
 
+The starting workspace is the visible workspace of the monitor the window
+opened on, with one exception: an app's first window opens on the monitor
+under the pointer. A window that opened on another monitor goes to the
+visible workspace of the pointer's monitor when all of these hold
+(`ActionDispatcher.cursorPlacement`):
+
+- it is new, or back after a verified close (`reopenedAfterClose`), and not
+  adopted by the scratchpad or opened on a disabled monitor;
+- it is not floating and is not a Quick Look panel;
+- its app has no workspace pin and no scratchpad pin;
+- its app has no other window on screen: none on a visible workspace or in the
+  scratchpad layer while it is up. Floaters count. Quick Look panels do not.
+  Windows of the same app found in the same poll do not count, so an app that
+  restores three windows at launch brings all three;
+- the poll is not the reconcile tick, and no display change is in progress;
+- the pointer's monitor is enabled and has room by the admission count above.
+
+Otherwise the window stays on the monitor it opened on, as before. Startup,
+Retile All and the display reconcile do not use this rule. Nor does a second
+window of an app that already has one on screen.
+
+A moved window is placed by the normal tile pass on the pointer's monitor, so
+it splits the focused tile there. Discovery leaves it out of drift while it is
+on its way (`WindowDiscoveryService.exemptFromDrift`): the exemption ends once
+the window stands mostly on its workspace's screen, after two seconds, or when
+the window is forgotten. Other windows and other polls are not held.
+
+If the pointer's monitor refuses it, the window goes back. The pass rolls a
+failed layout back to where the window opened (`TilingEngine.newcomerOriginSource`
+adds that screen to the restoration reach). When the result names the window
+as refused or stranded, `ActionDispatcher` cancels its admission retry,
+assigns it to the visible workspace of the monitor it opened on, and runs one
+more retile, which places it there by the normal rules. A timeout is not a
+refusal: its retry keeps the window on the pointer's monitor.
+
 A window rule changes only the starting workspace. A new window of a pinned
 app starts at its pinned workspace instead of the active one and spills the
 same way; if every workspace is full it stays on the active one, as it would
-unpinned. Startup and Retile All place pinned windows in their own batches
+unpinned. A pinned app's reopened window (a verified close whose id the app
+reused) that discovery would drift off its hidden workspace takes the same
+path instead of drifting onto the active one. A floater does too, and
+`placePinnedFloater` carries it from the frame it reopened at.
+Startup and Retile All place pinned windows in their own batches
 ahead of the per-monitor ones, so a pin claims its workspace first. See
 "Window rules" in `docs/keybinds-and-actions.md`. This count limit does not guarantee
 that every application's dimensions will fit.
@@ -771,10 +1157,16 @@ Fit checks read all three the same way; the state dump and the logs print
 the source. A bypass keys on `observed`, and an explicit user request — a
 float→tile, a move, the fit diagnostic — sets an `appHint` aside as well,
 because a hint is somebody else's evidence and the window it is refusing has
-never been asked. Real evidence
-*replaces* a hint of either kind rather than merging with it, so the axis a
-readback did not refuse goes back to unknown instead of inheriting a guess
-under an `observed` label.
+never been asked. Real evidence *replaces* a `seeded` guess rather than
+merging with it, so the axis a readback did not refuse goes back to unknown
+instead of inheriting a guess under an `observed` label. An `appHint` is
+another window's refusal, so its axis the readback did not refuse is kept,
+carried, unless the window just took a size at least
+`lowerMinSizeAcceptedDeltaPx` below it there. Dropping it reopened the
+admission trap: Dia's next window refused the height, forgot the hinted 500 width, and
+was split the other way into a width it refused too. A carried axis counts in
+every fit check, and the window's own refusal on that axis replaces it, but it
+never feeds the app's hint, which only real refusals raise.
 
 **Per-app hints.** Every `observed` bound also raises a per-bundle-id hint,
 the per-axis max of what that app's windows have refused. One exception
@@ -1060,8 +1452,11 @@ its existing feedback behavior.
 
 `TiledDragHandler` owns a press snapshot and a deferred release. It captures
 the actual frames of the source tree and visible floating occluders once.
-A press must hit exactly one tile and no occluder. Floating and scratchpad
-presses do not start tiled insertion.
+A press must hit exactly one tile and no occluder. A press that hits no tile
+and no occluder takes the tile whose edge is within the outer band below,
+the nearest one when two are, and none when two are equally near. macOS
+starts an edge resize a few points outside the window, which is the gap
+between tiles. Floating and scratchpad presses do not start tiled insertion.
 
 The mouse-up event supplies the release point. The mouse lifecycle latches the
 logical Hypr key when it is held at press, pressed during the drag, or still
@@ -1074,8 +1469,10 @@ resize only when all three of these hold:
 - The press landed on the window's resize border. The border is a band just
   inside the captured frame: 8 points at the left, right and bottom edges and
   4 at the top, corners giving two edges. The top band is narrow because the
-  title bar starts right below it. There is no outer band: a press outside
-  the frame is not a tile press at all.
+  title bar starts right below it. An outer band of 5 points, capped at half
+  the gap so a press in the gap belongs to one side, counts the same as the
+  inner band (`TiledDragSnapshot.outsideBand`). With no gap there is no outer
+  band.
 - The edge opposite every grabbed edge stayed within 3 points: maxX for a
   left edge, minY for a bottom edge, and so on.
 - At least one grabbed axis changed size by more than 4 points.
@@ -1113,6 +1510,14 @@ writes. Restoration writes remain available when a candidate fails preflight.
 This hard limit also applies to Hypr swaps and manual resize candidates;
 an existing tree deeper than a newly lowered limit is restored rather than
 applied. Keyboard swapping retains its existing path.
+
+The candidate's layout gets the known-minimum ratio adjustment. If a known
+minimum still overflows its slot by more than 20 points
+(`TilingConfig.frameToleranceXPx`), the drop is refused (`noRoom`) before
+any candidate write, and the captured frames are restored. Two windows with
+a 446 pt minimum height cannot stack in an 835 pt column, for example. This
+covers inserts, Hypr swaps and manual resizes. The cross-monitor drop uses
+the same check (`crowded`).
 
 The engine applies the candidate through the verified sizing transaction
 and replaces the mapped tree only after all resulting frames are accepted.
@@ -1158,8 +1563,8 @@ members' actual frames become its originals for a rollback. The target tile is
 chosen from that tree's own layout slots, the same ones the live preview uses.
 Both candidates are private clones from `BSPTree`, built in the engine's drop
 path. Each must stay within its own screen's Max Splits. Each layout gets the
-same known-minimum ratio adjustment as a same-tree drop. If a known minimum
-still overflows its slot by more than 20 points
+same known-minimum ratio adjustment and refusal as a same-tree drop. If a
+known minimum still overflows its slot by more than 20 points
 (`TilingConfig.frameToleranceXPx`, the overshoot a readback may show), the
 drop is refused (`noRoom`) before any candidate write. The release screen's
 frames go out first, then the source's. Each screen has its own
@@ -1295,8 +1700,11 @@ A floating window has no tree, so `FloatingWindowController` keeps its frame and
 puts it back on the second press. Moved to another display in between, it fills
 that display instead. The state is not saved: a restart re-tiles.
 
-While a display showing now has a maximized window, the menu bar label shows one
-icon in place of the workspace glyphs. Every start and end shows the switch HUD
+While a display showing now has a maximized window, the Full menu bar label shows one
+icon in place of the workspace glyphs. Compact fills its one badge instead
+(`3.square.fill`) while the workspace it shows has one. A workspace name shown
+as text, anything but one Latin letter or digit (SF Symbols has badge symbols
+only for those), gets the icon beside it. Every start and end shows the switch HUD
 with `FULLSCREEN` and On or Off, whatever caused it (`TilingEngine.onMaximizeChanged`).
 Workspaces that aren't showing stay quiet.
 

@@ -1,12 +1,13 @@
 cask "hyprmac" do
-  version "0.22.1"
-  sha256 "0bef02a53a0358e8a51ae47241fd326354fb6b9e0f7b20dddda098d172b315cc"
+  version "0.29.0"
+  sha256 "7e11cc0d0e71dd44cf37288577a9cccd1f36e3c5d7ba4cb4e3aa45d361ef5021"
 
-  url "https://github.com/zacharytgray/HyprMac/releases/download/v#{version}/HyprMac-#{version}.dmg"
+  url "https://github.com/zacharytgray/HyprMac/releases/download/v#{version}/HyprMac.dmg"
   name "HyprMac"
   desc "Tiling window manager for macOS inspired by Hyprland"
-  homepage "https://github.com/zacharytgray/HyprMac"
+  homepage "https://hyprmac.app"
 
+  auto_updates true
   depends_on macos: :ventura
 
   app "HyprMac.app"

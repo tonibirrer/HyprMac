@@ -9,7 +9,7 @@ import Cocoa
 ///
 /// **Static anchoring**: every workspace has a deterministic home
 /// monitor, decided by `WorkspaceHomeResolver` from the enabled screens
-/// and `workspaceMonitors`. With no mapping that is
+/// and the mapping in force for the connected displays. With no mapping that is
 /// `enabledScreens[(N - 1) % enabledScreens.count]`. Switching to ws N
 /// always lands on its home monitor. Workspaces cannot move between
 /// monitors.
@@ -82,22 +82,42 @@ class WorkspaceManager {
     /// that repairs it. A window left visible on a hidden workspace is a
     /// ghost over the tiles until then.
     var onParkFailed: (() -> Void)?
+    /// A reveal kept a floater's saved frame because its app could not say
+    /// whether it is in full screen. Wired to a poll, whose reveal repair
+    /// tries again. Asked at most `parkRepairRequests` times in a row.
+    var onRevealDeferred: (() -> Void)?
+    private var revealDeferrals: [CGWindowID: Int] = [:]
+
+    /// Whether a window is in native full screen, nil when its app could not
+    /// say in time. Wired by `WindowManager` to `AXFullScreen`.
+    var isInNativeFullScreen: (HyprWindow) -> Bool? = { _ in false }
+    /// Stands in for the reveal's floater write in tests. nil writes
+    /// through `placeFloating`.
+    var revealWrite: ((HyprWindow, CGRect) -> Void)?
 
     /// Localized names of monitors the user has excluded from tiling.
     /// Disabled monitors host floating windows only.
     var disabledMonitors: Set<String> = []
 
     /// Monitor name → the workspaces the user put on it, from
-    /// monitor-config.json. Empty means the formula decides every home.
-    var workspaceMonitors: [String: [Int]] = [:] {
-        didSet {
-            guard workspaceMonitors != oldValue else { return }
-            let duplicates = WorkspaceHomeResolver.owners(workspaceMonitors, workspaceCount: workspaceCount).duplicates
-            if !duplicates.isEmpty {
-                hyprLog(.notice, .lifecycle, "workspace mapping lists ws\(duplicates) under more than one monitor — the name that sorts first keeps each")
-            }
-        }
+    /// monitor-config.json. Applies to any display set with no entry in
+    /// `workspaceMonitorsPerDisplaySet`. Empty means the formula.
+    var workspaceMonitors: [String: [Int]] = [:]
+
+    /// The same mapping saved per set of connected displays. The entry
+    /// for the connected set wins over `workspaceMonitors`.
+    var workspaceMonitorsPerDisplaySet: [DisplaySetWorkspaces] = []
+
+    /// The mapping in force for the displays connected now, disabled
+    /// ones included in the set.
+    func mappingInForce() -> [String: [Int]] {
+        WorkspaceHomeResolver.mapping(forDisplays: displayManager.screens.map(\.localizedName),
+                                      perSet: workspaceMonitorsPerDisplaySet,
+                                      fallback: workspaceMonitors)
     }
+
+    // the duplicate notice already logged, so a re-init doesn't repeat it
+    private var loggedMappingDuplicates: String?
 
     /// Localized names of monitors a running game has taken over
     /// (`GameScreenController`). Off limits for tiles like a disabled
@@ -205,7 +225,7 @@ class WorkspaceManager {
     private func resolvedHomes() -> (enabled: [NSScreen], resolution: WorkspaceHomeResolver.Resolution) {
         let enabled = enabledScreensLeftToRight()
         let resolution = WorkspaceHomeResolver.resolve(
-            enabledNames: enabled.map(\.localizedName), mapping: workspaceMonitors,
+            enabledNames: enabled.map(\.localizedName), mapping: mappingInForce(),
             workspaceCount: workspaceCount)
         return (enabled, resolution)
     }
@@ -241,6 +261,16 @@ class WorkspaceManager {
         return nil
     }
 
+    /// Every empty, hidden workspace anchored to `screen`, in order after
+    /// `source`. Hidden windows count as windows, so a ghost's workspace
+    /// isn't empty.
+    func emptyWorkspaces(after source: Int, on screen: NSScreen) -> [Int] {
+        let anchored = workspacesAnchoredTo(screen)
+        guard let sourceIndex = anchored.firstIndex(of: source) else { return [] }
+        return (1..<max(anchored.count, 1)).map { anchored[(sourceIndex + $0) % anchored.count] }
+            .filter { !isWorkspaceVisible($0) && windowIDs(onWorkspace: $0).isEmpty }
+    }
+
     /// Establish or refresh the screen→workspace mapping.
     ///
     /// Each enabled monitor's currently-visible workspace must be one
@@ -254,6 +284,16 @@ class WorkspaceManager {
         let enabled = allScreens.filter { !isMonitorDisabled($0) }
         if resolvedHomes().resolution.mappingIgnored {
             hyprLog(.notice, .lifecycle, "init: workspace mapping would leave a monitor with no workspace — using the default homes for this layout")
+        }
+        // only monitors that are connected and enabled can hold a duplicate
+        let duplicates = WorkspaceHomeResolver.owners(mappingInForce(), among: enabled.map(\.localizedName),
+                                                      workspaceCount: workspaceCount).duplicates
+        let notice = duplicates.isEmpty ? nil : "ws\(duplicates)"
+        if notice != loggedMappingDuplicates {
+            loggedMappingDuplicates = notice
+            if let notice {
+                hyprLog(.notice, .lifecycle, "workspace mapping lists \(notice) under more than one connected monitor — the name that sorts first keeps each")
+            }
         }
 
         // remove workspace assignments for disabled monitors
@@ -330,7 +370,7 @@ class WorkspaceManager {
     }
 
     /// Static home screen for `workspace`. Pure function of `workspace`,
-    /// the current enabled-screens layout and `workspaceMonitors`, through
+    /// the current enabled-screens layout and the mapping in force, through
     /// `WorkspaceHomeResolver`; with no mapping it is
     /// `enabledScreens[(workspace - 1) % enabledScreens.count]`. Returns
     /// `nil` only when no enabled screens exist. In linked mode every
@@ -489,22 +529,40 @@ class WorkspaceManager {
     /// Park `window` at the global hide position via the
     /// EnhancedUI-guarded position write.
     func hideInCorner(_ window: HyprWindow, on screen: NSScreen) {
+        // native full screen lives on its own Space, and a write to it can
+        // take it out of full screen (#104). it is not parked
+        switch isInNativeFullScreen(window) {
+        case true?:
+            parkFailures.removeValue(forKey: window.windowID)
+            hyprLog(.debug, .lifecycle, "hide: '\(window.title ?? "?")' (\(window.windowID)) in native full screen — not parked")
+            return
+        case nil:
+            // its app did not say whether it is in full screen. no write
+            // goes out on a guess; it is retried like a failed park
+            parkFailed(window, reason: "full screen unknown, no write")
+            return
+        case false?:
+            break
+        }
         let pos = hidePosition()
         let rc = window.setPositionOnly(pos)
         guard rc == .success else {
-            // the window is still where it was, visible on a hidden
-            // workspace. the repair poll re-parks it, a bounded number of
-            // times per run of failures
-            let failures = (parkFailures[window.windowID] ?? 0) + 1
-            parkFailures[window.windowID] = failures
-            let asks = failures <= Self.parkRepairRequests
-            hyprLog(.notice, .lifecycle, "hide: '\(window.title ?? "?")' (\(window.windowID)) park write failed rc=\(rc.rawValue)"
-                    + (asks ? " — repair poll requested" : " — \(failures) in a row, the ordinary poll retries"))
-            if asks { onParkFailed?() }
+            parkFailed(window, reason: "park write failed rc=\(rc.rawValue)")
             return
         }
         parkFailures.removeValue(forKey: window.windowID)
         hyprLog(.debug, .lifecycle, "hide: '\(window.title ?? "?")' (\(window.windowID)) parked at (\(Int(pos.x)),\(Int(pos.y)))")
+    }
+
+    /// The window is still where it was, visible on a hidden workspace. The
+    /// repair poll re-parks it, a bounded number of times per run of failures.
+    private func parkFailed(_ window: HyprWindow, reason: String) {
+        let failures = (parkFailures[window.windowID] ?? 0) + 1
+        parkFailures[window.windowID] = failures
+        let asks = failures <= Self.parkRepairRequests
+        hyprLog(.notice, .lifecycle, "hide: '\(window.title ?? "?")' (\(window.windowID)) \(reason)"
+                + (asks ? " — repair poll requested" : " — \(failures) in a row, the ordinary poll retries"))
+        if asks { onParkFailed?() }
     }
 
     /// Capture `window`'s current frame so it can be restored after a
@@ -513,6 +571,12 @@ class WorkspaceManager {
     /// would strand the floater in the corner sliver on the next
     /// restore. Keeps any previously-saved on-screen frame instead.
     func saveFloatingFrame(_ window: HyprWindow) {
+        // not parked in full screen (`hideInCorner`), so nothing to put back.
+        // an older frame would undo where macOS puts it when it leaves
+        if isInNativeFullScreen(window) == true {
+            savedFloatingFrames.removeValue(forKey: window.windowID)
+            return
+        }
         guard let frame = window.frame else { return }
         let onScreen = displayManager.screens.contains { screen in
             frame.isSubstantiallyVisible(on: displayManager.cgRect(for: screen))
@@ -528,12 +592,47 @@ class WorkspaceManager {
     /// entry. No-op when no frame was captured.
     func restoreFloatingFrame(_ window: HyprWindow) {
         if let frame = savedFloatingFrames[window.windowID] {
+            // a write to a window in native full screen can take it out (#104)
+            switch isInNativeFullScreen(window) {
+            case true?:
+                savedFloatingFrames.removeValue(forKey: window.windowID)
+                revealDeferrals.removeValue(forKey: window.windowID)
+                hyprLog(.debug, .lifecycle, "reveal: \(window.windowID) in native full screen — saved frame dropped, not written")
+                return
+            case nil:
+                // its app did not say. no write on a guess: the frame stays
+                // saved, and the reveal repair tries again
+                let deferrals = (revealDeferrals[window.windowID] ?? 0) + 1
+                revealDeferrals[window.windowID] = deferrals
+                let asks = deferrals <= Self.parkRepairRequests
+                hyprLog(.notice, .lifecycle, "reveal: \(window.windowID) full screen unknown, saved frame kept, no write"
+                        + (asks ? " — repair poll requested" : " — \(deferrals) in a row, the ordinary poll retries"))
+                if asks { onRevealDeferred?() }
+                return
+            case false?:
+                break
+            }
+            savedFloatingFrames.removeValue(forKey: window.windowID)
+            revealDeferrals.removeValue(forKey: window.windowID)
             // the saved frame may belong to a screen layout that has since
             // changed, so it is clamped like every other floater write
-            window.placeFloating(frame, reason: "workspace reveal, saved frame",
-                                 displayManager: displayManager)
-            savedFloatingFrames.removeValue(forKey: window.windowID)
+            if let revealWrite {
+                revealWrite(window, frame)
+            } else {
+                window.placeFloating(frame, reason: "workspace reveal, saved frame",
+                                     displayManager: displayManager)
+            }
         }
+    }
+
+    /// Floaters on a workspace that shows that still hold a saved frame: a
+    /// reveal kept it because the app could not say whether the window is in
+    /// full screen, so the window is still parked. A reveal that went through
+    /// consumed the frame.
+    func pendingRevealFloaters(floating: Set<CGWindowID>) -> [CGWindowID] {
+        windowWorkspaces.filter { id, ws in
+            floating.contains(id) && isWorkspaceVisible(ws) && savedFloatingFrames[id] != nil
+        }.map(\.key).sorted()
     }
 
     /// Peek without consuming — the scratchpad computes carry geometry

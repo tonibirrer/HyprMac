@@ -14,7 +14,9 @@ private let kCPSUserGenerated: UInt32 = 0x200
 /// Owns the resize-move-resize pattern (`setFrame`), the focus operations (`focus`,
 /// `focusWithoutRaise`), and `observedMinSize`, this instance's mirror of
 /// `MinSizeMemory`. A live handle, not a value: `frame`, `size`, `position` and
-/// `title` are AX calls, and every walk builds new instances.
+/// `title` are AX calls, and every walk builds new instances. The trees and
+/// `cachedWindows` keep an instance across walks; `wasRecreated(as:)` says
+/// when one of those has gone dead and must be replaced.
 ///
 /// Threading: main-thread only. AX calls block briefly while the OS
 /// round-trips to the owning app.
@@ -27,10 +29,32 @@ class HyprWindow: Equatable, Hashable {
     /// A fresh walk object says `false` until stamped.
     var isFloating: Bool = false
 
-    /// Most recent AX frame read by `getAllWindows`. Lets
-    /// `updatePositionCache` skip redundant AX reads. Cleared by writes on
-    /// this instance; other instances of the window keep theirs.
-    var cachedFrame: CGRect?
+    /// Most recent AX frame read by `getAllWindows`, or the frame a layout
+    /// pass read back. Lets `updatePositionCache` skip redundant AX reads.
+    /// Cleared by writes on this instance; other instances of the window
+    /// keep theirs, so `adoptNewerCachedFrame` settles which one is current.
+    var cachedFrame: CGRect? {
+        didSet {
+            Self.frameStampCounter &+= 1
+            cachedFrameStamp = Self.frameStampCounter
+        }
+    }
+
+    /// Order of the last `cachedFrame` set or clear across every instance.
+    /// 0 means never set.
+    private(set) var cachedFrameStamp: UInt64 = 0
+    private static var frameStampCounter: UInt64 = 0
+
+    /// Take `other`'s cached frame when it was set after this one's.
+    ///
+    /// A walk stamps its own objects, and a layout pass that follows writes
+    /// and reads back through the tree's objects. The walk's frame is then
+    /// the one from before the write. A cleared frame is taken too, so the
+    /// next reader asks AX instead of trusting the old one.
+    func adoptNewerCachedFrame(from other: HyprWindow?) {
+        guard let other, other !== self, other.cachedFrameStamp > cachedFrameStamp else { return }
+        cachedFrame = other.cachedFrame
+    }
 
     /// Known lower bound on the window's resizable size. Seeded from
     /// `AXMinimumSize` (or a per-bundle-id heuristic when AX does not
@@ -59,10 +83,50 @@ class HyprWindow: Equatable, Hashable {
         self.ownerPID = ownerPID
     }
 
+    /// `true` when `walked` is this window on a different AX element: the
+    /// app re-created the element and kept the window id. Ordering a window
+    /// out and straight back in does it. The old element answers
+    /// `invalidUIElement` from then on, so an object built on it can no
+    /// longer focus, read or move the window.
+    func wasRecreated(as walked: HyprWindow) -> Bool {
+        walked !== self && walked.windowID == windowID && walked.ownerPID == ownerPID
+            && !CFEqual(element, walked.element)
+    }
+
+    /// Take over what was stamped on `old`, the object this one replaces.
+    /// Minima and the bundle id are only filled in: a fresh walk has
+    /// usually set them already.
+    func inheritMirrors(from old: HyprWindow) {
+        isFloating = old.isFloating
+        if observedMinSize == nil {
+            observedMinSize = old.observedMinSize
+            minSizeProvenance = old.minSizeProvenance
+        }
+        if bundleID == nil { bundleID = old.bundleID }
+    }
+
     var title: String? {
         var value: AnyObject?
         AXUIElementCopyAttributeValue(element, kAXTitleAttribute as CFString, &value)
         return value as? String
+    }
+
+    /// Whether the window has a close button. nil when the app did not answer.
+    var hasCloseButton: Bool? {
+        var value: AnyObject?
+        switch AXUIElementCopyAttributeValue(element, kAXCloseButtonAttribute as CFString, &value) {
+        case .success: return value != nil
+        case .noValue, .attributeUnsupported: return false
+        default: return nil
+        }
+    }
+
+    /// What the float and tile rules say about this window, nil when none
+    /// covers it. The title is read only if a rule needs it.
+    func floatingVerdict(_ book: FloatingRuleBook) -> FloatingRuleVerdict? {
+        let bundleID = self.bundleID
+            ?? NSRunningApplication(processIdentifier: ownerPID)?.bundleIdentifier
+        return book.verdict(bundleID: bundleID, title: { self.title })
     }
 
     /// `true` when the window is in macOS native fullscreen mode (green
@@ -70,9 +134,15 @@ class HyprWindow: Equatable, Hashable {
     /// its chrome (focus border, dim mask, floating outlines) while a
     /// fullscreen window is frontmost so it doesn't draw over a movie or
     /// fullscreen app.
-    var isFullscreen: Bool {
+    var isFullscreen: Bool { fullScreenState ?? false }
+
+    /// Like `isFullscreen`, but nil when the read could not complete: a busy
+    /// app that did not answer in time. A window with no such attribute
+    /// (the Finder desktop) answers no.
+    var fullScreenState: Bool? {
         var value: AnyObject?
         let err = AXUIElementCopyAttributeValue(element, "AXFullScreen" as CFString, &value)
+        if err == .cannotComplete { return nil }
         guard err == .success, let n = value as? NSNumber else { return false }
         return n.boolValue
     }
@@ -145,6 +215,8 @@ class HyprWindow: Equatable, Hashable {
     private static let heuristicMinimumSizes: [String: CGSize] = [
         "com.apple.Safari": CGSize(width: 420, height: 300),
         "com.google.Chrome": CGSize(width: 500, height: 340),
+        // dia refuses anything under 500x446, on both axes
+        "company.thebrowser.dia": CGSize(width: 500, height: 446),
         "com.apple.finder": CGSize(width: 420, height: 300),
         "com.apple.Terminal": CGSize(width: 400, height: 260),
         "com.anthropic.claudefordesktop": CGSize(width: 600, height: 420),
@@ -190,16 +262,36 @@ class HyprWindow: Equatable, Hashable {
         var point = point
         guard let value = AXValueCreate(.cgPoint, &point) else { return .illegalArgument }
         cachedFrame = nil
-        return AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value)
+        let error = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value)
+        // recorded when the answer returns, as a size write's is, so a
+        // caller that stops on its deadline cannot lose it
+        if error == .attributeUnsupported {
+            FrameSuspects.shared.mark(FrameSuspects.Key(pid: ownerPID, windowID: windowID))
+        }
+        return error
     }
 
     func writeSize(_ size: CGSize) -> AXError {
         let error = setSize(size)
+        // the resend below can hide this answer behind a success code. the
+        // window gave it all the same, so it is marked by identity, not on
+        // this wrapper: a fresh walk builds another wrapper for the window
+        if error == .attributeUnsupported {
+            FrameSuspects.shared.mark(FrameSuspects.Key(pid: ownerPID, windowID: windowID))
+        }
         guard error == .attributeUnsupported else { return error }
         let resent = Self.resendRefusedSize(size, write: setSize)
+        // the one extra read here is the window server's, about 0.2 ms and
+        // no call into the app. an AX read would wait on the app again,
+        // outside the attempt's timeout bookkeeping
         hyprLog(.notice, .tiling, "size write refused: wid=\(windowID) pid=\(ownerPID)"
-                + " size=\(Int(size.width))x\(Int(size.height)) — resent after a 1pt nudge: \(resent.rawValue)")
+                + " size=\(Int(size.width))x\(Int(size.height)) — resent after a 1pt nudge: \(resent.rawValue)"
+                + " server=\(Self.traced(WindowStacking.bounds(of: windowID)))")
         return resent
+    }
+
+    private static func traced(_ rect: CGRect?) -> String {
+        rect.map { "(\(Int($0.minX)),\(Int($0.minY)),\(Int($0.width)),\(Int($0.height)))" } ?? "unread"
     }
 
     private func setSize(_ size: CGSize) -> AXError {
@@ -297,6 +389,62 @@ class HyprWindow: Equatable, Hashable {
     var center: CGPoint? {
         guard let f = frame else { return nil }
         return CGPoint(x: f.midX, y: f.midY)
+    }
+
+    /// Where the window server draws the window, for the chrome and the
+    /// pointer only. Writes and readback stay on `frame`.
+    ///
+    /// Some windows stop updating their AX frame. CARROT Weather's
+    /// SceneWindow keeps its first centered position after every drag,
+    /// while the window list follows the real window. Both use global
+    /// top-left CG coordinates, so no conversion. `listed` is a window-list
+    /// snapshot by id; nil asks the window server about this one window.
+    /// A window the list lacks falls back to AX.
+    func onScreenFrame(listed: [CGWindowID: CGRect]? = nil) -> CGRect? {
+        let server = listed.map { $0[windowID] } ?? windowServerFrame
+        let ax = frame
+        Self.noteFrameDisagreement(windowID, server: server, ax: ax)
+        return Self.onScreenFrame(server: server, ax: ax)
+    }
+
+    var onScreenCenter: CGPoint? {
+        guard let f = onScreenFrame() else { return nil }
+        return CGPoint(x: f.midX, y: f.midY)
+    }
+
+    /// This one window's bounds from the window list.
+    var windowServerFrame: CGRect? {
+        WindowStacking.bounds(of: windowID)
+    }
+
+    /// The window-list frame when it has one, else the AX frame.
+    static func onScreenFrame(server: CGRect?, ax: CGRect?) -> CGRect? {
+        if let server, server.width > 1, server.height > 1 { return server }
+        return ax
+    }
+
+    /// Points either frame may be off by before the two count as apart.
+    static let frameDisagreementTolerance: CGFloat = 4
+    static let frameDisagreementLogInterval: CFAbsoluteTime = 30
+    private static var frameDisagreementLogged: [CGWindowID: CFAbsoluteTime] = [:]
+
+    static func framesDisagree(_ a: CGRect, _ b: CGRect) -> Bool {
+        let t = frameDisagreementTolerance
+        return abs(a.minX - b.minX) > t || abs(a.minY - b.minY) > t
+            || abs(a.width - b.width) > t || abs(a.height - b.height) > t
+    }
+
+    // one line per window per interval, so a stale AX frame shows in the log
+    private static func noteFrameDisagreement(_ id: CGWindowID, server: CGRect?, ax: CGRect?) {
+        guard let server, let ax, framesDisagree(server, ax) else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        if let last = frameDisagreementLogged[id], now - last < frameDisagreementLogInterval { return }
+        if frameDisagreementLogged.count > 64 {
+            frameDisagreementLogged = frameDisagreementLogged.filter { now - $0.value < frameDisagreementLogInterval }
+        }
+        frameDisagreementLogged[id] = now
+        hyprLog(.notice, .border, "frame disagreement: wid=\(id) ax=\(ax) windowList=\(server)"
+                + "; chrome and pointer follow the window list")
     }
 
     /// Raise z-order only — no keyboard focus, no app activation.
@@ -516,7 +664,8 @@ class HyprWindow: Equatable, Hashable {
     /// in-content button. A bare down+up does not start a drag.
     func focusViaSyntheticClick() {
         Self.activationObserver?(ownerPID)
-        guard let frame = self.frame else {
+        // the title bar where it is drawn: a stale AX frame aims the click elsewhere
+        guard let frame = onScreenFrame() else {
             hyprLog(.notice, .focus, "focusViaSyntheticClick(\(windowID)) no frame")
             return
         }

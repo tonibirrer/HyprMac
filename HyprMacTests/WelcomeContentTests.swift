@@ -3,12 +3,34 @@ import XCTest
 import Carbon
 
 final class WelcomeContentTests: XCTestCase {
-    func testWhatsNewDescribesOnlyThe0221Changes() {
+    func testWhatsNewDescribesOnlyThe0290Changes() {
         let features = WhatsNewFeatures.current
 
-        XCTAssertEqual(features.map(\.title), ["Snappier Focus Moves"])
-        XCTAssertEqual(features.compactMap(\.credit), [])
+        XCTAssertEqual(features.map(\.title), ["Floating Windows Stay in Front", "Resize From the Gap", "Cleaner Dim on Switch", "Pop-Ups Stay Open", "Floaters Come Back in Front", "Full Screen Stays Put", "Outlines Leave With Their Windows", "Caps Lock on Every Keyboard"])
+        XCTAssertEqual(features.compactMap(\.credit), ["dex157", "dex157", "kenmencher"])
+        // only the top row has a button: Turn On for floaters in front
+        XCTAssertEqual(features.compactMap { $0.action?.title }, ["Turn On"])
+        XCTAssertTrue(features[0].description.contains("Screen Recording"))
         XCTAssertEqual(WelcomeContent.productURL.absoluteString, "https://hyprmac.app/")
+    }
+
+    // Turn On flips the switch, which asks macOS for Screen Recording, and
+    // the row then shows the grant
+    func testTurnOnFlipsKeepFloatingWindowsInFront() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = ConfigStore(localConfigURL: dir.appendingPathComponent("config.json"),
+                                monitorConfigURL: dir.appendingPathComponent("monitors.json"),
+                                iCloudRootURL: dir.appendingPathComponent("icloud"))
+        let config = UserConfig(store: store, iCloudSyncEnabled: false, showDockIcon: false, repairsOnLaunch: false)
+        let action = WhatsNewFeatures.keepFloatersInFront(config: config, access: ScreenRecordingAccess(state: .notGranted))
+        XCTAssertFalse(action.isDone())
+        action.perform()
+        XCTAssertTrue(config.keepFloatingWindowsInFront)
+        XCTAssertTrue(action.isDone())
+        XCTAssertEqual(action.doneTitle, "On")
+        XCTAssertNotNil(action.doneDetail)
     }
 
     func testTutorialRequestUsesInjectedRouteAfterClosingHelp() {
@@ -23,40 +45,6 @@ final class WelcomeContentTests: XCTestCase {
         overlay.openTutorial()
 
         XCTAssertEqual(requests, 2)
-    }
-
-    func testTutorialChordUsesConfiguredHyprKeyAndSavedBinding() {
-        let binds = [Keybind(
-            keyCode: 40,
-            modifiers: [.hypr, .control, .shift],
-            action: .toggleFloating)]
-
-        let chord = WelcomeContent.chord(in: binds, hyprKey: .f15) {
-            if case .toggleFloating = $0 { return true }
-            return false
-        }
-
-        XCTAssertEqual(chord, "HYPR ⌃ ⇧ K")
-    }
-
-    func testTutorialChordReturnsNilWhenActionWasRemoved() {
-        XCTAssertNil(WelcomeContent.chord(in: [], hyprKey: .capsLock) { _ in true })
-    }
-
-    func testTutorialUsesConfiguredMaximizeAndWorkspaceTenChords() {
-        let binds = [
-            Keybind(keyCode: UInt16(kVK_ANSI_F), modifiers: .hypr,
-                    action: .toggleMaximize),
-            Keybind(keyCode: UInt16(kVK_ANSI_0), modifiers: [.hypr, .shift],
-                    action: .switchWorkspace(10))
-        ]
-
-        XCTAssertEqual(WelcomeContent.chord(in: binds, hyprKey: .capsLock) {
-            $0 == .toggleMaximize
-        }, "HYPR F")
-        XCTAssertEqual(WelcomeContent.chord(in: binds, hyprKey: .capsLock) {
-            $0 == .switchWorkspace(10)
-        }, "HYPR ⇧ 0")
     }
 
     func testOverlayGroupsOnlyCanonicalWorkspaceNumberKeys() {

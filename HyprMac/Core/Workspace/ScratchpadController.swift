@@ -64,8 +64,11 @@ final class ScratchpadController {
     var updatePositionCache: () -> Void = {}
     var updateFocusBorder: (HyprWindow) -> Void = { _ in }
     var refocusUnderCursor: () -> Void = {}
-    // the app is in Never tile: the layer keeps it floating
+    // the app is in Never tile, or a float rule covers the window: the
+    // layer keeps it floating
     var isNeverTile: (HyprWindow) -> Bool = { _ in false }
+    // a direct float or tile here beats every rule for that window
+    var noteManualChoice: (CGWindowID, Bool) -> Void = { _, _ in }
     var raiseScrim: () -> Void = {}
     /// Order the scrim panels directly below this window (cross-app window
     /// number). The settle passes use it to tuck the scrim under the
@@ -161,13 +164,15 @@ final class ScratchpadController {
     /// layer up with it, the way a workspace pin switches there. An open one,
     /// at launch or on Retile All, parks with the layer down. Taking it out of
     /// the workspace's tree is enough: the caller's retile closes the gap.
-    func adoptPinned(_ window: HyprWindow, summon: Bool) {
+    ///
+    /// An update relaunch puts the last run's members back the same way.
+    func adoptPinned(_ window: HyprWindow, summon: Bool, reason: String = "window rule") {
         let id = window.windowID
         guard !window.isQuickLookPanel, !contains(id) else { return }
         if let workspace = workspaceManager.workspaceFor(id), !stateCache.floatingWindowIDs.contains(id) {
             tilingEngine.removeWindow(window, fromWorkspace: workspace)
         }
-        hyprLog(.notice, .lifecycle, "window rule: \(window.bundleID ?? "?") (\(id)) pinned to the scratchpad")
+        hyprLog(.notice, .lifecycle, "\(reason): \(window.bundleID ?? "?") (\(id)) pinned to the scratchpad")
         if isVisible {
             joinVisibleLayer(window)
             return
@@ -275,6 +280,17 @@ final class ScratchpadController {
         workspaceManager.workspaceFor(id) == Self.workspace
     }
     func isSummoned(_ id: CGWindowID) -> Bool { summonedIDs.contains(id) }
+
+    /// A member's native tab switched: the shown tab is the member now, in
+    /// the same place and the same turn. Nothing is re-laid or raised.
+    func noteTabSwitch(from hiddenID: CGWindowID, to shownID: CGWindowID) {
+        if summonedIDs.remove(hiddenID) != nil { summonedIDs.insert(shownID) }
+        if let frame = lastShownFrames.removeValue(forKey: hiddenID) { lastShownFrames[shownID] = frame }
+        if mruOrder.contains(hiddenID) {
+            mruOrder.removeAll { $0 == shownID }
+            mruOrder = mruOrder.map { $0 == hiddenID ? shownID : $0 }
+        }
+    }
     func ownsPID(_ pid: pid_t) -> Bool {
         stateCache.windowOwners.contains { $0.value == pid && contains($0.key) }
     }
@@ -655,19 +671,11 @@ final class ScratchpadController {
             noteFocus(id)
             updatePositionCache()
             hyprLog(.notice, .lifecycle, "scratchpad: untiled '\(focused.title ?? "?")' (\(id)) → floating")
+            noteManualChoice(id, true)
             return true
         }
 
-        if isNeverTile(focused) {
-            if let f = focused.frame {
-                focusBorder.flashError(around: f, windowID: id,
-                                       message: FloatingAdmissionPolicy.neverTileMessage)
-            } else {
-                NSSound.beep()
-            }
-            hyprLog(.notice, .lifecycle, "scratchpad: tile refused for never-tile app '\(focused.title ?? "?")' (\(id))")
-            return true
-        }
+        // no rule refuses this: the user asked to tile this window here
 
         // floating → tiled. save the current free-form frame first so the
         // reverse toggle restores it (belt-and-suspenders: fall back to the
@@ -693,6 +701,7 @@ final class ScratchpadController {
         noteFocus(id)
         updatePositionCache()
         hyprLog(.notice, .lifecycle, "scratchpad: tiled '\(focused.title ?? "?")' (\(id)) into layer")
+        noteManualChoice(id, false)
         return true
     }
 
