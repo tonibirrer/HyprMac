@@ -760,9 +760,10 @@ final class WorkspaceOrchestrator {
         // here. a reveal that kept a floater's saved frame (its app could not
         // say whether it is in full screen) left it parked, so it is skipped.
         // fork: its id is kept for a dropped-tile re-tile, which may bring it
-        // back after the retile below missed it
+        // back after the retile below missed it. only the workspace's own
+        // windows are recalled: a carried sticky window never wins over them
         let departedID = departedFocusedTile[number] ?? departedFocusedFloater[number]
-        let departed = takeDepartedFocus(number, among: newWorkspaceWindows)
+        let departed = takeDepartedFocus(number, among: own)
         let recalled = newWorkspaceWindows.first { $0.windowID == preferredWindowID }
             ?? departed.floater
             ?? newWorkspaceWindows.first { $0.windowID == maximizedHere }
