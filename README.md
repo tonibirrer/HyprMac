@@ -67,7 +67,7 @@ does what you asked.
       <img src="docs/readme/scratchpad.webp" alt="Spotify drops in from the scratchpad and hides again">
       <h3>A scratchpad one key away</h3>
       <p>Keep music or notes on a floating layer. <kbd>Hypr</kbd> + <kbd>S</kbd> brings it up
-      and puts it away.</p>
+      and puts it away. Give an app its own scratchpad and its own key, too.</p>
     </td>
   </tr>
 </table>
@@ -121,6 +121,10 @@ New features go to a beta first. Stable gets them once they've settled, and move
 try them early, turn on **Get beta updates** in Settings → General → Updates. Turn it off again
 and you keep the beta you have until the next stable release updates you. **Download Stable**,
 shown there while you run a beta, goes back right away.
+
+Changes to how HyprMac already behaves get a switch in Settings → Advanced → Experimental. They're
+on in betas and off in the first stable release that has them. In 0.30.0 they are "Return to the
+window you left" and "Swap across monitors".
 
 From the first beta on, Homebrew has `brew install --cask zacharytgray/hyprmac/hyprmac@beta`
 (uninstall `hyprmac` first), and Nix has `packages.<system>.hyprmac-beta`.
@@ -192,7 +196,7 @@ either side.
     </td>
     <td valign="top">
       <b>Pin apps</b><br>
-      Send an app to the same workspace every time it opens, or to the scratchpad. Keep
+      Send an app to the same workspace every time it opens, or to a scratchpad. Keep
       other apps out of tiling entirely.
     </td>
   </tr>
@@ -225,7 +229,7 @@ You'll feel at home. The differences are mostly macOS being macOS.
 |-------------|------------|
 | Dwindle&nbsp;layout | BSP dwindle. New windows split the focused one, and <kbd>Hypr</kbd> + <kbd>J</kbd> flips the split direction. |
 | Workspaces | Ten virtual workspaces on keys 1–9 and 0. macOS has no public API for this, so HyprMac keeps its own and hides the other workspaces' windows when you switch. |
-| Special&nbsp;workspace | The scratchpad, on <kbd>Hypr</kbd> + <kbd>S</kbd>. |
+| Special&nbsp;workspace | The scratchpad, on <kbd>Hypr</kbd> + <kbd>S</kbd>. Named special workspaces are custom scratchpads: each holds its apps and has its own key. |
 | Fullscreen | <kbd>Hypr</kbd> + <kbd>F</kbd> fills the display over the workspace. Native macOS fullscreen spawns its own Space and wrecks the layout, so HyprMac does not use it. |
 | `follow_mouse` | Focus follows mouse, on by default, with an adjustable hover rate. |
 | `SUPER` | The Hypr key. Caps Lock by default. |
@@ -264,7 +268,7 @@ Everything below is configurable in Settings → Keys. The full reference lives 
 | Shortcut | Action |
 |----------|--------|
 | `Hypr + ←/→/↑/↓` | Focus window in direction |
-| `Hypr + Shift + ←/→/↑/↓` | Swap window in direction |
+| `Hypr + Shift + ←/→/↑/↓` | Swap window in direction; at a monitor edge, swap with the nearest tile on the adjacent monitor (Experimental switch) |
 | `Hypr + Ctrl + ←/→/↑/↓` | Move window to the adjacent monitor in that direction |
 | `Hypr + Ctrl + Shift + ←/→/↑/↓` | Resize focused window in direction |
 | `Hypr + 1–9` / `Hypr + 0` | Switch to workspace 1–9 / workspace 10 |
@@ -275,7 +279,7 @@ Everything below is configurable in Settings → Keys. The full reference lives 
 | `Hypr + T` | Toggle floating and tiled |
 | `Hypr + Shift + T` | Cycle focus through floating windows |
 | `Hypr + J` | Toggle split direction |
-| `Hypr + S` / `Hypr + Shift + S` | Toggle scratchpad / send window to scratchpad |
+| `Hypr + S` / `Hypr + Shift + S` | Toggle scratchpad / send window to scratchpad, or back to its app's custom scratchpad |
 | `Hypr + W` | Close window |
 | `Hypr + P` | Pause tiling. While paused, Caps Lock is a normal Caps Lock again, so resume from the menu bar. With F13 to F20 or a modifier as the Hypr key, `Hypr + P` also resumes |
 | `Hypr + K` | Show the keybind overlay |
@@ -294,12 +298,35 @@ Everything below is configurable in Settings → Keys. The full reference lives 
 <summary><b>Pinning apps to workspaces</b></summary>
 <br>
 
-Settings → Workspaces → "Pin apps" sends an app to a workspace of your choice, or to the scratchpad.
-Every new window of a pinned app opens there, and HyprMac shows it. An app pinned to the scratchpad
+Settings → Workspaces → "Pin apps" sends an app to a workspace of your choice, or to a scratchpad.
+Every new window of a pinned app opens there, and HyprMac shows it. An app pinned to a scratchpad
 also goes back there at launch and on **Hypr + R**, with the scratchpad left closed. If a pinned
 workspace is full, the window goes to the next one with room. **Hypr + R** (Retile all
 spaces) also moves a pinned app's open windows back to its workspace. An app that always floats
 can be pinned too: it goes to its workspace and stays floating.
+
+</details>
+
+<details>
+<summary><b>Custom scratchpads</b></summary>
+<br>
+
+Settings → Workspaces → Scratchpads → "New scratchpad" → Create makes a scratchpad for one or more apps.
+Give it a name, a key and its apps. Every window of those apps lives there.
+
+- The key opens the apps if they aren't running, and brings the scratchpad up. Press it again
+  to put it away.
+- One scratchpad is up at a time. Showing another one, or the main one with **Hypr + S**, swaps
+  them.
+- **Hypr + Shift + 3** moves a window out to workspace 3 for now. The key brings it back.
+- **Hypr + Shift + S** sends a window of one of those apps back to its scratchpad. Other windows
+  still go to the main scratchpad.
+- An app has one home: a workspace, the main scratchpad or one custom scratchpad. Its card and
+  "Pin apps" show the same thing.
+
+The key recorder won't save a shortcut that HyprMac or macOS already uses. It says what holds
+it, like "Taken by macOS: Show Spotlight search". The Keys tab and the app launcher check the
+same way.
 
 </details>
 
@@ -312,9 +339,8 @@ an app, always float or always tile. A rule for one kind of window beats a rule 
 Make one from the window itself with **Hypr + I**: a small panel over the focused window offers
 to always float or tile all of the app's windows, always float or tile
 windows whose title is or contains text you trim from this window's title (for meeting windows
-whose title carries the meeting's name), or forget the rule that covers it. The menu bar's
-"Focused window" section has the app rules and opens the same panel. Windows that stay on top of
-others, like picture in picture, are never tiled and need no rule.
+whose title carries the meeting's name), or forget the rule that covers it. Windows that stay on
+top of others, like picture in picture, are never tiled and need no rule.
 
 You always win: **Hypr + T** floats or tiles a window by hand whatever the rules say, Never tile
 included, and the rules leave that window alone until it closes. Only a window that can't take a
@@ -354,7 +380,9 @@ sidebar. Most are saved as JSON at
 copied to `config.json.unreadable` before a save overwrites it.
 
 HyprMac lives in the menu bar and stays out of the Dock. Settings → General → Menu bar and Dock can add a
-Dock icon and pick the menu bar style. Full shows every workspace in use. Compact shows one
+Dock icon and pick the menu bar style. Full shows every workspace in use by number, the shown one
+as a filled badge. An S in an outlined square before them means windows are parked in the
+scratchpad; the square fills while the scratchpad is up. Compact shows one
 workspace: the one you just switched to, then the focused window's workspace. With nothing
 focused, it shows the workspace on the monitor under the pointer. The badge shows the workspace
 number, or its name from Workspace names when that is one Latin letter or digit (SF Symbols has

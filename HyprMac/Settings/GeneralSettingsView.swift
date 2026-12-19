@@ -135,7 +135,7 @@ struct GeneralSettingsView: View {
 
     private var menuBarSubtitle: String {
         switch menuBarStyle {
-        case .full: return "Shows every workspace in use."
+        case .full: return "Shows every workspace in use by number. The shown one is filled."
         case .compact: return "Shows only the current workspace, by number or name."
         case .hidden: return "No menu bar item. Open HyprMac from Spotlight to get back here."
         }

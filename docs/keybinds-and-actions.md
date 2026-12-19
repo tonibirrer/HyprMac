@@ -29,6 +29,7 @@ enum Action: Equatable {
     case resizeDirection(Direction)
     case toggleScratchpad
     case moveToScratchpad
+    case toggleCustomScratchpad(Int)
     case toggleTiling
     case runCommand(label: String, command: String)
     case toggleSingleScreen
@@ -50,7 +51,10 @@ right for side-by-side arrangements, up and down for stacked ones. The
 pick is `WorkspaceOrchestrator.nearestScreenIndex`, a pure function over
 `NSScreen.frame` rectangles: nearest along the axis wins, a tie goes to
 the monitor sharing the most extent with the source on the cross axis.
-Nothing that way beeps and flashes. Defaults are Hypr+Ctrl+arrow. The
+Nothing that way beeps and flashes. Defaults are Hypr+Ctrl+arrow. It
+ignores key autorepeat, as do `swapDirection`, `moveToWorkspace`,
+`moveToWorkspaceAndFollow`, `toggleFloating` and `toggleSplit`: holding the
+chord does it once. `focusDirection` and `resizeDirection` still repeat. The
 case was repurposed from the old workspace-to-monitor move, which static
 anchoring made a permanent no-op; its wire key is unchanged (see below).
 
@@ -79,8 +83,8 @@ its physical display. See `docs/architecture.md` for eligibility and failure beh
 Regular workspace IDs are 1–10. The physical 0 key maps to ID 10:
 Hypr+0 switches, and Hypr+Shift+0 sends. Their wire values remain
 `{"switchDesktop":{"_0":10}}` and `{"moveToDesktop":{"_0":10}}`.
-Internal workspace 0 still means scratchpad. No workspace renumbering or schema
-migration is involved.
+Internal workspace 0 still means the main scratchpad (`ScratchpadID.main`). No
+workspace renumbering or schema migration is involved.
 
 `mergeNewDefaults` first runs the legacy Shift+T Toggle Float migration, then
 the narrow F-to-Shift+T Cycle Floating migration. The latter requires one exact
@@ -180,9 +184,11 @@ dropped, with a beep, while a display transition is settling.
 
 ## Window rules
 
-`windowRules` in `config.json` pins an app to a workspace, or to the scratchpad
-with `"workspace": 0`. Settings → Workspaces → "Pin apps" edits it, one rule per
-app:
+`windowRules` in `config.json` pins an app to a workspace, to the main
+scratchpad with `"workspace": 0`, or to a custom scratchpad with its ID (101
+and up, see "Custom scratchpads (config)"). That number is the app's one home
+(`WindowRule.home`). Settings → Workspaces → "Pin apps" and the scratchpad
+cards edit it, one rule per app:
 
 ```
 "windowRules": [
@@ -227,8 +233,8 @@ app:
   members keep their workspace. Startup and a Maximum splits change run
   the same pass.
 - **Skipped:** Quick Look previews (they belong to whichever app opened
-  them), windows on a disabled monitor, a rule naming a workspace outside
-  1–10, and windows that come back from a minimize, Cmd-H or an unreadable
+  them), windows on a disabled monitor, a rule naming a number that is
+  neither a workspace (1–10) nor a scratchpad, and windows that come back from a minimize, Cmd-H or an unreadable
   hold (they keep their workspace). A new pinned window that
   finds every workspace full stays on the one where it opened.
 
@@ -241,6 +247,79 @@ Downgrade: an older build sharing `config.json` over iCloud ignores
 `windowRules` and writes the file without it on its next save, so the
 pins are lost on every machine. Keep machines that share a config on a
 build with window rules. No `ConfigMigration` step is involved.
+
+## Custom scratchpads (config)
+
+A custom scratchpad is three facts, each in the list that already owns
+that kind of fact (`Models/ScratchpadDefinition.swift`):
+
+```
+"scratchpads": [ { "id": 101, "name": "Terminal" } ],
+"windowRules": [ { "bundleID": "com.apple.Terminal", "workspace": 101 } ],
+"keybinds":    [ { "keyCode": 17, "modifiers": 1,
+                   "action": { "toggleCustomScratchpad": { "_0": 101 } } } ]
+```
+
+- **IDs** start at 101 (`ScratchpadID.firstCustom`). The ID is also the
+  pseudo-workspace number its rules name. A new one is one past every ID
+  a definition, rule or key uses.
+- **Apps** are window rules naming the ID. An app has one rule, so one
+  home. `UserConfig.setHome` is the one edit for it.
+- **The key** is a `toggleCustomScratchpad(id)` keybind, so every key
+  reader sees it. Two binds on one scratchpad both work; the first is its
+  key. A scratchpad with no key is valid.
+- **Decode** is per element. Dropped: a malformed entry, an ID below 101
+  and a second entry for one ID. An empty name reads as "Scratchpad". A
+  `toggleCustomScratchpad` naming an ID below 101 drops that bind.
+- **Reconcile on every load** (`ScratchpadConfig.reconcile`). Every ID a
+  rule or key names gets a definition. A missing one comes back as
+  "Scratchpad N" (N = ID − 100).
+- **Delete** removes the definition, its rules and its keys in one save.
+- **Settings** (Workspaces → Scratchpads) shows each scratchpad as a card:
+  its name, its key and its apps. The cards and Pin apps edit the same
+  rules, so a pin shows on both. Adding an app that has a home elsewhere
+  asks before moving it. The key sheet goes through the shared conflict
+  checker and won't save a taken chord. The Keys tab names a scratchpad's
+  key "Toggle <name>".
+- **At runtime** an app's windows live in its scratchpad: open ones park
+  there at launch and on Retile All, and a new one (a Dock launch too)
+  brings the layer up. One layer is up at a time; showing another swaps.
+  When an app moves to another scratchpad its windows go there, parked.
+  When an app leaves for no scratchpad, or the scratchpad is deleted, its
+  windows are released onto the workspace under the cursor. An update
+  relaunch keeps them in the handoff's optional `customScratchpads`.
+- **The key** (`ScratchpadKeyPlan`): with the layer up it puts it away.
+  Otherwise each app is left with one window on screen. A window of its
+  apps elsewhere (a workspace, a hidden one, another scratchpad) comes back
+  first, then the layer shows. An app with no usable window is revived: not
+  running or windowless is opened (a running app gets "reopen"), Cmd-H is
+  unhidden, a minimized window is un-minimized. With nothing to show yet,
+  a HUD says "Opening <App>…", any other layer goes away, and the layer
+  comes up with the first window, waiting 5 s for a returning one. A
+  scratchpad with no apps beeps with a HUD. The key ignores autorepeat and
+  waits out a display transition. An activation by one of the up
+  scratchpad's apps never dismisses it, so a launch does not close the
+  layer. It has no `hyprmac://` link.
+- **Hypr+Shift+S** (`ScratchpadSend`) stays a toggle. A window on a
+  workspace goes to its app's custom scratchpad, banner "→ <Name>", else to
+  main as before (an app pinned to a workspace too). A member on screen in
+  a scratchpad its app does not live in goes home, parked; one at home is
+  ejected.
+- **Resets.** Reset all and the Workspaces reset remove every custom
+  scratchpad and its keys. Reset keybinds keeps each scratchpad key on a
+  chord no default uses.
+
+`scratchpads` is written only when there is one, so a config without any
+is written as before. No `ConfigMigration` step and no schema bump: nothing
+old is rewritten. `windowRules` keeps its shape, `scratchpads` is a new
+optional key, and the new action is one more keybind that older builds skip
+(see "Per-element tolerance").
+
+Downgrade: 0.17.0 to 0.29.0 keep the rules (a rule naming 101 pins
+nothing there), but drop `scratchpads` and the `toggleCustomScratchpad`
+binds and write the file without them on their next save. The names and
+keys are then lost on every machine. Reconcile brings each scratchpad back
+as "Scratchpad N" with its apps and no key. Before 0.17.0 the rules go too.
 
 ## Float and tile rules
 
@@ -329,13 +408,6 @@ rule set here for a window also drops the user's hand choice for it: it is the
 newest word. Hypr+I is added for existing configs by `mergeNewDefaults` only
 when the chord is free; no `ConfigMigration` step is involved.
 
-**The menu bar's "Focused window" section** takes the window that had focus
-when the menu opened, and acts on it whatever hover does while the menu is up
-(hover focus is paused while a HyprMac panel is open). It shows the rule that
-covers it, "Edit rule for this window…" (the overlay), "Always float all
-<App> windows", "Always tile all <App> windows", and "Forget rule for this
-window". Rows wrap to two lines.
-
 **After a failed tile.** When HyprMac tried to tile a new window, failed, and
 floated it in place (`AdmissionRecovery`), it offers once per app, a moment
 later: "<App> window couldn't tile. Always float windows like this?" with
@@ -399,9 +471,9 @@ A set name replaces the number in the switch HUD, the menu bar panel
 keys still switch by number) and its search matches it. The Compact
 menu bar style puts a name that is one Latin letter or digit (SF Symbols
 has badge symbols only for those) in the badge in place of the number
-(`w.square`, filled and circled as the number would be). Any other name
+(`w.square`, filled as the number would be). Any other name
 replaces the badge with text, in full, beside the fullscreen icon while
-the workspace has a maximized window. The Full menu bar glyphs, the
+the workspace has a maximized window. The Full menu bar numbers, the
 keybind list and log lines keep the number. All readers go through
 `UserConfig.workspaceDisplayName`; a missing or blank name falls back to
 the number. Keys other than "1"…"10" and empty names are dropped on load,
@@ -565,6 +637,9 @@ drops it on its next save, so the file reads as v1 again. That is safe: the
 new build runs the v1 → v2 step again, and it changes only a Hypr+F that is
 still the old default.
 
+Custom scratchpads (0.30.0) needed no bump: they add an optional key and a
+keybind action, and change no old value.
+
 A future bump raises `currentVersion`, adds a step in `ConfigMigration` gated
 on the old version, and updates `ConfigMigrationTests` and
 `KeybindDecoderToleranceTests` for both shapes.
@@ -672,6 +747,40 @@ follows. `testEveryDefaultUsesUniqueChord` keeps every default on its own
 chord. The Hypr+K overlay and Settings → Keys fold each complete family
 into one row (`KeybindOverlayGrouping.workspaceRun`); a family with a
 customized key is listed bind by bind.
+
+## Shortcut conflicts
+
+Every chord recorder (the Keys tab editor and the app launcher sheet) asks
+`KeyConflict.check` before Save. A taken chord can't be saved, and the caption
+says what holds it: "Taken by Hypr+3: Switch to Workspace 3", "Taken by macOS:
+Show Spotlight search", or "Taken by a macOS shortcut" when the holder has no
+name we trust. The checks run in this order:
+
+1. A key on its own needs Hypr, Control, Option or Command. Bare F-keys pass.
+2. Another HyprMac bind on the same chord.
+3. A macOS shortcut that is on. A Hypr chord can't clash unless the Hypr key is
+   a real modifier (left Command and so on); then it stands in for that
+   modifier.
+
+Only a new chord, or one the user changed, is checked. Keeping the edited
+bind's chord never blocks, and saved binds are never rewritten.
+
+`Core/Input/SystemShortcuts.swift` reads macOS shortcuts with
+`CopySymbolicHotKeys`, keeping entries that are on and have a key. It reads
+again when a sheet opens and when HyprMac becomes active. The API gives no
+names, so a chord is named from `com.apple.symbolichotkeys` (shortcuts the user
+moved or turned off) and the `named` table of default chords. Each id in that
+table was checked on macOS 15.8.3 by turning it off and on and watching its
+API entry flip; names are the ones System Settings shows. Shortcuts that need
+the Globe key get no default chord: a recorder can't produce Globe, and on
+arrows WindowServer stores Globe+Control+arrow the same as Control+arrow. A
+fixed list adds the app menu chords (Quit, Close Window, Copy, Lock Screen,
+Force Quit and so on).
+
+If `CopySymbolicHotKeys` fails, the read returns nil, the failure is logged
+(`input`, notice), the sheet shows a muted line, and only HyprMac binds are
+checked. Another app's global hotkeys (Raycast, Alfred) and the front app's own
+menu shortcuts can't be read; macOS has no API for either.
 
 ## Run a command
 
@@ -821,10 +930,11 @@ Synced over iCloud when sync is on.
 | `focusFollowsMouse` | boolean | — | `true` | Mouse → Focus |
 | `mouseHoverPollHz` | integer (Hz) | 60, 120, 240; other values show as Custom, below 30 runs at 30 | 120 | Mouse → Focus → Hover speed |
 | `keepCursorOnWorkspaceSwitch` | boolean | — | `false` | Mouse → Pointer |
-| `keepFloatingWindowsInFront` | boolean | — | `false`; onboarding preselects it on, What's New offers Turn On | Tiling → Floating windows |
+| `keepFloatingWindowsInFront` | boolean | — | `false`; onboarding preselects it on, 0.29.0's What's New offered Turn On | Tiling → Floating windows |
 | `excludedBundleIDs` | array of bundle IDs | — | `com.apple.FaceTime`, `com.apple.systempreferences` | Tiling → Float and tile rules (Always float an app) |
-| `floatingRules` | array of rules | see "Float and tile rules" | none | Tiling → Float and tile rules, the menu bar, Hypr+I |
+| `floatingRules` | array of rules | see "Float and tile rules" | none | Tiling → Float and tile rules, Hypr+I |
 | `windowRules` | array of rules | see "Window rules" | none | Workspaces → Pin apps |
+| `scratchpads` | array of `{id, name}` | see "Custom scratchpads (config)" | none | Workspaces → Scratchpads |
 | `workspaceNames` | object, `"1"`…`"10"` → name | non-empty names | none | Workspaces → Names |
 | `restoreLayoutOnLaunch` | boolean | — | `false` | General → Startup |
 | `overlayAppearance` | string | `system`, `light`, `dark` | `system` | Appearance → Overlays → Overlay look |
@@ -843,8 +953,8 @@ Synced over iCloud when sync is on.
 | `dimIntensity` | number, 0–1 | 0–0.27; higher is file only | 0.135 | Appearance → Dimming → Amount |
 | `chromeFadeDurationSec` | number (s) | 0–1 | 0.13 | Appearance → Windows → Fade duration |
 | `windowCornerRadius` | number (pt) | 0–32 | none (16 on macOS 26 and later, 10 before) | Appearance → Windows → Window corner rounding |
-| `scratchpadTileByDefault` | boolean | — | `true` | Workspaces → Scratchpad → Tile windows in the scratchpad |
-| `scratchpadRegionInset` | number, fraction | 0–0.15 | 0.06 | Workspaces → Scratchpad → Scratchpad margin |
+| `scratchpadTileByDefault` | boolean | — | `true` | Workspaces → Scratchpads → Layout → Tile windows in scratchpads |
+| `scratchpadRegionInset` | number, fraction | 0–0.15 | 0.06 | Workspaces → Scratchpads → Layout → Scratchpad margin |
 | `showMenuBarIndicator` | boolean | — | `true` | Legacy. File only; read once to pick the first menu bar style, then ignored |
 
 Corners and window borders at once (`focusBracketStyle` `rounded` with

@@ -130,7 +130,7 @@ final class WindowPlacement {
         // that AX omits, and globally sort with newly discovered windows.
         let excludedWids = stateCache.floatingWindowIDs
             .union(stateCache.hiddenWindowIDs)
-            .union(scratchpad.members)
+            .union(scratchpad.allMembers)
         let tilingWids = RetileAllPlanner.eligibleWindowIDs(
             workspaceAssignments: workspaceManager.regularWorkspaceWindowIDs(),
             discoveredWindowIDs: allWids,
@@ -180,10 +180,11 @@ final class WindowPlacement {
     /// window on a disabled monitor stays there.
     private func placeScratchpadPins(_ allWindows: [HyprWindow]) {
         guard !config.windowRules.isEmpty else { return }
-        for window in allWindows where actionDispatcher.isPinnedToScratchpad(window) {
-            guard !stateCache.hiddenWindowIDs.contains(window.windowID),
+        for window in allWindows {
+            guard let target = actionDispatcher.homeScratchpad(for: window),
+                  !stateCache.hiddenWindowIDs.contains(window.windowID),
                   displayManager.screen(for: window).map(workspaceManager.isMonitorDisabled) != true else { continue }
-            scratchpad.adoptPinned(window, summon: false)
+            scratchpad.adoptPinned(window, into: target, summon: false)
         }
     }
 
@@ -252,7 +253,7 @@ final class WindowPlacement {
             // a floater the change just hid keeps its frame for the next
             // reveal. one parked earlier already has a saved frame, and its
             // old park spot may now read on-screen, so it must not replace it
-            if ws != ScratchpadController.workspace, stateCache.floatingWindowIDs.contains(w.windowID),
+            if !ScratchpadID.isScratchpad(ws), stateCache.floatingWindowIDs.contains(w.windowID),
                workspaceManager.savedFloatingFrame(for: w.windowID) == nil {
                 workspaceManager.saveFloatingFrame(w)
             }
@@ -268,7 +269,7 @@ final class WindowPlacement {
         let screens = displayManager.screens.map { displayManager.cgRect(for: $0) }
         for w in allWindows where stateCache.floatingWindowIDs.contains(w.windowID) {
             guard let ws = workspaceManager.workspaceFor(w.windowID),
-                  ws != ScratchpadController.workspace,
+                  !ScratchpadID.isScratchpad(ws),
                   workspaceManager.isWorkspaceVisible(ws),
                   let frame = w.frame
             else { continue }

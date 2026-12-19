@@ -15,6 +15,7 @@ final class KeybindEditorViewModel: ObservableObject {
     @Published var bundleIDParam = "com.apple.Terminal"
     @Published var commandLabelParam = ""
     @Published var commandParam = ""
+    @Published var scratchpadParam = ScratchpadID.firstCustom
 
     @Published var recordedKeyCode: UInt16 = 0
     @Published var useHypr = true
@@ -43,6 +44,7 @@ final class KeybindEditorViewModel: ObservableObject {
         case cycleWorkspace         = "Cycle Workspace"
         case toggleScratchpad       = "Toggle Scratchpad"
         case moveToScratchpad       = "Send to Scratchpad"
+        case toggleCustomScratchpad = "Toggle Custom Scratchpad"
         case resizeDirection        = "Resize Direction"
         case toggleTiling           = "Pause / Resume Tiling"
         case toggleSingleScreen     = "Toggle Single Screen"
@@ -54,6 +56,13 @@ final class KeybindEditorViewModel: ObservableObject {
         case showWindowRules        = "Show Window Rules"
     }
 
+    /// The action picker's list. A custom scratchpad toggle is listed only
+    /// while it is the bind being edited, so its chord can change without
+    /// losing the action. Scratchpad keys are made on the scratchpad's card.
+    var pickerChoices: [ActionChoice] {
+        ActionChoice.allCases.filter { $0 != .toggleCustomScratchpad || $0 == selectedAction }
+    }
+
     /// nil unless the command action is selected and its line is unusable
     var commandValidationError: CommandRunner.ValidationError? {
         selectedAction == .runCommand ? CommandRunner.validate(commandParam) : nil
@@ -63,11 +72,15 @@ final class KeybindEditorViewModel: ObservableObject {
 
     var canSave: Bool { recordedKeyCode != 0 && commandValidationError == nil }
 
-    /// another bind already on the recorded chord. saving would put two binds
-    /// on one chord, which the keys list cannot tell apart.
-    func conflict(in binds: [Keybind], editing original: Keybind?) -> Keybind? {
+    /// what already holds the recorded chord, a HyprMac bind or a macOS
+    /// shortcut. see KeyConflict.check
+    func conflict(in binds: [Keybind], editing original: Keybind?,
+                  system: [SystemShortcut]?, hyprKey: HyprKey) -> KeyConflict? {
         guard recordedKeyCode != 0 else { return nil }
-        return binds.conflict(with: buildKeybind(), editing: original)
+        let bind = buildKeybind()
+        return KeyConflict.check(keyCode: bind.keyCode, modifiers: bind.modifiers,
+                                 editing: original, binds: binds,
+                                 system: system, hyprKey: hyprKey)
     }
 
     func load(_ bind: Keybind?) {
@@ -98,6 +111,7 @@ final class KeybindEditorViewModel: ObservableObject {
         case .cycleWorkspace(let d):         selectedAction = .cycleWorkspace;         workspaceParam = d
         case .toggleScratchpad:              selectedAction = .toggleScratchpad
         case .moveToScratchpad:              selectedAction = .moveToScratchpad
+        case .toggleCustomScratchpad(let id): selectedAction = .toggleCustomScratchpad; scratchpadParam = id
         case .resizeDirection(let d):        selectedAction = .resizeDirection;       directionParam = d
         case .toggleTiling:                  selectedAction = .toggleTiling
         case .toggleSingleScreen:            selectedAction = .toggleSingleScreen
@@ -139,6 +153,7 @@ final class KeybindEditorViewModel: ObservableObject {
         case .cycleWorkspace:         action = .cycleWorkspace(workspaceParam)
         case .toggleScratchpad:       action = .toggleScratchpad
         case .moveToScratchpad:       action = .moveToScratchpad
+        case .toggleCustomScratchpad: action = .toggleCustomScratchpad(scratchpadParam)
         case .resizeDirection:        action = .resizeDirection(directionParam)
         case .toggleTiling:           action = .toggleTiling
         case .toggleSingleScreen:     action = .toggleSingleScreen

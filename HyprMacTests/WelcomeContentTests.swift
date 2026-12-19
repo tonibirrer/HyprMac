@@ -3,21 +3,48 @@ import XCTest
 import Carbon
 
 final class WelcomeContentTests: XCTestCase {
-    func testWhatsNewDescribesOnlyThe0291Changes() {
-        let features = WhatsNewFeatures.features(updatesManagedExternally: false)
+    func testWhatsNewDescribesOnlyThe0300Changes() {
+        let features = WhatsNewFeatures.current
 
-        XCTAssertEqual(features.map(\.title), ["A Beta Channel"])
-        XCTAssertEqual(features.compactMap(\.credit), [])
-        // one button: Turn On for beta updates
-        XCTAssertEqual(features.compactMap { $0.action?.title }, ["Turn On"])
-        XCTAssertTrue(features[0].description.contains("stable"))
-        // Nix and other managers never get the switch
-        let managed = WhatsNewFeatures.features(updatesManagedExternally: true)
-        XCTAssertEqual(managed.map(\.title), ["A Beta Channel"])
-        XCTAssertNil(managed[0].action)
-        XCTAssertTrue(managed[0].description.contains("hyprmac@beta"))
-        XCTAssertTrue(managed[0].description.contains("hyprmac-beta"))
+        XCTAssertEqual(features.map(\.title), ["Custom Scratchpads", "Experimental Switches", "Menu Bar Numbers", "Fixes"])
+        XCTAssertEqual(features.compactMap(\.credit), ["nasrullo-m and gtkatakura", "nasrullo-m", "Amin-El-Sayed"])
+        XCTAssertEqual(features[0].tint, .magenta)
+        // Set One Up for custom scratchpads, Show Switches for the Experimental card
+        XCTAssertEqual(features.compactMap { $0.action?.title }, ["Set One Up", "Show Switches"])
+        XCTAssertTrue(features[0].description.contains("taken key"), "the shortcut checker rides on the scratchpads row")
+        XCTAssertTrue(features[3].description.contains("0.28.0"))
         XCTAssertEqual(WelcomeContent.productURL.absoluteString, "https://hyprmac.app/")
+    }
+
+    // Show Switches opens Settings at the Experimental card and stays a button
+    func testShowSwitchesOpensSettingsAtExperimental() {
+        var opened = 0
+        let action = WhatsNewFeatures.openExperimental(open: { opened += 1 })
+        XCTAssertFalse(action.isDone())
+        action.perform()
+        action.perform()
+        XCTAssertEqual(opened, 2)
+        XCTAssertFalse(action.isDone(), "showing the switches flips none of them")
+    }
+
+    // Set One Up opens Settings at the scratchpads, and is done once one exists
+    func testSetOneUpOpensSettingsAndIsDoneOnceAScratchpadExists() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = ConfigStore(localConfigURL: dir.appendingPathComponent("config.json"),
+                                monitorConfigURL: dir.appendingPathComponent("monitors.json"),
+                                iCloudRootURL: dir.appendingPathComponent("icloud"))
+        let config = UserConfig(store: store, iCloudSyncEnabled: false, showDockIcon: false, repairsOnLaunch: false)
+        var opened = 0
+        let action = WhatsNewFeatures.setUpScratchpad(config: config, open: { opened += 1 })
+        XCTAssertFalse(action.isDone())
+        action.perform()
+        XCTAssertEqual(opened, 1)
+        XCTAssertFalse(action.isDone(), "opening Settings alone sets nothing up")
+        _ = config.addScratchpad(named: "Terminal")
+        XCTAssertTrue(action.isDone())
+        XCTAssertEqual(action.doneTitle, "Set Up")
     }
 
     // Turn On flips Get beta updates, which resets the updater's cycle

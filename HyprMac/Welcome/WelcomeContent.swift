@@ -36,20 +36,34 @@ struct WhatsNewAction {
 
 enum WhatsNewFeatures {
     // update this before each release — see docs/release.md
-    static let current: [WhatsNewFeature] = features(updatesManagedExternally: RuntimeVariant.updatesManagedExternally)
-
-    static func features(updatesManagedExternally: Bool) -> [WhatsNewFeature] {
-        [
-            WhatsNewFeature(
-                icon: "testtube.2",
-                title: "A Beta Channel",
-                description: updatesManagedExternally
-                    ? "New features now go to a beta first, and the regular version moves more slowly. To try them early, Homebrew has hyprmac@beta and Nix has hyprmac-beta."
-                    : "New features now go to a beta first, and the regular version moves more slowly. Turn on beta updates to try them early, or leave them off to stay on stable.",
-                action: updatesManagedExternally ? nil : getBetaUpdates()
-            ),
-        ]
-    }
+    static let current: [WhatsNewFeature] = [
+        WhatsNewFeature(
+            icon: "tray.2",
+            title: "Custom Scratchpads",
+            description: "Give an app its own scratchpad and key. The key opens the app and shows or hides its windows. Key recorders now say what holds a taken key.",
+            tint: .magenta,
+            action: setUpScratchpad()
+        ),
+        WhatsNewFeature(
+            icon: "testtube.2",
+            title: "Experimental Switches",
+            description: "Two changes to try: focus returns to the window you left on a workspace, and Hypr+Shift+arrow swaps across monitors. On in betas.",
+            credit: "nasrullo-m and gtkatakura",
+            action: openExperimental()
+        ),
+        WhatsNewFeature(
+            icon: "menubar.rectangle",
+            title: "Menu Bar Numbers",
+            description: "The Full style shows plain numbers, and an S in a square marks the scratchpad. Floating windows have no marks. Window rules moved to Hypr+I.",
+            credit: "nasrullo-m"
+        ),
+        WhatsNewFeature(
+            icon: "wrench.and.screwdriver",
+            title: "Fixes",
+            description: "The color swatches open the color picker again, broken since 0.28.0. The Hypr corner brackets leave the old window at once. A launching app no longer freezes HyprMac.",
+            credit: "Amin-El-Sayed"
+        ),
+    ]
 }
 
 extension WhatsNewFeatures {
@@ -66,6 +80,40 @@ extension WhatsNewFeatures {
                 config.keepFloatingWindowsInFront = true
             },
             doneDetail: { AnyView(WhatsNewScreenRecordingStatus(access: access)) })
+    }
+}
+
+extension WhatsNewFeatures {
+    /// Opens Settings → Workspaces at the scratchpads. Done once one exists.
+    static func setUpScratchpad(config: UserConfig = .shared,
+                                open: @escaping () -> Void = {
+                                    SettingsWindow.show(.workspaces, at: .scratchpads)
+                                }) -> WhatsNewAction {
+        WhatsNewAction(
+            title: "Set One Up",
+            doneTitle: "Set Up",
+            isDone: { !config.scratchpads.isEmpty },
+            perform: {
+                hyprLog(.notice, .lifecycle, "what's new: opened settings at scratchpads")
+                open()
+            })
+    }
+}
+
+extension WhatsNewFeatures {
+    /// Opens Settings → Advanced at the Experimental card. Never done: the
+    /// switches are on in betas already, so the button only shows them.
+    static func openExperimental(open: @escaping () -> Void = {
+                                     SettingsWindow.show(.advanced, at: .experimental)
+                                 }) -> WhatsNewAction {
+        WhatsNewAction(
+            title: "Show Switches",
+            doneTitle: "Shown",
+            isDone: { false },
+            perform: {
+                hyprLog(.notice, .lifecycle, "what's new: opened settings at experimental")
+                open()
+            })
     }
 }
 

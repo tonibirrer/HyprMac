@@ -183,7 +183,8 @@ final class TilingEngineVerifiedLayoutTests: XCTestCase {
     }
 
     /// fork: a reveal from the hide corner has no rollback target, so an
-    /// AX timeout used to leave the window parked with no retry
+    /// AX timeout used to leave the window parked with no retry. Upstream's
+    /// retry of a timed-out arrival (v0.30) covers it; these pin that.
     func testATimedOutRevealFromTheHideCornerGetsTheRelaxedRetry() {
         let fixture = timeoutRecoveryFixture(mode: .positionTimeout,
                                              original: CGRect(x: 3439, y: 1347, width: 640, height: 933))
@@ -585,7 +586,7 @@ final class TilingEngineVerifiedLayoutTests: XCTestCase {
             case .tileWindows:
                 engine.tileWindows([first, second], onWorkspace: 1, screen: screen)
             case .tileScratchpad:
-                _ = engine.tileScratchpad([first, second], screen: screen, in: rect)
+                _ = engine.tileScratchpad([first, second], id: .main, screen: screen, in: rect)
             case .tileWindowsWithNewcomer:
                 let third = makeWindow(id: entryPoint.baseID + 2)
                 // inside the screen's usable frame whatever the display

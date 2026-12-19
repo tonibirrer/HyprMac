@@ -197,11 +197,6 @@ class TilingEngine {
     /// reconcile path.
     static let revalidationBypassBefore: UInt64 = .max
 
-    /// Pseudo-workspace the scratchpad layer's tree lives on. Matches
-    /// `ScratchpadController.workspace`; kept local so the engine has no
-    /// dependency on the controller.
-    static let scratchpadWorkspace = 0
-
     private var trees: [TilingKey: BSPTree] = [:]
     /// Region each scratchpad tree was last tiled into. See `layoutRect`.
     private var scratchpadRegions: [TilingKey: CGRect] = [:]
@@ -788,6 +783,12 @@ class TilingEngine {
         existingTree(forWorkspace: workspace, screen: screen)?.allWindows.map(\.windowID) ?? []
     }
 
+    /// The tree's own objects for `(workspace, screen)`, for a keyboard pick
+    /// that must not ask any app. Read-only.
+    func windows(inTreeForWorkspace workspace: Int, screen: NSScreen) -> [HyprWindow] {
+        existingTree(forWorkspace: workspace, screen: screen)?.allWindows ?? []
+    }
+
     // MARK: - layout persistence
 
     /// Every window in any tree for `workspace`, on any screen. Read-only.
@@ -1159,8 +1160,8 @@ class TilingEngine {
                     snapshot, into: target.drop, pointer: pointer, swapRequested: swapRequested,
                     releaseFrame: releaseFrame, currentContext: currentContext,
                     configuration: target.configuration,
-                    positionFirst: { standing, layouts, rect in
-                        self.positionFirstWindowIDs(standing, layouts: layouts, destination: rect)
+                    crossing: { standing, layouts, rect in
+                        self.crossingWrites(standing, layouts: layouts, destination: rect)
                     })
             }
         } else {
@@ -1299,13 +1300,13 @@ class TilingEngine {
         func decline(_ reason: String) -> Result<CrossMonitorTarget, CrossMonitorDecline> {
             .failure(CrossMonitorDecline(reason: reason))
         }
-        guard snapshot.context.workspace != Self.scratchpadWorkspace else {
+        guard !ScratchpadID.isScratchpad(snapshot.context.workspace) else {
             return decline("the source is the scratchpad")
         }
         guard let release = releaseLocation() else {
             return decline("no release location (see the refusal above)")
         }
-        guard release.workspace != Self.scratchpadWorkspace else {
+        guard !ScratchpadID.isScratchpad(release.workspace) else {
             return decline("the release workspace is the scratchpad")
         }
         // linked monitors: the other screen shows the same workspace, in a tree of its own
@@ -1495,11 +1496,11 @@ class TilingEngine {
         // misses it and the window ends up duplicated across two trees, feeding
         // intendedTileRects a wrong-monitor rect and scrambling directional focus.
         for key in trees.keys {
-            // scratchpad (ws 0) tree has no static home (homeScreenForWorkspace(0)
-            // is nil) so it would land in orphans and get destroyed on every
+            // a scratchpad tree has no static home (homeScreenForWorkspace is
+            // nil for it) so it would land in orphans and get destroyed on every
             // display change / wake. leave it alone — the next show() reconciles
-            // it (tileScratchpad clears any stale (0, deadScreen) tree).
-            if key.workspace == Self.scratchpadWorkspace { continue }
+            // it (tileScratchpad clears that scratchpad's tree on a dead screen).
+            if ScratchpadID.isScratchpad(key.workspace) { continue }
             // linked mode: every enabled screen is a valid home, so a tree
             // is only stale when it sits on none of them
             let homes = homeScreensForWorkspace(key.workspace)
@@ -1657,7 +1658,7 @@ class TilingEngine {
     /// member back, so restoration uses the whole monitor, as tileScratchpad
     /// does. nil for every other key.
     private func scratchpadRestorationFrame(for key: TilingKey) -> CGRect? {
-        guard key.workspace == Self.scratchpadWorkspace,
+        guard ScratchpadID.isScratchpad(key.workspace),
               let screen = displayManager.screens.first(where: {
                   TilingKey(workspace: key.workspace, screen: $0) == key
               }) else { return nil }
@@ -1990,10 +1991,12 @@ class TilingEngine {
     }
 
     private func runFirstPass(_ attempt: VerifiedAttempt) -> FrameReadbackPoller.Result {
-        let positionFirstIDs = positionFirstWindowIDs(attempt.originalFrames, layouts: attempt.firstLayouts,
-                                                      destination: attempt.rect)
+        let crossing = crossingWrites(attempt.originalFrames, layouts: attempt.firstLayouts,
+                                      destination: attempt.rect)
+        let positionFirstIDs = crossing.positionFirst
         let inPlaceStaging = inPlaceStagingOrigins(attempt.originalFrames, layouts: attempt.firstLayouts,
                                                    destination: attempt.rect)
+            .merging(crossing.inPlaceStaging, uniquingKeysWith: { first, _ in first })
         // the first pass gets the captured originals: a layout every window
         // already stands on is accepted from them, without a write
         return !positionFirstIDs.isEmpty || !inPlaceStaging.isEmpty
@@ -2007,12 +2010,8 @@ class TilingEngine {
                                                                 screens: displayManager.screens.map {
                                                                     displayManager.cgRect(for: $0)
                                                                 }),
-                                                            stagingOrigins: Self.stagingOrigins(
-                                                                originals: attempt.originalFrames,
-                                                                targets: attempt.firstLayouts.filter {
-                                                                    positionFirstIDs.contains($0.0.windowID)
-                                                                }.map { ($0.0.windowID, $0.1) },
-                                                                destination: attempt.rect),
+                                                            stagingOrigins: crossing.staging,
+                                                            crossingSizes: crossing.crossingSizes,
                                                             inPlaceStagingOrigins: inPlaceStaging,
                                                             usableFrame: attempt.rect, gap: gapSize,
                                                             generation: attempt.generation,
@@ -2100,15 +2099,15 @@ class TilingEngine {
     /// for that, otherwise roll back.
     private func finishRefusedAttempt(_ terminal: TerminalPass, _ attempt: VerifiedAttempt) -> LayoutApplicationOutcome {
         let generation = attempt.generation, windows = attempt.windows
-        let terminalResult = terminal.result
-        let candidateProgress = FrameSizingProgressReport(candidate: terminalResult.progress)
+        var terminalResult = terminal.result
+        var candidateProgress = FrameSizingProgressReport(candidate: terminalResult.progress)
         guard layoutGeneration == generation else {
             return .degraded(candidateReason: .superseded, restorationReason: nil,
                              restorationAttempted: false,
                              actualFrames: terminalResult.actualFrames,
                              progress: candidateProgress)
         }
-        let reason = terminalResult.verdict.failure ?? .attemptsExhausted
+        var reason = terminalResult.verdict.failure ?? .attemptsExhausted
         hyprLog(.notice, .tiling, "verified layout candidate failed: reason=\(reason.trace)"
                 + " phase=\(terminalResult.progress.phase.rawValue)"
                 + Self.offTargetTrace(terminal.layouts, actual: terminalResult.actualFrames)
@@ -2130,6 +2129,29 @@ class TilingEngine {
                              actualFrames: terminalResult.actualFrames,
                              progress: kept)
         }
+        // a window arriving from another screen waits out a busy app and
+        // is written again before anything rolls back
+        var retriedBeforeRollback = false
+        if let retry = retryBeforeRollback(reason, terminal, attempt) {
+            if case .accepted = retry.verdict {
+                terminal.adopt()
+                hyprLog(.notice, .tiling, "verified layout AX timeout retry accepted")
+                return .accepted(actualFrames: retry.actualFrames,
+                                 progress: FrameSizingProgressReport(candidate: retry.progress))
+            }
+            retriedBeforeRollback = true
+            terminalResult = retry
+            candidateProgress = FrameSizingProgressReport(candidate: retry.progress)
+            reason = retry.verdict.failure ?? .attemptsExhausted
+            hyprLog(.notice, .tiling, "verified layout AX timeout retry refused: reason=\(reason.trace)"
+                    + Self.offTargetTrace(terminal.layouts, actual: retry.actualFrames))
+            guard layoutGeneration == generation else {
+                return .degraded(candidateReason: .superseded, restorationReason: nil,
+                                 restorationAttempted: false,
+                                 actualFrames: retry.actualFrames,
+                                 progress: candidateProgress)
+            }
+        }
         let leftInPlace: Set<CGWindowID>
         switch RollbackPlan.make(originalFrames: attempt.originalFrames, newcomerIDs: attempt.newcomerIDs,
                                  restorationFrame: attempt.restorationFrame,
@@ -2138,22 +2160,6 @@ class TilingEngine {
             // an original parked off the usable frame is not a restoration
             // target, so the candidate writes stay where they landed. the
             // tree keeps its prior ratios: nothing here was verified
-            // fork: a reveal from the hide corner always ends here, so the
-            // one longer retry an AX timeout gets runs without a rollback.
-            // without it every window after the slow one stayed parked
-            // (2026-12-01: Zen answered late after a 2x→1x hop on every
-            // switch, and Mattermost behind it never came back)
-            if terminalResult.progress.phase == .candidate,
-               terminalResult.progress.timeoutShapedCannotComplete,
-               reason.isDirectCannotComplete,
-               let relaxedPoller = laterPass(attempt.scaleChanges.isEmpty
-                                                 ? timeoutRecoveryPoller
-                                                 : timeoutRecoveryPoller.withScaleChangeBudget(),
-                                             "AX timeout recovery", budget: attempt.budget) {
-                return retryAfterAXTimeout(reason, attempt, poller: relaxedPoller,
-                                           restorationPoller: relaxedPoller,
-                                           originals: [], parkedOriginalID: invalidOriginalID)
-            }
             return .degraded(candidateReason: reason,
                              restorationReason: .outsideUsableFrame(invalidOriginalID),
                              restorationAttempted: false,
@@ -2177,15 +2183,16 @@ class TilingEngine {
         // the safety net keeps its own deadline, whatever the passes before
         // it spent: see `PassBudget`
         let restorationPoller = restoresAcrossScales ? attempt.scalePoller : readbackPoller
-        let restored = restorationPoller.applyRestoration(originals, usableFrame: attempt.restorationFrame,
-                                                          gap: gapSize, generation: generation)
+        let order = restorationWriteOrder(originals, sentTo: terminal.layouts,
+                                          written: terminalResult.progress.possiblyWritten)
+        let restored = restore(originals, poller: restorationPoller, order: order, attempt: attempt)
         var progress = candidateProgress
         progress.restoration = restored.progress
         progress.restorationOverlaps = restored.overlaps
         if case .accepted = restored.verdict {
             let relaxedScalePoller = attempt.scaleChanges.isEmpty
                 ? timeoutRecoveryPoller : timeoutRecoveryPoller.withScaleChangeBudget()
-            if terminalResult.progress.phase == .candidate,
+            if !retriedBeforeRollback, terminalResult.progress.phase == .candidate,
                terminalResult.progress.timeoutShapedCannotComplete,
                reason.isDirectCannotComplete,
                layoutGeneration == generation,
@@ -2207,16 +2214,11 @@ class TilingEngine {
 
     /// A rollback that verified after what looks like an AX timeout: one
     /// more try on the longer budget, with its own rollback.
-    ///
-    /// `parkedOriginalID` (fork): the originals stood at the hide corner,
-    /// so nothing was rolled back and a refused retry is not rolled back
-    /// either: that would hide the windows it did place again.
     private func retryAfterAXTimeout(_ reason: FrameSizingFailure, _ attempt: VerifiedAttempt,
                                      poller relaxedPoller: FrameReadbackPoller,
                                      restorationPoller relaxedRestorationPoller: FrameReadbackPoller,
-                                     originals: [(HyprWindow, CGRect)],
-                                     parkedOriginalID: CGWindowID? = nil) -> LayoutApplicationOutcome {
-        let generation = attempt.generation, rect = attempt.rect, firstLayouts = attempt.firstLayouts
+                                     originals: [(HyprWindow, CGRect)]) -> LayoutApplicationOutcome {
+        let generation = attempt.generation, firstLayouts = attempt.firstLayouts
         hyprLog(.notice, .tiling, "verified layout AX timeout recovery: reason=\(reason) ids="
                 + "[" + attempt.windows.map { String($0.windowID) }.joined(separator: ", ") + "]")
         // a pass like any other: what it reads back about a floor is
@@ -2227,15 +2229,7 @@ class TilingEngine {
         // first pass did, or the retry sizes it in place and is clamped
         let standing = Dictionary(originals.map { ($0.0.windowID, $0.1) },
                                   uniquingKeysWith: { first, _ in first })
-        let inPlaceStaging = inPlaceStagingOrigins(standing, layouts: firstLayouts, destination: rect)
-        let retry = inPlaceStaging.isEmpty
-            ? applyLayout(firstLayouts, usableFrame: rect, generation: generation,
-                          poller: relaxedPoller)
-            : reconcile(relaxedPoller.applyWorkspaceReveal(firstLayouts, positionFirstWindowIDs: [],
-                                                           inPlaceStagingOrigins: inPlaceStaging,
-                                                           usableFrame: rect, gap: gapSize,
-                                                           generation: generation),
-                        generation: generation)
+        let retry = timeoutRetry(firstLayouts, standing: standing, attempt: attempt, poller: relaxedPoller)
         if case .accepted = retry.verdict {
             // it wrote the first layouts, so it publishes their ratios
             adoptFirstRatios(attempt)
@@ -2256,17 +2250,10 @@ class TilingEngine {
                              actualFrames: retry.actualFrames,
                              progress: retryProgress)
         }
-        if let parkedOriginalID {
-            return .degraded(candidateReason: retryReason,
-                             restorationReason: .outsideUsableFrame(parkedOriginalID),
-                             restorationAttempted: false,
-                             actualFrames: retry.actualFrames,
-                             progress: retryProgress)
-        }
-        let retryRestoration = relaxedRestorationPoller.applyRestoration(
-            originals, usableFrame: attempt.restorationFrame, gap: gapSize,
-            generation: generation
-        )
+        let order = restorationWriteOrder(originals, sentTo: firstLayouts,
+                                          written: retry.progress.possiblyWritten)
+        let retryRestoration = restore(originals, poller: relaxedRestorationPoller, order: order,
+                                       attempt: attempt)
         retryProgress.restoration = retryRestoration.progress
         retryProgress.restorationOverlaps = retryRestoration.overlaps
         if case .accepted = retryRestoration.verdict {
@@ -2279,6 +2266,101 @@ class TilingEngine {
                          restorationAttempted: true,
                          actualFrames: retryRestoration.actualFrames,
                          progress: retryProgress)
+    }
+
+    /// `layouts` again on the timeout recovery's budget, written from where
+    /// the windows stood before the pass: a window crossing screens goes the
+    /// way the first pass sent it.
+    private func timeoutRetry(_ layouts: [(HyprWindow, CGRect)], standing: [CGWindowID: CGRect],
+                              attempt: VerifiedAttempt,
+                              poller: FrameReadbackPoller) -> FrameReadbackPoller.Result {
+        let rect = attempt.rect, generation = attempt.generation
+        let crossing = crossingWrites(standing, layouts: layouts, destination: rect)
+        let inPlaceStaging = inPlaceStagingOrigins(standing, layouts: layouts, destination: rect)
+            .merging(crossing.inPlaceStaging, uniquingKeysWith: { first, _ in first })
+        return inPlaceStaging.isEmpty && crossing.positionFirst.isEmpty
+            ? applyLayout(layouts, usableFrame: rect, generation: generation, poller: poller)
+            : reconcile(poller.applyWorkspaceReveal(layouts,
+                                                    positionFirstWindowIDs: crossing.positionFirst,
+                                                    stagingOrigins: crossing.staging,
+                                                    crossingSizes: crossing.crossingSizes,
+                                                    inPlaceStagingOrigins: inPlaceStaging,
+                                                    usableFrame: rect, gap: gapSize,
+                                                    generation: generation),
+                        generation: generation)
+    }
+
+    /// A timed-out candidate's one retry before any rollback, when the
+    /// window that timed out is arriving from another screen: a cross-screen
+    /// swap, Hypr+Ctrl+arrow, a move onto a visible workspace. It waits out
+    /// the busy app and writes the same frames again on the recovery's
+    /// budget, as a tiled drag does. nil when the pass does not qualify or
+    /// the budget has no room left.
+    ///
+    /// Rolled back at once instead, the rollback went to the same busy app.
+    /// Live (swap-retry.log): Orca timed out on a cross-screen position
+    /// write at 101 ms, the rollback timed out at 250 ms, the layout was
+    /// left degraded and the swap undone, and Orca answered 36 ms later. The
+    /// rollback-first recovery never ran: it needs a verified rollback.
+    private func retryBeforeRollback(_ reason: FrameSizingFailure, _ terminal: TerminalPass,
+                                     _ attempt: VerifiedAttempt) -> FrameReadbackPoller.Result? {
+        let failed = terminal.result
+        guard failed.progress.phase == .candidate, failed.progress.timeoutShapedCannotComplete,
+              reason.isDirectCannotComplete, layoutGeneration == attempt.generation else { return nil }
+        let arriving = reason.namedWindowIDs.contains { id in
+            attempt.originalFrames[id].map { !$0.isSubstantiallyVisible(on: attempt.rect, threshold: 0.5) }
+                ?? false
+        }
+        guard arriving else { return nil }
+        let pause = FrameSizingConfiguration.timeoutRetryPause
+        guard attempt.budget.forLaterPass(at: readbackPoller.now + pause) != nil else {
+            hyprLog(.notice, .tiling, "verified layout AX timeout retry skipped: no pass budget left")
+            return nil
+        }
+        readbackPoller.pause(pause)
+        let relaxedScalePoller = attempt.scaleChanges.isEmpty
+            ? timeoutRecoveryPoller : timeoutRecoveryPoller.withScaleChangeBudget()
+        guard layoutGeneration == attempt.generation,
+              let poller = laterPass(relaxedScalePoller, "AX timeout retry", budget: attempt.budget) else {
+            return nil
+        }
+        hyprLog(.notice, .tiling, "verified layout AX timeout retry: reason=\(reason.trace)"
+                + " pause=\(Int((pause * 1000).rounded()))ms ids=["
+                + terminal.layouts.map { String($0.0.windowID) }.joined(separator: ", ") + "]")
+        var retry = timeoutRetry(terminal.layouts, standing: attempt.originalFrames,
+                                 attempt: attempt, poller: poller)
+        retry.progress.possiblyWritten.formUnion(failed.progress.possiblyWritten)
+        return retry
+    }
+
+    /// A rollback, and when an app timed out on it, one more after a pause.
+    /// A rollback runs right after the write the app timed out on, while
+    /// the app may still be busy with it. Left failed, the windows stay on
+    /// candidate frames under the old tree.
+    private func restore(_ originals: [(HyprWindow, CGRect)], poller: FrameReadbackPoller,
+                         order: CrossingWrites, attempt: VerifiedAttempt) -> FrameReadbackPoller.Result {
+        let run = {
+            poller.applyRestoration(originals, usableFrame: attempt.restorationFrame,
+                                    gap: self.gapSize, generation: attempt.generation,
+                                    positionFirstWindowIDs: order.positionFirst,
+                                    stagingOrigins: order.staging,
+                                    crossingSizes: order.crossingSizes,
+                                    inPlaceStagingOrigins: order.inPlaceStaging)
+        }
+        let first = run()
+        guard let failure = first.verdict.failure, failure.isDirectCannotComplete,
+              first.progress.timeoutShapedCannotComplete,
+              layoutGeneration == attempt.generation else { return first }
+        let pause = FrameSizingConfiguration.timeoutRetryPause
+        hyprLog(.notice, .tiling, "verified layout rollback AX timeout: reason=\(failure.trace)"
+                + " — once more in \(Int((pause * 1000).rounded()))ms")
+        poller.pause(pause)
+        guard layoutGeneration == attempt.generation else { return first }
+        var second = run()
+        second.progress.possiblyWritten.formUnion(first.progress.possiblyWritten)
+        hyprLog(.notice, .tiling, "verified layout rollback retry "
+                + (second.verdict.failure.map { "refused: reason=\($0.trace)" } ?? "accepted"))
+        return second
     }
 
     /// Rebuild a private batch after its first write taught stricter minima.
@@ -2407,18 +2489,145 @@ class TilingEngine {
     /// instead: see `inPlaceStagingOrigins`.
     private func positionFirstWindowIDs(_ originals: [CGWindowID: CGRect],
                                         layouts: [(HyprWindow, CGRect)],
-                                        destination rect: CGRect) -> Set<CGWindowID> {
+                                        destination rect: CGRect,
+                                        phase: FrameSizingPhase = .candidate) -> Set<CGWindowID> {
         var ids = Set<CGWindowID>()
         for (window, target) in layouts {
             guard let original = originals[window.windowID],
                   !original.isSubstantiallyVisible(on: rect, threshold: 0.5) else { continue }
             let order = crossScreenWriteOrder(from: original, targetSize: target.size)
             hyprLog(.notice, .tiling, "write order: wid=\(window.windowID) \(order) "
+                    + (phase == .candidate ? "" : "phase=\(phase.rawValue) ")
                     + String(format: "target=%gx%g", Double(target.width), Double(target.height)))
             if case .sizeFirst = order { continue }
             ids.insert(window.windowID)
         }
         return ids
+    }
+
+    /// The rollback's write order for windows the refused pass sent to
+    /// another screen: each goes back the way a crossing candidate comes,
+    /// position-first and staged when its original size would be clamped by
+    /// the screen it was sent to (see `positionFirstWindowIDs`). Sized first
+    /// there, the portrait's 1874 tall window was cut to the ultrawide's
+    /// height, moved home, and its second size was still held to the
+    /// ultrawide's bottom edge: 1528 tall, and the rollback failed too.
+    ///
+    /// Where a window stands is where the pass sent it, not a read. On macOS
+    /// 27 a read right after a write can still show the old frame. A window
+    /// the pass never wrote still stands on its original.
+    private func restorationWriteOrder(_ originals: [(HyprWindow, CGRect)],
+                                       sentTo layouts: [(HyprWindow, CGRect)],
+                                       written: Set<CGWindowID>) -> CrossingWrites {
+        let sent = Dictionary(layouts.map { ($0.0.windowID, $0.1) }, uniquingKeysWith: { first, _ in first })
+        var writes = CrossingWrites()
+        for (window, original) in originals {
+            // only a window the pass sent to another screen than its own
+            guard written.contains(window.windowID), let standing = sent[window.windowID],
+                  let home = displayManager.screen(containingMostOf: original),
+                  let away = displayManager.screen(containingMostOf: standing), away != home else { continue }
+            writes.merge(crossingWrites([window.windowID: standing], layouts: [(window, original)],
+                                        destination: displayManager.cgRect(for: home), phase: .restoration))
+        }
+        return writes
+    }
+
+    /// How the windows crossing onto `rect` take their frames, decided from
+    /// where each stands: which move first (`positionFirstWindowIDs`), the
+    /// size each shrinks to before it moves (`crossingSizes`), where each is
+    /// staged on the way (`stagingOrigins`, from the size it carries), and
+    /// where a size-first one stands on its own screen while it is sized
+    /// (`crossingInPlaceStagingOrigins`). The candidate, its rollback, the
+    /// timeout retry and a drag across monitors all take it from here.
+    func crossingWrites(_ originals: [CGWindowID: CGRect], layouts: [(HyprWindow, CGRect)],
+                        destination rect: CGRect,
+                        phase: FrameSizingPhase = .candidate) -> CrossingWrites {
+        let ids = positionFirstWindowIDs(originals, layouts: layouts, destination: rect, phase: phase)
+        let sizes = crossingSizes(originals, layouts: layouts, positionFirst: ids)
+        return CrossingWrites(
+            positionFirst: ids,
+            staging: Self.stagingOrigins(originals: Self.carried(originals, sizes),
+                                         targets: layouts.filter { ids.contains($0.0.windowID) }
+                                             .map { ($0.0.windowID, $0.1) },
+                                         destination: rect),
+            crossingSizes: sizes,
+            inPlaceStaging: crossingInPlaceStagingOrigins(originals, layouts: layouts, positionFirst: ids,
+                                                          destination: rect))
+    }
+
+    /// The size each position-first window shrinks to where it stands,
+    /// before it moves: its old length on every axis where that is no
+    /// longer than its target's, its target's on the rest. Only a window
+    /// that stands on a screen and is longer than its target somewhere gets
+    /// one. A parked window keeps its old size until it moves: Ghostty
+    /// ignored a size written while it hung off every screen (issue #43).
+    ///
+    /// Shrunk first, every size write fits the screen the window stands on
+    /// when it goes out. The move puts the window wholly inside its target,
+    /// on its new screen, and the settle comes before the size that grows
+    /// it there. macOS 27 judges a size by the screen holding most of the
+    /// window. A 3424-wide ultrawide window, staged at the portrait's left
+    /// edge with its old width, still stood mostly on the ultrawide. It was
+    /// sized there to 1096x1429 against a 1064x1874 target, crossed only on
+    /// its second move, and its last size went out at once, still judged by
+    /// the ultrawide. Every swap onto the portrait was refused, and so was
+    /// the rollback that sent the other window back.
+    ///
+    /// Decided from where each window stands, never a read made after a
+    /// write: on macOS 27 that read can still show the old frame.
+    private func crossingSizes(_ originals: [CGWindowID: CGRect],
+                               layouts: [(HyprWindow, CGRect)],
+                               positionFirst: Set<CGWindowID>) -> [CGWindowID: CGSize] {
+        var sizes: [CGWindowID: CGSize] = [:]
+        for (window, target) in layouts {
+            guard positionFirst.contains(window.windowID), let original = originals[window.windowID],
+                  case .positionFirst = crossScreenWriteOrder(from: original, targetSize: target.size),
+                  let size = CrossScreenWriteOrder.crossingSize(from: original.size, to: target.size)
+            else { continue }
+            hyprLog(.debug, .tiling, "write order: wid=\(window.windowID) shrinks first "
+                    + String(format: "%gx%g -> %gx%g", Double(original.width), Double(original.height),
+                             Double(size.width), Double(size.height)))
+            sizes[window.windowID] = size
+        }
+        return sizes
+    }
+
+    /// Each window's original with the size it carries across the edge.
+    static func carried(_ originals: [CGWindowID: CGRect],
+                        _ sizes: [CGWindowID: CGSize]) -> [CGWindowID: CGRect] {
+        originals.reduce(into: [:]) { result, entry in
+            result[entry.key] = sizes[entry.key].map { CGRect(origin: entry.value.origin, size: $0) }
+                ?? entry.value
+        }
+    }
+
+    /// Where each size-first window crossing onto `destination` stands on
+    /// its own screen while it is sized, when its target fits that screen
+    /// but would hang off its right or bottom edge from where it stands
+    /// (see `CrossScreenWriteOrder.decideInPlace`). Sized from there, its
+    /// whole target lands before the move. Sized where it stood, it was
+    /// clamped at the edge, and its last size went out right after the move,
+    /// still judged by the screen it left.
+    private func crossingInPlaceStagingOrigins(_ originals: [CGWindowID: CGRect],
+                                               layouts: [(HyprWindow, CGRect)],
+                                               positionFirst: Set<CGWindowID>,
+                                               destination rect: CGRect) -> [CGWindowID: CGPoint] {
+        var origins: [CGWindowID: CGPoint] = [:]
+        for (window, target) in layouts {
+            guard !positionFirst.contains(window.windowID), let original = originals[window.windowID],
+                  !original.isSubstantiallyVisible(on: rect, threshold: 0.5),
+                  let source = writeOrderSource(for: original),
+                  case .sizeFirst = crossScreenWriteOrder(from: original, targetSize: target.size),
+                  let order = inPlaceWriteOrder(from: original, targetSize: target.size) else { continue }
+            let staged = CrossScreenWriteOrder.sourceStagingOrigin(from: original, targetSize: target.size,
+                                                                   source: source.usableFrame)
+            guard staged != original.origin else { continue }
+            hyprLog(.debug, .tiling, "write order: wid=\(window.windowID) \(order) crossing "
+                    + String(format: "target=%gx%g via=(%g,%g)", Double(target.width),
+                             Double(target.height), Double(staged.x), Double(staged.y)))
+            origins[window.windowID] = staged
+        }
+        return origins
     }
 
     /// Where each window that stays on `rect` stands while its size is
@@ -2470,23 +2679,35 @@ class TilingEngine {
 
     /// Where each position-first window moves before it is sized: its
     /// target origin pulled in just far enough that its old size stands
-    /// inside `destination`. Only windows that would hang off it, and whose
-    /// old size fits it at all, get one.
+    /// inside `destination`. On an axis the old size is longer than
+    /// `destination`, the window stands at that axis's near edge. Only
+    /// windows that would hang off it get one. A staged window is moved to
+    /// its target again after the size, so whatever the move did to its
+    /// origin is put right.
     /// A Ghostty window parked at the hide corner and moved to a bottom slot
     /// with its old 1708x950 hung below every screen and ignored both size
     /// writes, while the two parked beside it, whose old sizes stood on the
     /// screen, took theirs (issue #43).
+    /// A Messages window 1874 tall on the portrait, swapped onto the 1440
+    /// tall ultrawide at y=38, was pushed up to the menu bar at y=30 by the
+    /// move, because macOS keeps a window on its screen. The size then made
+    /// it 1296 tall, nothing moved it back down, and the swap was refused
+    /// 8 pt off three times running.
     static func stagingOrigins(originals: [CGWindowID: CGRect],
                                targets: [(CGWindowID, CGRect)],
                                destination: CGRect) -> [CGWindowID: CGPoint] {
+        // the near edge when the length can't stand inside the span
+        func pulledIn(_ origin: CGFloat, length: CGFloat, min lower: CGFloat, max upper: CGFloat) -> CGFloat {
+            max(lower, min(origin, upper - length))
+        }
         var origins: [CGWindowID: CGPoint] = [:]
         for (windowID, target) in targets {
-            guard let original = originals[windowID],
-                  original.width <= destination.width,
-                  original.height <= destination.height else { continue }
+            guard let original = originals[windowID] else { continue }
             let staged = CGPoint(
-                x: max(destination.minX, min(target.minX, destination.maxX - original.width)),
-                y: max(destination.minY, min(target.minY, destination.maxY - original.height)))
+                x: pulledIn(target.minX, length: original.width,
+                            min: destination.minX, max: destination.maxX),
+                y: pulledIn(target.minY, length: original.height,
+                            min: destination.minY, max: destination.maxY))
             if staged != target.origin { origins[windowID] = staged }
         }
         return origins
@@ -3492,8 +3713,8 @@ class TilingEngine {
         return sizes
     }
 
-    /// Tile scratchpad members into a caller-supplied `rect` on the layer's
-    /// `screen`, keyed on `TilingKey(workspace: 0, screen)`.
+    /// Tile scratchpad `id`'s members into a caller-supplied `rect` on the
+    /// layer's `screen`, keyed on `TilingKey(workspace: id.workspace, screen)`.
     ///
     /// Unlike `tileWindows`, the layout rect is passed in (the inset region
     /// inside the layer's monitor) rather than derived from
@@ -3504,13 +3725,14 @@ class TilingEngine {
     /// through the overflow-adopt path would loop back into the scratchpad.
     /// - Returns: the windows that didn't fit (stay floating members).
     @discardableResult
-    func tileScratchpad(_ windows: [HyprWindow], screen: NSScreen, in rect: CGRect) -> [HyprWindow] {
+    func tileScratchpad(_ windows: [HyprWindow], id: ScratchpadID, screen: NSScreen,
+                        in rect: CGRect) -> [HyprWindow] {
         let previousHold = passHeldIDs
         passHeldIDs = passHold(for: windows)
         defer { passHeldIDs = previousHold }
         let generation = beginLayoutGeneration()
         primeMinimumSizes(windows)
-        let key = TilingKey(workspace: Self.scratchpadWorkspace, screen: screen)
+        let key = TilingKey(workspace: id.workspace, screen: screen)
         let live = trees[key]
         let t = live?.deepClone() ?? newTree()
 
@@ -3546,8 +3768,9 @@ class TilingEngine {
         if publishes(outcome), layoutGeneration == generation {
             publish(t, over: live, key: key)
             // discard the old monitor's tree only once the destination holds
-            // the candidate frames
-            for other in trees.keys where other.workspace == Self.scratchpadWorkspace && other != key {
+            // the candidate frames. only this scratchpad's: another one's
+            // tree is its own
+            for other in trees.keys where other.workspace == key.workspace && other != key {
                 dropTree(other)
                 scratchpadRegions.removeValue(forKey: other)
             }
@@ -3561,7 +3784,7 @@ class TilingEngine {
     /// resizes, split toggles and retiles in the layer read it here, so
     /// they stay inside the region instead of spreading over the monitor.
     private func layoutRect(for key: TilingKey, screen: NSScreen) -> CGRect {
-        if key.workspace == Self.scratchpadWorkspace, let region = scratchpadRegions[key] {
+        if ScratchpadID.isScratchpad(key.workspace), let region = scratchpadRegions[key] {
             return region
         }
         return Self.insetBottom(Self.tilingRect(displayManager.cgRect(for: screen), outerPadding: outerPadding,
@@ -3580,11 +3803,11 @@ class TilingEngine {
         return rect.union(displayManager.cgRect(for: screen))
     }
 
-    /// Intended layout rects for the scratchpad layer's ws-0 tree, laid out in
-    /// the caller's `rect` (the inset region) rather than the full screen.
+    /// Intended layout rects for scratchpad `id`'s tree, laid out in the
+    /// caller's `rect` (the inset region) rather than the full screen.
     /// The controller reads these into `lastShownFrames`.
-    func scratchpadTileRects(screen: NSScreen, in rect: CGRect) -> [CGWindowID: CGRect] {
-        let key = TilingKey(workspace: Self.scratchpadWorkspace, screen: screen)
+    func scratchpadTileRects(id: ScratchpadID, screen: NSScreen, in rect: CGRect) -> [CGWindowID: CGRect] {
+        let key = TilingKey(workspace: id.workspace, screen: screen)
         guard let t = trees[key] else { return [:] }
         var out: [CGWindowID: CGRect] = [:]
         for (window, frame) in t.layout(in: rect, gap: gapSize, padding: outerPadding) {
@@ -3724,7 +3947,7 @@ class TilingEngine {
     @discardableResult
     func dropMisassignedMembers(workspaceFor: (CGWindowID) -> Int?) -> [CGWindowID] {
         var dropped: [CGWindowID] = []
-        for (key, t) in trees where key.workspace != Self.scratchpadWorkspace {
+        for (key, t) in trees where !ScratchpadID.isScratchpad(key.workspace) {
             let stale = t.allWindows.filter {
                 guard let assigned = workspaceFor($0.windowID) else { return false }
                 return assigned != key.workspace
@@ -3926,36 +4149,65 @@ class TilingEngine {
         case refused
     }
 
-    private func swapFit(_ a: HyprWindow, _ b: HyprWindow,
-                         onWorkspace workspace: Int, screen: NSScreen) -> SwapFit {
+    /// One side of a swap: the window and the `(workspace, screen)` tree it
+    /// tiles in. Both sides name the same tree for an ordinary swap.
+    private struct SwapSide {
+        let window: HyprWindow
+        let key: TilingKey
+        let screen: NSScreen
+        let tree: BSPTree
+    }
+
+    private func swapSide(_ window: HyprWindow, workspace: Int, screen: NSScreen) -> SwapSide {
         let key = TilingKey(workspace: workspace, screen: screen)
-        let t = tree(for: key)
+        return SwapSide(window: window, key: key, screen: screen, tree: tree(for: key))
+    }
+
+    /// Each distinct tree of a swap once: one for a same-tree swap, two
+    /// across screens.
+    private func swapTrees(_ a: SwapSide, _ b: SwapSide) -> [SwapSide] {
+        a.tree === b.tree ? [a] : [a, b]
+    }
+
+    /// Put each window on the other's leaf. On one tree this is `BSPTree.swap`.
+    private func exchangeLeaves(_ a: SwapSide, _ b: SwapSide) {
+        guard let nodeA = a.tree.root.find(a.window), let nodeB = b.tree.root.find(b.window) else { return }
+        nodeA.window = b.window
+        nodeB.window = a.window
+    }
+
+    private func swapFit(_ a: SwapSide, _ b: SwapSide) -> SwapFit {
+        let sides = swapTrees(a, b)
         // prime ALL tree windows, not just [a, b]. siblings still influence
         // whether adjustForMinSizes can resolve conflicts post-swap; if their
         // min sizes are stale or missing in the memory, the fit check produces
         // inconsistent rejections (e.g., a swap that should reject when a
         // sibling has a hard minimum sneaks through because its min wasn't
         // re-synced).
-        primeMinimumSizes(t.allWindows)
-        guard t.contains(a) && t.contains(b) else { return .refused }
+        for side in sides { primeMinimumSizes(side.tree.allWindows) }
+        guard a.tree.contains(a.window) && b.tree.contains(b.window) else { return .refused }
 
-        let snapshot = t.snapshot()
-        defer { t.restore(snapshot) }
+        let snapshots = sides.map { $0.tree.snapshot() }
+        defer { for (side, snapshot) in zip(sides, snapshots) { side.tree.restore(snapshot) } }
 
-        let rect = layoutRect(for: key, screen: screen)
         func trial() -> Bool {
-            t.restore(snapshot)
-            t.swap(a, b)
+            for (side, snapshot) in zip(sides, snapshots) { side.tree.restore(snapshot) }
+            exchangeLeaves(a, b)
             // clear userSetRatio + reset to 50/50 for the test layout: fit is judged
             // at default ratios. the real swap keeps its ratios and the verified
             // pass adjusts them.
-            t.root.clearUserSetRatios()
-            t.root.resetSplitRatios()
-            return layoutCanAccommodateKnownMinimums(t, rect: rect)
+            return sides.allSatisfy { side in
+                side.tree.root.clearUserSetRatios()
+                side.tree.root.resetSplitRatios()
+                return layoutCanAccommodateKnownMinimums(side.tree, rect: layoutRect(for: side.key, screen: side.screen))
+            }
         }
         if trial() { return .fits }
 
-        let bypass = revalidationBypass(incoming: [a.windowID, b.windowID], key: key)
+        var bypass: [CGWindowID: UInt64] = [:]
+        for side in sides {
+            bypass.merge(revalidationBypass(incoming: [a.window.windowID, b.window.windowID], key: side.key)) { $1 }
+        }
         return withMinimaBypass(bypass, trial) ? .revalidatable(bypass) : .refused
     }
 
@@ -3970,9 +4222,18 @@ class TilingEngine {
     /// min sizes still influence the post-swap fit decision.
     func canSwapWindows(_ a: HyprWindow, _ b: HyprWindow,
                         onWorkspace workspace: Int, screen: NSScreen) -> Bool {
-        if case .refused = swapFit(a, b, onWorkspace: workspace, screen: screen) {
-            return false
-        }
+        canSwapWindows(a, onWorkspace: workspace, screen: screen,
+                       with: b, onWorkspace: workspace, screen: screen)
+    }
+
+    /// `canSwapWindows` for two windows that may tile in different
+    /// `(workspace, screen)` trees: each side is judged on its own screen
+    /// with the other's window in its slot.
+    func canSwapWindows(_ a: HyprWindow, onWorkspace workspaceA: Int, screen screenA: NSScreen,
+                        with b: HyprWindow, onWorkspace workspaceB: Int, screen screenB: NSScreen) -> Bool {
+        let fit = swapFit(swapSide(a, workspace: workspaceA, screen: screenA),
+                          swapSide(b, workspace: workspaceB, screen: screenB))
+        if case .refused = fit { return false }
         return true
     }
 
@@ -3994,15 +4255,60 @@ class TilingEngine {
     /// moved.
     func swapWindowsOutcome(_ a: HyprWindow, _ b: HyprWindow, onWorkspace workspace: Int,
                             screen: NSScreen) -> LayoutApplicationOutcome? {
-        let fit = swapFit(a, b, onWorkspace: workspace, screen: screen)
-        if case .refused = fit { return nil }
-        return performSwap(a, b, fit: fit, onWorkspace: workspace, screen: screen)
+        swapWindowsOutcome(a, onWorkspace: workspace, screen: screen,
+                           with: b, onWorkspace: workspace, screen: screen)
     }
 
-    private func performSwap(_ a: HyprWindow, _ b: HyprWindow, fit: SwapFit,
-                             onWorkspace workspace: Int, screen: NSScreen) -> LayoutApplicationOutcome? {
-        let key = TilingKey(workspace: workspace, screen: screen)
-        let t = tree(for: key)
+    /// `swapWindows` for two windows that may tile in different
+    /// `(workspace, screen)` trees, as a keyboard swap past a monitor edge
+    /// does. Each window takes the other's leaf; both trees keep their shape.
+    /// Both screens are laid out in one generation, and a refusal on either
+    /// restores both trees and puts every window back. The engine's
+    /// admission identity follows the windows; workspace membership is the
+    /// caller's to move on `true`.
+    @discardableResult
+    func swapWindows(_ a: HyprWindow, onWorkspace workspaceA: Int, screen screenA: NSScreen,
+                     with b: HyprWindow, onWorkspace workspaceB: Int, screen screenB: NSScreen) -> Bool {
+        if case .accepted = swapWindowsOutcome(a, onWorkspace: workspaceA, screen: screenA,
+                                               with: b, onWorkspace: workspaceB, screen: screenB) {
+            return true
+        }
+        return false
+    }
+
+    /// The cross-tree `swapWindows` with the layout's outcome: the refusing
+    /// screen's when a layout failed, else the last screen's accepted one.
+    /// nil when the fit check refused before anything moved.
+    func swapWindowsOutcome(_ a: HyprWindow, onWorkspace workspaceA: Int, screen screenA: NSScreen,
+                            with b: HyprWindow, onWorkspace workspaceB: Int,
+                            screen screenB: NSScreen) -> LayoutApplicationOutcome? {
+        let sideA = swapSide(a, workspace: workspaceA, screen: screenA)
+        let sideB = swapSide(b, workspace: workspaceB, screen: screenB)
+        let fit = swapFit(sideA, sideB)
+        if case .refused = fit { return nil }
+        return performSwap(sideA, sideB, fit: fit)
+    }
+
+    private func performSwap(_ a: SwapSide, _ b: SwapSide, fit: SwapFit) -> LayoutApplicationOutcome? {
+        // both windows have to answer. one held, or whose app does not answer
+        // now, would keep its leaf unwritten while the other is written onto
+        // it. the walk used to keep such a window out of the pick; the pick
+        // no longer asks any app (first-swap.log)
+        let held = heldWindowIDsSource()
+        for window in [a.window, b.window] where held.contains(window.windowID)
+            || isInNativeFullScreen(window) == nil {
+            hyprLog(.notice, .tiling, "swap: \(window.windowID) did not answer — nothing moved")
+            return .degraded(candidateReason: .readFailed(window.windowID, .cannotComplete),
+                             restorationReason: nil, restorationAttempted: false,
+                             actualFrames: [:], progress: FrameSizingProgressReport())
+        }
+        let sides = swapTrees(a, b)
+        let before = sides.reduce(into: [CGWindowID: CGRect]()) { out, side in
+            for (window, frame) in side.tree.layout(in: layoutRect(for: side.key, screen: side.screen),
+                                                    gap: gapSize, padding: outerPadding) {
+                out[window.windowID] = frame
+            }
+        }
 
         // swapFit uses the recorded min sizes which can be seeded
         // (AX-static) rather than confirmed via readback. for windows like
@@ -4010,28 +4316,105 @@ class TilingEngine {
         // values can be too small — swapFit accepts, but the real
         // pass-1 readback after the swap reveals overflow. snapshot the
         // tree first so we can revert on that case.
-        let snapshot = t.snapshot()
-        t.swap(a, b)
+        let snapshots = sides.map { $0.tree.snapshot() }
+        exchangeLeaves(a, b)
         // see swapFit — swap is a structural change, prior manual
         // ratios applied to the OLD occupant of a slot, not the new one.
-        t.root.clearUserSetRatios()
-        let rect = layoutRect(for: key, screen: screen)
-        let generation = beginLayoutGeneration()
-        let apply = { self.applyTrackedLayout(t, in: rect, generation: generation, key: key) }
-        let outcome: LayoutApplicationOutcome
-        switch fit {
-        case .fits:
-            outcome = apply()
-        case let .revalidatable(bypass):
-            outcome = withMinimaBypass(bypass, apply)
-        case .refused:
-            return nil
+        for side in sides { side.tree.root.clearUserSetRatios() }
+        // a window arriving from the other screen still stands there when
+        // the pass captures it, so a rollback must reach that screen too
+        let reach: CGRect? = sides.count == 1 ? nil : sides
+            .map { restorationRect(for: layoutRect(for: $0.key, screen: $0.screen)) }
+            .reduce(CGRect.null) { $0.union($1) }
+        // a window arriving from the other screen ends that tree's maximize,
+        // as a newcomer does, so it isn't left at tile size under the full
+        // frame. a refusal that restores the trees brings the maximize back
+        var endedMaximize: [TilingKey: CGWindowID] = [:]
+        if sides.count > 1 {
+            for side in sides {
+                guard let id = maximized.removeValue(forKey: side.key) else { continue }
+                endedMaximize[side.key] = id
+                hyprLog(.notice, .tiling, "maximize ended: \(id) ws\(side.key.workspace) — swap across screens")
+            }
         }
-        if case .accepted = outcome { return outcome }
-        guard layoutGeneration == generation else { return outcome }
-        hyprLog(.debug, .lifecycle, "swap frame application failed — restoring tree")
-        t.restore(snapshot)
-        return outcome
+        // the glide goes out now, from the tree alone. each pass reads its
+        // members (full screen, the rollback capture) before it writes, and a
+        // cold app there held the start back; across screens the first
+        // screen's whole pass did too. the readback still settles what lands
+        let announce = onTeleportWillWrite
+        if let announce {
+            announce(plannedSwapMoves(sides, before: before))
+            onTeleportWillWrite = nil
+        }
+        defer { if announce != nil { onTeleportWillWrite = announce } }
+        let generation = beginLayoutGeneration()
+        var accepted: LayoutApplicationOutcome?
+        for (index, side) in sides.enumerated() {
+            let rect = layoutRect(for: side.key, screen: side.screen)
+            let apply = {
+                self.applyTrackedLayout(side.tree, in: rect, generation: generation, key: side.key,
+                                        restorationUsableFrame: reach)
+            }
+            let outcome: LayoutApplicationOutcome
+            switch fit {
+            case .fits:
+                outcome = apply()
+            case let .revalidatable(bypass):
+                outcome = withMinimaBypass(bypass, apply)
+            case .refused:
+                return nil
+            }
+            switch outcome {
+            case .accepted:
+                accepted = outcome
+            case .rejectedRestored, .degraded:
+                guard layoutGeneration == generation else { return outcome }
+                hyprLog(.debug, .lifecycle, "swap frame application failed — restoring tree")
+                for (side, snapshot) in zip(sides, snapshots) { side.tree.restore(snapshot) }
+                for (key, id) in endedMaximize { maximized[key] = id }
+                // an earlier screen already took the incoming window; lay
+                // both out again so each window goes back to its own tree
+                if index > 0 {
+                    let again = beginLayoutGeneration()
+                    for side in sides {
+                        _ = applyTrackedLayout(side.tree, in: layoutRect(for: side.key, screen: side.screen),
+                                               generation: again, key: side.key, restorationUsableFrame: reach)
+                    }
+                }
+                return outcome
+            }
+        }
+        if sides.count > 1 {
+            admit([a.window.windowID], toWorkspace: b.key.workspace)
+            admit([b.window.windowID], toWorkspace: a.key.workspace)
+            hyprLog(.notice, .tiling, "swap across screens: \(a.window.windowID)→ws\(b.key.workspace) "
+                    + "\(b.window.windowID)→ws\(a.key.workspace)")
+        }
+        return accepted
+    }
+
+    /// Where a swap sends its windows, for the glide, before any pass reads
+    /// or writes: each window from where it stands, as the window server
+    /// lists it, or its slot before the swap, to the slot its pass will write
+    /// first. No AX. Held windows are left out, as a pass leaves them.
+    private func plannedSwapMoves(_ sides: [SwapSide], before: [CGWindowID: CGRect]) -> [TeleportMove] {
+        let held = heldWindowIDsSource()
+        var originals: [CGWindowID: CGRect] = [:]
+        var targets: [(CGWindowID, CGRect)] = []
+        for side in sides {
+            let rect = layoutRect(for: side.key, screen: side.screen)
+            let candidate = side.tree.deepClone()
+            let known = knownMinimumConflicts(in: candidate, rect: rect)
+            if !known.isEmpty {
+                candidate.adjustForMinSizes(known, in: rect, gap: gapSize, padding: outerPadding)
+            }
+            for (window, frame) in candidate.layout(in: rect, gap: gapSize, padding: outerPadding)
+            where !held.contains(window.windowID) {
+                targets.append((window.windowID, frame))
+                originals[window.windowID] = windowServerFrame(window.windowID) ?? before[window.windowID]
+            }
+        }
+        return TeleportPlanner.moves(originals: originals, targets: targets)
     }
 
     /// Split-direction toggle for `window`'s parent node. Returns the
@@ -4268,6 +4651,9 @@ class TilingEngine {
     /// out right before its first write. Watching only: nothing set here
     /// touches a tree or a frame.
     var onTeleportWillWrite: (([TeleportMove]) -> Void)?
+    /// Where the window server draws a window, with no app asked. Wired by
+    /// `WindowManager` to the window list; the swap's glide starts from it.
+    var windowServerFrame: (CGWindowID) -> CGRect? = { _ in nil }
     /// The maximized window while `applyTrackedLayout` runs the tree's pass.
     private var passMaximizedID: CGWindowID?
     private var heldWindowIDs: Set<CGWindowID> { passHeldIDs ?? [] }

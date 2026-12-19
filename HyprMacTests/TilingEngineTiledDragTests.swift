@@ -867,10 +867,17 @@ final class TilingEngineTiledDragTests: XCTestCase {
                                                            location: (1, fixture.wide, [])),
                      "the source's own workspace")
         XCTAssertNil(fixture.engine.tiledDragPreviewTarget(
-            for: snapshot, location: (TilingEngine.scratchpadWorkspace, fixture.wide, [])))
+            for: snapshot, location: (ScratchpadID.main.workspace, fixture.wide, [])))
         XCTAssertNil(fixture.engine.tiledDragPreviewTarget(for: snapshot,
                                                            location: (2, fixture.wide, [10])),
                      "a floater in the release tree")
+    }
+
+    func testPreviewTargetIsDeclinedOverACustomScratchpad() throws {
+        let fixture = makeCrossFixture()
+        let snapshot = try captureCross(fixture)
+        XCTAssertNil(fixture.engine.tiledDragPreviewTarget(
+            for: snapshot, location: (ScratchpadID.firstCustom, fixture.wide, [])))
     }
 
     func testSameMonitorDropIgnoresTheReleaseLocation() throws {

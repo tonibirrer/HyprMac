@@ -172,12 +172,12 @@ live for the entire app lifetime. The process-wide singletons are
 | `WorkspaceManager` | HyprMac's ten virtual workspaces, screen↔workspace mapping, home-screen affinity. |
 | `TilingEngine` | One BSP tree per `(workspace, screen)`, verified sizing, smart insert, keyboard swap, and candidate drag commit. |
 | `FloatingWindowController` | Float / tile toggle, cycle, raise-behind (with `RaiseBehindThrottle`), the click re-raise, auto-float predicate, and the live re-apply of a float or tile rule change (`applyRuleChange`). |
-| `FloatingRuleCommands` | The rule edits behind the window rules overlay (Hypr+I), the menu bar's "Focused window" section and the failed-tile prompt. Each acts on the window id it was opened for. Edits the config only; `WindowManager` watches the rule lists and re-applies (see "Float and tile rules"). |
+| `FloatingRuleCommands` | The rule edits behind the window rules overlay (Hypr+I) and the failed-tile prompt. Each acts on the window id it was opened for. Edits the config only; `WindowManager` watches the rule lists and re-applies (see "Float and tile rules"). |
 | `WindowRulesOverlayController` | The Hypr+I card over one window. `WindowRulesOverlayModel` holds its rows and keyboard and click state. |
 | `FailedTilePromptController` | The once-per-app offer after admission recovery floated a new window in place. `FailedTilePromptPolicy` decides. |
 | `ScreenRecordingAccess` | Screen Recording for Keep floating windows in front, as onboarding, Settings and What's New show it: granted, not granted, or granted but waiting on a reopen (a fresh `--check-screen-recording` copy of the binary answers that). Holds the Reopen HyprMac hook `AppDelegate.reopen` sets. |
 | `OwnPanelTracker` | HyprMac's own panels (menu bar panel, rules overlay); hover focus pauses while one is visible. |
-| `MouseTrackingManager` | Focus-follows-mouse, refocus-under-cursor, menu and popup suppression. |
+| `MouseTrackingManager` | Focus-follows-mouse, refocus-under-cursor, menu and popup suppression. Hover and clicks stop at a HyprMac window that takes the click (Settings, the Colors panel); click-through chrome and stand-ins are looked through. |
 | `TiledFocusRouter` | Focus for hover, Hypr+Arrow, Hypr keydown and the focus invariant. Puts floaters an old tile covers back on top, then focuses and lifts the target. |
 | `WindowStacking` | Rules over the CG window list: the frontmost app's open popup, pointer hit-test, floaters above or below a tile, the tiles covering each floater, and the rect-strip `subtract` that `FocusBorder` shares. Pure apart from `onScreen()` and `bounds(of:)`, which read the list. `bounds(of:)` returns one window's current frame. |
 | `TiledDragHandler` | Owns captured press/release state, cancellation, and verified cache updates. |
@@ -203,7 +203,8 @@ live for the entire app lifetime. The process-wide singletons are
 | `AppLauncherManager` | Launch-or-focus path for the `launchApp` action. |
 | `CommandRunner` | Runs the `runCommand` action's command line directly through `Process` — tokenize, resolve the program, launch. Never a shell. |
 | `KeybindOverlayController` | HUD panel listing every active keybind (`Hypr+K`). |
-| `ScratchpadController` | The scratchpad layer: windows on pseudo-workspace 0, parked until summoned. Separate `members` and `summonedIDs` sets. |
+| `ScratchpadController` | The scratchpad layer: windows on a scratchpad's pseudo-workspace, parked until summoned. One layer is up at a time (`activeID`, from `WorkspaceManager.visibleScratchpad`). The summoned set, last shown frames, shown screen and focus before the show belong to that layer; the MRU is kept per `ScratchpadID`. `members(of:)` is a scratchpad's assigned windows, parked or not; `summonedIDs` is what is on screen; `contains` means "in any scratchpad". Showing one while another is up swaps them: the other parks, the scrim stays, and focus before the first show is kept for the put-away. A window of an app a scratchpad owns is adopted there (`adoptPinned`, which `enroll`s and then parks or shows), and a new one brings its layer up. A swap parks the old layer only after the new one is lit above the scrim, so the scrim never shows empty, and `show` refuses a scratchpad with no member on screen. A custom scratchpad's key (`pressKey`, the tables in `ScratchpadKeyPlan.swift`) brings its strays back and shows, or revives its apps and waits on `pendingSummon` for a returning window. `reconcileHomes` moves windows whose app moved to another scratchpad there, and releases the rest left in a custom scratchpad their app no longer lives in onto the workspace under the cursor; `ConfigUpdateCoordinator.onScratchpadHomes` runs it when a custom scratchpad's apps change. |
+| `ScratchpadID` | Names a scratchpad by its pseudo-workspace number: main is 0, custom ones start at 101, and 11 to 100 is no scratchpad. `isScratchpad(_:)` answers "any scratchpad" from the number alone; code that means "this one" compares IDs. Nothing compares a workspace number to 0. Custom ones come from `config.scratchpads` (`docs/keybinds-and-actions.md`). |
 | `WorkspaceOverviewController` | The overview panel (`Hypr+O`), the workspace-switch HUD and the status HUD. |
 | `ScreenshotPickerWatcher` | Says when macOS's screenshot picker is open, from the `screencaptureui` launch, or a fork of an app that runs `screencapture` itself (CleanShot), and the picker's overlay in the window list. The dim stays down until it closes. |
 | `WindowCornerRadius` | The one global window corner radius for borders and dim cutouts. |
@@ -211,11 +212,14 @@ live for the entire app lifetime. The process-wide singletons are
 | `WindowAdmissionFilter` | Decides which AX windows discovery keeps (see "Quick Look previews"). |
 | `TabSwitchPairing` | Pairs a window that left with one of the same app that took its frame: a native tab switch. Discovery reports it in `WindowChanges.tabSwitches`, and `TilingEngine.handOverLeaf` hands the leaf over (`docs/tiling-algorithm.md`, "Native tabs"). |
 | `DestroyRecheck` | Bounded re-poll after a destroy notification whose poll saw nothing gone: up to 2 more polls, 0.35 s apart. |
+| `KeyConflict`, `SystemShortcuts` | The check every chord recorder runs before Save (the scratchpad key sheet, the Keys tab, the app launcher). A taken chord can't be saved, and the caption names its holder: a HyprMac bind or a macOS shortcut. `SystemShortcuts` reads the macOS list. See "Shortcut conflicts" in `docs/keybinds-and-actions.md`. |
+| `SettingsWindow`, `SettingsRoute` | Opens Settings from AppKit code (a reopen, What's New). `show(_:at:)` picks a section and scrolls to a `SettingsAnchor` in it. |
 | `ExternalCommand` | Parses `hyprmac://` links (`docs/external-control.md`). `WindowManager.handleExternalURL` runs them. |
 | `LoginItemController` | Launch at login through `SMAppService.mainApp`. |
 | `SingleInstance` | Lets one copy run per user, release or Debug. A second copy quits in `HyprMacApp.init` (see "Single instance"). |
 | `UpdateController` | Owns the Sparkle updater and is its delegate (see "Updates"). Not in the debug variant. |
 | `UpdateState` | The pending-update notice the menu bar shows, plus `IdleInstallPolicy` and `UpdateWindows`. No Sparkle, so every variant builds it. |
+| `ExperimentalFeature`, `ExperimentalSettings` | The switches in Settings → Advanced → Experimental. `ExperimentalFeature.all` is the one list the card, its search entries and the checks read; the card hides while it's empty. A check calls `ExperimentalSettings.shared.isOn(_:)`. See "Experimental switches" in `docs/release.md`. |
 | `RelaunchHandoffStore` | Owns `relaunch-handoff.json`: where every window was when an update quit HyprMac. Read once at the next launch. |
 | `FrameReadbackPoller` | Runs candidate, adjusted and restoration passes over `FrameSizingAttempt` and classifies the readback into conflicts and min-size evidence. |
 
@@ -264,7 +268,11 @@ These types decompose what would otherwise be a monolithic
   or main-window event that showed an unseen window) until a poll admits a
   window of that app. A poll that misses asks for another at 0.3, 0.6 and
   1.2 s. The first retry after a create is blind; later ones need an
-  on-screen layer-0 window of the app that discovery does not know. A
+  on-screen layer-0 window of the app that discovery does not know. Two
+  kinds of window are not that evidence: one the last walk read and its
+  filter dropped (`AccessibilityManager.filteredWindowIDs`; a role read the
+  app did not answer is no filter answer and stays unknown), and one an
+  earlier watch gave up on, while it stays on screen. A
   focus or main-window event on an already known window polls only when the
   app has such a window that no poll has walked past yet, so a window
   discovery rejects costs one poll, not one per focus change.
@@ -279,7 +287,12 @@ These types decompose what would otherwise be a monolithic
   `attachToRunningApps` / `attach(pid:)`; window-level ones attach lazily
   via `ensureWindowSubscriptions(for:)` after each discovery pass. Each
   refused registration is retried on its own on later polls, up to five
-  tries, and running out logs at notice. Same
+  tries, and running out logs at notice. The app element gets the walk's
+  0.25 s messaging timeout, so an app still launching costs a quarter
+  second per pass, not five full timeouts. A pass stops at the first add
+  the app leaves unanswered; the names it did not ask keep their tries, and
+  polls leave that app alone for a second. Retries ask in
+  `appNotifications` order, window-created first (#119). Same
   architecture as yabai / AeroSpace.
 - **`WindowDiscoveryService`** runs the diff between the previous and
   current AX snapshot. Owns the lifecycle/classification cache
@@ -474,10 +487,15 @@ comes back.
 
 The switch focuses, in order: the window the caller asked for
 (`preferredWindowID`), the floater that had focus when that workspace was
-last left (`departedFocusedFloater`), the maximized tile, the first tile, then
-any window. The floater comes back in front, the way the user left it. A tile
-focused when the workspace was left clears that entry, so the floaters tuck
-behind it as usual. A floater whose reveal kept its saved frame (its app could
+last left (`departedFocusedFloater`), the maximized tile, the tile that had
+focus when it was left (`departedFocusedTile`), the first tile, then any
+window. The floater comes back in front, the way the user left it. A tile
+focused when the workspace was left clears the floater's entry, so the
+floaters tuck behind it as usual. The departed tile counts only with the
+Experimental switch "Return to the window you left" on
+(`ExperimentalFeature.returnToLeftWindow`); off, the first tile wins, as
+before. The same switch makes a press for a workspace already showing keep
+the window that has focus there, ahead of the first tile. A floater whose reveal kept its saved frame (its app could
 not say whether it is in full screen) is still parked, so the switch skips it
 and takes the usual pick. `stop()` puts such a floater back on its saved frame
 (`WorkspaceManager.pendingRevealFloaters`), the same as a window on a hidden
@@ -847,7 +865,7 @@ assignment but hold no slot here. The source and any workspace showing on a
 screen are never candidates.
 A sole assigned window is already dedicated, so the action returns without moving it.
 Workspace 10 belongs to the same anchoring formula; keyboard 0 selects it,
-while internal workspace 0 remains the scratchpad.
+while internal workspace 0 remains the main scratchpad (`ScratchpadID.main`).
 
 The transfer captures source frames, verifies a private one-window candidate,
 then verifies position-only source-window parking before publishing destination membership.
@@ -1454,8 +1472,10 @@ back. The last why line names Hypr+Shift+T either way.
 Make it yours preselects Keep floating windows in front and writes it as
 onboarding ends, so macOS asks for Screen Recording then; without a usable
 grant the step shows the permission first (see docs/debugging.md, "Keep
-floating windows in front"). Upgraders get it from What's New's Turn On
-button (`WhatsNewAction`).
+floating windows in front"). Upgraders to 0.29.0 got it from What's New's
+Turn On button (`WhatsNewAction`). A row's button can also open Settings at
+a place in it: 0.30.0's Set One Up opens Workspaces at the scratchpads
+(`SettingsWindow.show(_:at:)`, `SettingsRoute`).
 When the tutorial starts (a replay, or onboarding leading into it),
 `WindowManager.snapshotDeskForTutorial` writes the user's desk the way an
 update relaunch does (`tutorial-desk.json` in Application Support): trees,

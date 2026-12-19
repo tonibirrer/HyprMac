@@ -307,8 +307,18 @@ position settle cut short: wid=<id> phase=candidate after=<n>ms samples=<n> last
 
 A position-first window whose old size, put at its target origin, would hang
 off the destination screen moves first to the nearest origin where that old
-size stands on the screen, is sized there, then moves to its target. Its
-`steps=` then read `position,settle,size,position2,size2`. A min-size refusal read from a
+size stands on the screen, is sized there, then moves to its target. An old
+size longer than the screen stands at that edge. Its
+`steps=` then read `position,settle,size,position2,settle2,size2`: it settles
+again once it crosses. A position-first window that stands on a screen and is
+longer than its target shrinks there first. Its `.debug` line is
+`write order: wid=<id> shrinks first 3424x1296 -> 1064x1296`, and its steps
+read `size0,position,settle,size,position2,size2`. A second settle that is
+cut short logs `step=position2` in its `position settle cut short:` line. A
+size-first window staged on the screen it leaves logs
+`write order: ... staged in place ... crossing`. A rollback that
+carries a window back across screens logs `write order: ... phase=restoration`
+and writes it the same way. A min-size refusal read from a
 position-first window stays that window's: its `min-size record:` line ends in
 `shared=false` and the app hint does not move.
 
@@ -624,13 +634,16 @@ screen=S34C65xT visible=ws2
 ws1 home=Built-in Retina Display visible=true assigned=[104, 118] hidden=[] reserved=[] floating=[118] tree(Built-in Retina Display)=[104]
 ws2 home=S34C65xT visible=true assigned=[221] hidden=[] reserved=[] floating=[] tree(S34C65xT)=[221]
 scratchpad=[319]
+scratchpad101=[402] visible=false hidden=[] floating=[]
 minima=[104:400x260(seeded), 118:938x0(appHint), 221:1496x841(observed)]
 recovery pending=[] unverified=[221]
 known=4 hidden=0 reserved=0 floating=1
 ```
 
 Screens first, then each workspace 1–10 that has at least one window
-(empty workspaces are omitted), then the scratchpad, then learned
+(empty workspaces are omitted), then the main scratchpad, then a
+`scratchpad<ID>` line for each custom scratchpad (one with no windows
+still gets a line; `visible` is whether its layer is up), then learned
 minima, then recovery state, then cache totals. `tree(...)` is the leaf
 membership of that workspace's BSP tree on its home screen — compare it
 against `assigned` minus `floating` minus `hidden` to spot a window that
@@ -1199,7 +1212,7 @@ Where the switch gets turned on, and what each place shows (`ScreenRecordingAcce
   HyprMac. Picking the tutorial sets `openTutorialAfterReopen` in local defaults, so a
   reopen, ours or macOS's own Quit & Reopen, lands in it.
 - Settings → Tiling shows the state under the switch while it's on.
-- What's New has a Turn On button for upgraders, who never see onboarding.
+- 0.29.0's What's New had a Turn On button for upgraders, who never see onboarding.
 
 The three states are `granted` (this copy reads yes), `notGranted`, and `needsReopen`.
 A running copy can keep reading no after the grant, so on a no HyprMac runs its own
@@ -1469,6 +1482,13 @@ runs under the scale-change budget. Once the drop's 2.5-second budget is
 spent, the longer try is cut instead: `frame attempt AX timeout recovery
 skipped: phase=<…> reason=<trace> ids=[…] — the drop's time budget is spent`.
 
+A verified layout whose window arriving from another screen times out logs
+`verified layout AX timeout retry: reason=<trace> pause=150ms ids=[…]`, then
+`… retry accepted` or `… retry refused: reason=<trace> off=[…]` before the
+rollback. A rollback that times out logs `verified layout rollback AX
+timeout: reason=<trace> — once more in 150ms`, then `verified layout
+rollback retry accepted` or `… refused: reason=<trace>`.
+
 ### Tab detach followed by a false restoration warning
 
 A tab detach during a drag can fail the release read and the restoration, then
@@ -1598,8 +1618,10 @@ new-window watch pid=1159 (windowCreated): nothing admitted after 3 retries, 231
 windows, `unknown on screen` the ones discovery does not know (40 pt or
 larger), and `unreadable` those the walk could not read. `CG` above `AX`
 with the window in `unknown` means AX did not list or answer for it. A
-window that stays in `unknown` after the retries and also has an `AX filter
-dropped` line was rejected on purpose. The last line ends `ax retry still
+window the walk's filter dropped is left out of `unknown`, unless its role
+read did not answer. A window a watch gave up on is no evidence for the
+next watch while it stays on screen, so a later create from the same app
+gets its blind retry and then `nothing unknown on screen`. The last line ends `ax retry still
 due for [4628]` instead of `left to the reconcile` when the walk's own quick
 looks at an unbound or unreadable window are not done yet. A create whose window a focus poll
 already admitted ends with a `.debug` `nothing unknown on screen` line
@@ -1908,7 +1930,11 @@ The observer side retries each registration on its own. Every poll asks
 again for an app-level add an app refused, and for an observer that could
 not be created, up to five tries. A window counts as subscribed only once
 its destroy, miniaturize and deminiaturize adds all took; a failure is
-retried on later polls, up to five in a row. Running out logs once:
+retried on later polls, up to five in a row. An app-level add the app
+leaves unanswered (`-25204`) ends that pass: the names after it are not
+asked, keep their tries and wait a second, and the next pass starts with
+`AXWindowCreated`. So an attach line can end with all five still owed and
+the next poll takes them together. Running out logs once:
 
 ```
 AX observer for com.example.App pid=812 has no AXWindowCreated subscription after 5 tries (err -25204) — its new windows wait for a focus event or the reconcile poll

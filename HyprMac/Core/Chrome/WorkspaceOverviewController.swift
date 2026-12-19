@@ -7,16 +7,14 @@ struct WorkspaceWindowSnapshot: Identifiable, Equatable {
     let appName: String
     let bundleID: String?
     let normalizedFrame: CGRect
-    let isFloating: Bool
 
     init(id: CGWindowID, title: String, bundleID: String?, appName: String? = nil,
-         normalizedFrame: CGRect, isFloating: Bool) {
+         normalizedFrame: CGRect) {
         self.id = id
         self.title = title
         self.appName = appName ?? title
         self.bundleID = bundleID
         self.normalizedFrame = normalizedFrame
-        self.isFloating = isFloating
     }
 }
 
@@ -26,6 +24,21 @@ struct WorkspaceSnapshot: Identifiable, Equatable {
     let monitorName: String
     let isActive: Bool
     let windows: [WorkspaceWindowSnapshot]
+}
+
+/// A custom scratchpad's windows in the overview footer, under its name.
+struct ScratchpadOverviewGroup: Identifiable, Equatable {
+    let id: Int
+    let name: String
+    let windows: [WorkspaceWindowSnapshot]
+}
+
+/// What the overview shows: the workspace cards, main's footer group and
+/// one footer group per custom scratchpad with windows.
+struct WorkspaceOverviewContent: Equatable {
+    var workspaces: [WorkspaceSnapshot]
+    var scratchpad: [WorkspaceWindowSnapshot] = []
+    var customScratchpads: [ScratchpadOverviewGroup] = []
 }
 
 enum WorkspaceOverviewPresentation {
@@ -87,8 +100,21 @@ enum WorkspaceOverviewPresentation {
         return Constants.workspaceRange.contains(digit) ? digit : nil
     }
 
+    /// Custom scratchpad groups cut to the windows that match `query`; a
+    /// group with none left is dropped. A match on the group's name keeps
+    /// all of its windows.
+    static func filteredScratchpadGroups(_ groups: [ScratchpadOverviewGroup],
+                                         query: String) -> [ScratchpadOverviewGroup] {
+        let trimmed = query.trimmingCharacters(in: .whitespaces)
+        return groups.compactMap { group in
+            let nameMatches = !trimmed.isEmpty && group.name.localizedCaseInsensitiveContains(trimmed)
+            let windows = nameMatches ? group.windows : group.windows.filter { windowMatches($0, query: query) }
+            return windows.isEmpty ? nil : ScratchpadOverviewGroup(id: group.id, name: group.name, windows: windows)
+        }
+    }
+
     static func overviewHeight(snapshots: [WorkspaceSnapshot], scratchpadCount: Int,
-                               maximum: CGFloat) -> CGFloat {
+                               customScratchpadGroups: Int = 0, maximum: CGFloat) -> CGFloat {
         let cardsPerRow = columnCount
         let rowHeights = stride(from: 0, to: snapshots.count, by: cardsPerRow).map { start in
             snapshots[start..<min(start + cardsPerRow, snapshots.count)]
@@ -96,7 +122,9 @@ enum WorkspaceOverviewPresentation {
         }
         let grid = rowHeights.reduce(0, +) + CGFloat(max(0, rowHeights.count - 1) * 12)
         let headerAndInsets: CGFloat = 55 + 16 + 44 + 48
-        let scratchpad: CGFloat = scratchpadCount > 0 ? 62 : 0
+        // the footer card, then one more label and row per further group
+        let groups = (scratchpadCount > 0 ? 1 : 0) + customScratchpadGroups
+        let scratchpad: CGFloat = groups > 0 ? CGFloat(62 + (groups - 1) * 44) : 0
         return min(maximum, max(320, grid + headerAndInsets + scratchpad))
     }
 
@@ -123,16 +151,21 @@ enum WorkspaceOverviewPresentation {
 final class WorkspaceOverviewModel: ObservableObject {
     @Published private(set) var snapshots: [WorkspaceSnapshot]
     @Published private(set) var scratchpad: [WorkspaceWindowSnapshot]
+    @Published private(set) var customScratchpads: [ScratchpadOverviewGroup]
 
-    init(snapshots: [WorkspaceSnapshot], scratchpad: [WorkspaceWindowSnapshot] = []) {
+    init(snapshots: [WorkspaceSnapshot], scratchpad: [WorkspaceWindowSnapshot] = [],
+         customScratchpads: [ScratchpadOverviewGroup] = []) {
         self.snapshots = snapshots
         self.scratchpad = scratchpad
+        self.customScratchpads = customScratchpads
     }
 
     // equal snapshots don't publish, so a quiet poll doesn't redraw the grid
-    func update(snapshots: [WorkspaceSnapshot], scratchpad: [WorkspaceWindowSnapshot]) {
+    func update(snapshots: [WorkspaceSnapshot], scratchpad: [WorkspaceWindowSnapshot],
+                customScratchpads: [ScratchpadOverviewGroup] = []) {
         if snapshots != self.snapshots { self.snapshots = snapshots }
         if scratchpad != self.scratchpad { self.scratchpad = scratchpad }
+        if customScratchpads != self.customScratchpads { self.customScratchpads = customScratchpads }
     }
 }
 
@@ -154,9 +187,10 @@ final class WorkspaceOverviewController {
     private var keyMonitor: Any?
     private var hudGeneration = WorkspaceHUDGeneration()
 
-    func toggle(snapshots: [WorkspaceSnapshot], scratchpad: [WorkspaceWindowSnapshot] = []) {
+    func toggle(snapshots: [WorkspaceSnapshot], scratchpad: [WorkspaceWindowSnapshot] = [],
+                customScratchpads: [ScratchpadOverviewGroup] = []) {
         if overviewPanel != nil { close(); return }
-        showOverview(snapshots, scratchpad: scratchpad)
+        showOverview(.init(workspaces: snapshots, scratchpad: scratchpad, customScratchpads: customScratchpads))
     }
 
     var isOpen: Bool { overviewPanel != nil }
@@ -164,10 +198,11 @@ final class WorkspaceOverviewController {
     /// Push fresh snapshots into the open overview. `snapshots` is only
     /// called while it is open, so a closed overview costs no AX walk.
     /// The panel keeps its frame; the grid scrolls.
-    func refreshIfOpen(_ snapshots: () -> (workspaces: [WorkspaceSnapshot], scratchpad: [WorkspaceWindowSnapshot])) {
+    func refreshIfOpen(_ snapshots: () -> WorkspaceOverviewContent) {
         guard isOpen, let overviewModel else { return }
         let fresh = snapshots()
-        overviewModel.update(snapshots: fresh.workspaces, scratchpad: fresh.scratchpad)
+        overviewModel.update(snapshots: fresh.workspaces, scratchpad: fresh.scratchpad,
+                             customScratchpads: fresh.customScratchpads)
     }
 
     func close() {
@@ -240,11 +275,13 @@ final class WorkspaceOverviewController {
         }
     }
 
-    private func showOverview(_ snapshots: [WorkspaceSnapshot], scratchpad: [WorkspaceWindowSnapshot]) {
+    private func showOverview(_ content: WorkspaceOverviewContent) {
         guard let screen = screenUnderCursor() else { return }
+        let snapshots = content.workspaces
         let maxWidth = min(1400, screen.visibleFrame.width - 48)
         let maxHeight = screen.visibleFrame.height - 48
-        let model = WorkspaceOverviewModel(snapshots: snapshots, scratchpad: scratchpad)
+        let model = WorkspaceOverviewModel(snapshots: snapshots, scratchpad: content.scratchpad,
+                                           customScratchpads: content.customScratchpads)
         let view = WorkspaceOverviewView(
             model: model,
             selectWorkspace: { [weak self] workspace in
@@ -255,7 +292,9 @@ final class WorkspaceOverviewController {
             })
         let hosting = OverviewHostingView(rootView: view)
         let contentHeight = WorkspaceOverviewPresentation.overviewHeight(
-            snapshots: snapshots, scratchpadCount: scratchpad.count, maximum: maxHeight)
+            snapshots: snapshots, scratchpadCount: content.scratchpad.count,
+            customScratchpadGroups: content.customScratchpads.filter { !$0.windows.isEmpty }.count,
+            maximum: maxHeight)
         let frame = NSRect(x: screen.visibleFrame.midX - maxWidth / 2,
                            y: screen.visibleFrame.midY - contentHeight / 2,
                            width: maxWidth, height: contentHeight)
@@ -331,18 +370,16 @@ extension WorkspaceOverviewController {
     }
 
     func previewOverviewPanel(size: CGSize) -> NSPanel {
-        func window(_ id: CGWindowID, _ app: String, _ bundleID: String, _ frame: CGRect,
-                    floating: Bool = false) -> WorkspaceWindowSnapshot {
+        func window(_ id: CGWindowID, _ app: String, _ bundleID: String, _ frame: CGRect) -> WorkspaceWindowSnapshot {
             WorkspaceWindowSnapshot(id: id, title: app, bundleID: bundleID, appName: app,
-                                    normalizedFrame: frame, isFloating: floating)
+                                    normalizedFrame: frame)
         }
         let left = CGRect(x: 0, y: 0, width: 0.5, height: 1)
         let right = CGRect(x: 0.5, y: 0, width: 0.5, height: 1)
         let windows: [Int: [WorkspaceWindowSnapshot]] = [
             1: [window(11, "Safari", "com.apple.Safari", left), window(12, "Notes", "com.apple.Notes", right)],
             2: [window(21, "Terminal", "com.apple.Terminal", CGRect(x: 0, y: 0, width: 1, height: 1)),
-                window(22, "Finder", "com.apple.finder", CGRect(x: 0.55, y: 0.15, width: 0.35, height: 0.5),
-                       floating: true)],
+                window(22, "Finder", "com.apple.finder", CGRect(x: 0.55, y: 0.15, width: 0.35, height: 0.5))],
             3: [window(31, "Mail", "com.apple.mail", left), window(32, "Calendar", "com.apple.iCal", right)],
         ]
         let snapshots = Constants.workspaceRange.map { id in
@@ -459,7 +496,7 @@ struct WorkspaceOverviewView: View {
                 }
             }
             .disabled(!config.enabled)
-            if !filteredScratchpad.isEmpty { scratchpadFooter }
+            if !filteredScratchpad.isEmpty || !filteredCustomScratchpads.isEmpty { scratchpadFooter }
         }
         .padding(22)
         .overlayCard(cornerRadius: 18, glassTint: OverlayGlassTint.card)
@@ -487,14 +524,27 @@ struct WorkspaceOverviewView: View {
     }
 
     private var scratchpadFooter: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if !filteredScratchpad.isEmpty { footerGroup("SCRATCHPAD", filteredScratchpad) }
+            ForEach(filteredCustomScratchpads) { group in
+                footerGroup(group.name.uppercased(), group.windows)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12).padding(.vertical, 9)
+        .background(RoundedRectangle(cornerRadius: 10).fill(palette.surface))
+    }
+
+    private func footerGroup(_ label: String, _ windows: [WorkspaceWindowSnapshot]) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            Text("SCRATCHPAD")
+            Text(label)
                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                 .tracking(1.4)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), alignment: .leading)],
                       alignment: .leading, spacing: 7) {
-                ForEach(filteredScratchpad) { window in
+                ForEach(windows) { window in
                     HStack(spacing: 5) {
                         WorkspaceAppIcon(bundleID: window.bundleID).frame(width: 16, height: 16)
                         Text(window.appName).font(.system(size: 11)).lineLimit(1)
@@ -502,12 +552,16 @@ struct WorkspaceOverviewView: View {
                 }
             }
         }
-        .padding(.horizontal, 12).padding(.vertical, 9)
-        .background(RoundedRectangle(cornerRadius: 10).fill(palette.surface))
     }
 
     private var filteredScratchpad: [WorkspaceWindowSnapshot] {
         model.scratchpad.filter { WorkspaceOverviewPresentation.windowMatches($0, query: query) }
+    }
+
+    /// Custom groups with a window that matches the search, each cut down
+    /// to its matches.
+    private var filteredCustomScratchpads: [ScratchpadOverviewGroup] {
+        WorkspaceOverviewPresentation.filteredScratchpadGroups(model.customScratchpads, query: query)
     }
 }
 
@@ -550,7 +604,7 @@ private struct WorkspaceCard: View {
                         let frame = window.normalizedFrame
                         Button { selectWindow(workspace.id, window.id) } label: {
                             ZStack {
-                                RoundedRectangle(cornerRadius: 4).fill(window.isFloating ? config.resolvedFloatingColor.opacity(0.3) : Color.primary.opacity(0.12))
+                                RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.12))
                                 WorkspaceAppIcon(bundleID: window.bundleID).frame(width: 20, height: 20)
                             }
                         }

@@ -154,6 +154,48 @@ refuses before anything moves still shakes the focused window: the known
 minima rule out the swap as a whole and name no window. A move to a
 workspace has its own red shake and is unchanged.
 
+With no tile beyond the focused one on its own screen, the keyboard swap
+continues past the monitor edge (#105): it swaps with the nearest tile on
+the nearest enabled monitor that way, the one `Hypr+Ctrl+arrow` would move
+to. Each window takes the other's leaf and workspace, and both trees keep
+their shape. The fit check judges both screens, both are laid out in one
+generation, and a refusal on either restores both trees and puts both
+windows back, with the shake rule above. With no monitor that way, no tiled
+window on its visible workspace, or the scratchpad layer up, the key does
+nothing, as before. The target is picked only from that screen's tree, so a
+window not admitted yet is never picked. Each arriving window ends a Hypr+F
+maximize on its new screen, as a newcomer does; a refusal that restores the
+trees brings the maximize back. It sits behind the "Swap across monitors"
+switch in Settings → Advanced → Experimental (`swapAcrossMonitors`). Off, every
+screen edge is a wall, as before.
+
+The swap asks no app before its glide starts. The target comes from the
+focused window's tree (or the other screen's tree), judged by the trees'
+intended rects, then the last frame read, then the window list. Held
+windows are left out. The two swapped windows must answer a full-screen
+read; one held or not answering ends the press with nothing moved and no
+shake. Then the engine sends the glide every window's planned move, from the
+tree alone, before any pass reads its members or writes a frame. Across
+screens that is before both passes. The readback and rollback still decide
+what lands. The pick used to walk every app, and the first
+swap after an app went idle waited out its AX timeout (about 300 ms; across
+screens the first screen's whole pass came before the glide too).
+`Hypr+Ctrl+arrow` and the other moves to a workspace retile with the windows
+already known (the last snapshot, less what the window list no longer shows
+on screen and what is held) instead of a walk. Discovery admits anything
+new on its own schedule.
+
+The swap and the window moves fire once per press. Held past the first
+key repeat (about 270 ms), one Hypr+Shift+arrow used to swap twice: the
+second swap took the window on past the monitor edge while its app was
+still applying the first, the app timed out, and the swap was undone
+(swap-retry.log). Presses never overlap: each runs on the main thread after
+the one before it returns. A timeout on a window arriving from another
+screen (a cross-screen swap, `Hypr+Ctrl+arrow`) gets its retry before any
+rollback: the pass waits 150 ms and writes the same frames again on the
+timeout recovery's budget, as a tiled drag does. Other passes keep the
+rollback-first recovery (`verified layout AX timeout recovery`).
+
 ## Ratio memory
 
 A Cmd-H looks like a close followed by an open a poll or two later.
@@ -297,7 +339,7 @@ check, and the kept-length probe) use the same focused tile and hand-over.
 
 Other inserts use the walk alone: a float-to-tile toggle and a move to
 another workspace (the window being inserted is the focused one), the
-scratchpad's tree, a rebuild, and a display change.
+tree of a scratchpad (main or custom), a rebuild, and a display change.
 
 Two `.debug` tiling lines say which happened: `split focused tile: wid=<new>
 beside <focused>` and `focused tile <focused> passed over: wid=<new> split
@@ -439,7 +481,7 @@ tiling, smart-insert capacity, drop and insertion previews, verified
 sizing, and `intendedTileRects`, which the drift monitor compares against.
 A rollback still reaches the whole usable frame (`restorationRect(for:)`),
 so a window standing in the strip of a raised edge goes back where it was.
-The scratchpad layer keeps its own inset region and ignores the override.
+Every scratchpad layer, main or custom, keeps its own inset region and ignores the override.
 
 ## Two-pass layout
 
@@ -550,7 +592,48 @@ next to it on the way.
 A position-first window whose old size, put at its target origin, would hang
 off the destination screen moves first to a staging origin where that size
 stands on the screen, is sized there, then moves to its target and is sized
-again (`stagingOrigins`).
+again (`stagingOrigins`). On an axis where the old size is longer than the
+screen, the staging origin sits at that axis's near edge, and the second
+position write puts right whatever the move did. macOS keeps a window on its
+screen: a 1874-tall portrait window swapped to y=38 on the 1440-tall
+ultrawide was pushed up to the menu bar at y=30. Unstaged, the size made it
+1296 tall there and nothing moved it back down, so the swap was refused 8 pt
+off.
+
+A position-first window that stands on a screen and is longer than its
+target on some axis shrinks first, where it stands, to the shorter of its
+old and target length on each axis (`crossingSizes`, `size0` in the trace).
+Its staging origin is then decided from that size, so it needs none: the
+move puts it wholly inside its target, on its new screen, and it settles
+there before the size that grows it. A last position and size follow. macOS
+27 judges a size by the screen holding most of the window, and only after a
+move has landed. A 3424-wide ultrawide window staged at the portrait's left
+edge with its old width still stood mostly on the ultrawide. It was sized
+there to 1096x1429 against a 1064x1874 target, crossed only on its second
+move, and its last size went out at once, still judged by the ultrawide.
+Every swap onto the portrait was refused, and so was the rollback that sent
+the other window back, which left both on the ultrawide. A parked window
+can't shrink first (issue #43), so a staged one settles again after its
+second move (`settle2`) before its last size.
+
+A size-first window crossing screens whose target fits the screen it stands
+on, but would hang off that screen's right or bottom edge from where it
+stands, is staged on that screen first (`crossingInPlaceStagingOrigins`):
+it moves to a spot there where both its old and target size stand, is sized,
+moves, and is sized again. Sized where it stood, it was clamped at the edge,
+and the last size went out right after the move, still judged by the screen
+it left.
+
+The candidate, its rollback, the AX timeout retry and a tiled drag across
+monitors all take these decisions from `TilingEngine.crossingWrites`.
+
+A rollback writes a window the refused pass sent to another screen the same
+way. Where it stands is where the pass sent it, not a read, and the crossing
+order is decided from there (`restorationWriteOrder`). Sized first on the
+ultrawide, that portrait window was cut to the ultrawide's height, moved
+home, and its second size was still held to the ultrawide's bottom edge:
+1528 tall against 1874, so the rollback failed too. Its `write order:` line
+says `phase=restoration`.
 
 A window that stays on its screen is staged too when its target size, put
 at its current origin, would hang past the usable frame's right or bottom
@@ -773,7 +856,10 @@ same window, before a single setter, and left the layout half-applied
 (issue #99: Telegram took 100 to 251 ms to narrow). It is the safety net: a rollback that
 fails leaves the candidate's frames under the old tree. It returns as soon
 as its frames read back stable, so the longer deadline and timeout cost a
-healthy rollback nothing. The
+healthy rollback nothing. A rollback that still times out (a direct -25204
+after most of its 250 ms) waits 150 ms (`timeoutRetryPause`) and runs once
+more. Live, Orca timed out on a write at 101 ms, the rollback sent at once
+timed out at 250 ms, and Orca answered 36 ms later. The
 pairwise checks are not verdicts on it: two originals that overlapped before
 the candidate ran still overlap after it, and calling that a failed rollback
 would be a lie about correspondence. The overlap is reported separately on
@@ -1687,8 +1773,8 @@ ending the maximize puts every window back in its slot with its ratios intact.
   A tile closing under it keeps it too.
 - **Ending it.** Pressing the chord again. Focus reaching a tile under it
   (`endMaximizeIfFocusLeft`). A drag or resize of it, checked on mouse up with the
-  drift tolerances. A newcomer in the tree, the window leaving the tree, or the
-  window being left alone in it. Any action in `ActionPolicy.endsMaximize`, which
+  drift tolerances. A newcomer in the tree, a window swapped in from another
+  screen, the window leaving the tree, or the window being left alone in it. Any action in `ActionPolicy.endsMaximize`, which
   ends it first and then runs on the restored layout. A pause, a stop or a display change.
 - **Other readers.** Tiles under it leave `tiledPositions`, so hover and click
   hit-tests only find the maximized window. Their intended rects stay, and
@@ -1701,7 +1787,7 @@ puts it back on the second press. Moved to another display in between, it fills
 that display instead. The state is not saved: a restart re-tiles.
 
 While a display showing now has a maximized window, the Full menu bar label shows one
-icon in place of the workspace glyphs. Compact fills its one badge instead
+icon in place of the workspace numbers, after the scratchpad mark when it shows one. Compact fills its one badge instead
 (`3.square.fill`) while the workspace it shows has one. A workspace name shown
 as text, anything but one Latin letter or digit (SF Symbols has badge symbols
 only for those), gets the icon beside it. Every start and end shows the switch HUD
