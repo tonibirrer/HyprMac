@@ -124,6 +124,38 @@ Afterwards delete the test folders and the `SU*` and
 `updateIdleInstallSeconds` keys from the debug domain, and start the usual
 app again.
 
+### Channels
+
+`./scripts/build-update-test.sh --channels /path/to/Sparkle.xcframework`
+builds the beta channel's test instead, with build numbers worked out from the
+versions as `release.sh` does:
+
+- `old/HyprMac Debug.app`, stable 0.0.1 (build 199).
+- `old-beta/HyprMac Debug.app`, 0.1.0-beta.1 (build 10001).
+- `feed/appcast.xml`, a stable 0.0.2 (build 299) and the beta 0.1.0-beta.1
+  with `<sparkle:channel>beta</sparkle:channel>`. A copy is kept as
+  `appcast-stable-and-beta.xml`.
+- `feed/appcast-with-final.xml`, the same plus the final 0.1.0 (build 10099).
+  Copy it over `appcast.xml` to publish the final.
+
+Turn off automatic installs first
+(`defaults write com.zachgray.HyprMac.debug SUAutomaticallyUpdate -bool false`),
+so a find shows Sparkle's window and installs nothing. Each check logs
+`update: found <version> (<build>) on <channel>, beta updates on|off` or
+`update: none found`. The switch is `HyprMacBetaUpdates` in the debug domain;
+quit, `defaults write` it, and launch again, or flip it in Settings, which
+checks again at once.
+
+| Run | Switch | Feed | Offered |
+| --- | --- | --- | --- |
+| `old` | off (unset) | stable and beta | 0.0.2 |
+| `old` | on | stable and beta | 0.1.0-beta.1 |
+| `old-beta` | unset (counts as on) | with final | 0.1.0 |
+| `old-beta` | off | with final | 0.1.0 |
+| `old-beta` | off | stable and beta | none |
+
+Delete `HyprMacBetaUpdates` with the `SU*` keys afterwards.
+
 ## Live acceptance checklist
 
 Unit tests do not cover these. Run them on the MacBook with the Debug app, after
@@ -149,6 +181,25 @@ Borders and scratchpad:
    hide and show the layer, and check the choice holds. Repeat with the default
    off, and with a layer too full for another tile.
 
+Custom scratchpads (back up `~/Library/Application Support/HyprMac/` first):
+
+- Make one in Settings → Workspaces with one app and a key. With the app not
+  running, press the key: the app launches and the layer comes up with its
+  window focused. Press again: it goes away and focus goes back.
+- Two apps, one not running: the first shows at once and the second joins. The
+  layer must not drop and come back.
+- Close every window, minimize, or Cmd-H the app, then press the key: a window
+  comes back in the layer.
+- With it up, Hypr+S swaps to main with no scrim flash, and the key swaps back.
+  Hypr+Shift+3 moves a member out; the key brings it back. Hypr+Shift+S on a
+  member sitting on a workspace sends it home with "→ <Name>".
+- Sleep and wake, a monitor unplug, a HyprMac quit and relaunch, and Retile All
+  with a member moved out: windows park again and tile in the inset region.
+- Record a taken chord in the key sheet, the Keys tab and the app launcher: each
+  refuses it and names the holder. Cmd+Space is refused while Spotlight's
+  shortcut is on and free once it is off.
+- Delete a scratchpad with its windows parked: they come back to a workspace.
+
 Retile All (Hypr+R):
 
 4. With two monitors, spread windows over workspaces 1 to 10 and switch to
@@ -171,7 +222,7 @@ Hypr+F (maximize):
   the layout back. Open a new window or close the maximized one: same.
 - Hover and click stay on the maximized window. Dim and the focus border follow it.
 - Each start and end shows the FULLSCREEN HUD. The Full menu bar shows the icon while a
-  showing workspace has a maximized window, and the glyphs again otherwise. Compact
+  showing workspace has a maximized window, and the numbers again otherwise. Compact
   fills its badge while the workspace it shows has one, or puts the icon beside a
   workspace name shown as text: anything but one Latin letter or digit (SF Symbols
   has badge symbols only for those).

@@ -38,51 +38,45 @@ enum WhatsNewFeatures {
     // update this before each release — see docs/release.md
     static let current: [WhatsNewFeature] = [
         WhatsNewFeature(
-            icon: "square.stack.3d.up",
-            title: "Floating Windows Stay in Front",
-            description: "Floating windows can now stay in front of your tiles, instead of slipping behind the window you're working in. Recommended. It needs Screen Recording, because macOS has no other way to do this, and HyprMac never saves the picture. Leave it off to keep the old behavior.",
+            icon: "display.2",
+            title: "Focus Returns Across Monitors",
+            description: "Switch to the workspace on your other monitor and back, and focus returns to the window you left instead of the first tile."
+        ),
+        WhatsNewFeature(
+            icon: "tray.2",
+            title: "Custom Scratchpads",
+            description: "Give an app its own scratchpad and key. The key opens the app and shows or hides its windows. Key recorders now say what holds a taken key.",
             tint: .magenta,
-            action: keepFloatersInFront()
+            action: setUpScratchpad()
         ),
         WhatsNewFeature(
-            icon: "arrow.left.and.right",
-            title: "Resize From the Gap",
-            description: "Grab the gap between two tiles to resize them, the way macOS lets you grab just outside a window's edge.",
-            credit: "dex157"
+            icon: "hand.draw",
+            title: "Trackpad Swipe",
+            description: "Swipe three fingers sideways on the trackpad. A quick flick switches workspaces, and a slower swipe opens the overview to pick one. Settings → Mouse turns it off, flips the direction, and flags macOS gestures that clash.",
+            credit: "gtkatakura"
         ),
         WhatsNewFeature(
-            icon: "circle.lefthalf.filled",
-            title: "Cleaner Dim on Switch",
-            description: "The old workspace's dim no longer fades over the new one's windows when you switch. The new windows' dim still fades in.",
-            credit: "dex157"
+            icon: "rectangle.2.swap",
+            title: "Better Switching",
+            description: "Coming back to a workspace focuses the window you left there. At a screen's edge, Hypr+Shift+arrow swaps with the nearest window on the next monitor.",
+            credit: "nasrullo-m and gtkatakura"
         ),
         WhatsNewFeature(
-            icon: "contextualmenu.and.cursorarrow",
-            title: "Pop-Ups Stay Open",
-            description: "Moving the pointer into an app's pop-up, like Outlook's color picker, no longer closes it. A window that gets its title a moment late gets hover focus again.",
-            credit: "kenmencher"
+            icon: "arrow.clockwise",
+            title: "Focus Next and Previous",
+            description: "Hypr+] and Hypr+[ move focus clockwise or back through the tiles on a workspace. A default key you delete now stays deleted, and Restore Default Keys in Settings → Keys brings it back."
         ),
         WhatsNewFeature(
-            icon: "macwindow.on.rectangle",
-            title: "Floaters Come Back in Front",
-            description: "Leave a workspace with a floating window focused, and it is focused and in front when you come back.",
-            tint: .magenta
+            icon: "menubar.rectangle",
+            title: "Menu Bar Numbers",
+            description: "The Full style shows plain numbers, and an S in a square marks the scratchpad. Floating windows have no marks. Window rules moved to Hypr+I.",
+            credit: "nasrullo-m"
         ),
         WhatsNewFeature(
-            icon: "arrow.up.left.and.arrow.down.right",
-            title: "Full Screen Stays Put",
-            description: "A switch, a retile or the tutorial's cleanup no longer takes a busy app's window out of full screen."
-        ),
-        WhatsNewFeature(
-            icon: "rectangle.dashed",
-            title: "Outlines Leave With Their Windows",
-            description: "A floating window's outline goes with it when you switch away, instead of lingering over the next workspace.",
-            tint: .magenta
-        ),
-        WhatsNewFeature(
-            icon: "keyboard",
-            title: "Caps Lock on Every Keyboard",
-            description: "A keyboard macOS finds a moment after HyprMac starts gets the Hypr key too, with no replugging."
+            icon: "wrench.and.screwdriver",
+            title: "Fixes",
+            description: "The color swatches open the color picker again, broken since 0.28.0. The Hypr corner brackets leave the old window at once. A launching app no longer freezes HyprMac. Open and Save panels float where the app puts them, so the tiles stay put. Dialogs, alerts, palettes and About This Mac float in front of the tiles too.",
+            credit: "Amin-El-Sayed"
         ),
     ]
 }
@@ -101,6 +95,43 @@ extension WhatsNewFeatures {
                 config.keepFloatingWindowsInFront = true
             },
             doneDetail: { AnyView(WhatsNewScreenRecordingStatus(access: access)) })
+    }
+}
+
+extension WhatsNewFeatures {
+    /// Opens Settings → Workspaces at the scratchpads. Done once one exists.
+    static func setUpScratchpad(config: UserConfig = .shared,
+                                open: @escaping () -> Void = {
+                                    SettingsWindow.show(.workspaces, at: .scratchpads)
+                                }) -> WhatsNewAction {
+        WhatsNewAction(
+            title: "Set One Up",
+            doneTitle: "Set Up",
+            isDone: { !config.scratchpads.isEmpty },
+            perform: {
+                hyprLog(.notice, .lifecycle, "what's new: opened settings at scratchpads")
+                open()
+            })
+    }
+}
+
+extension WhatsNewFeatures {
+    /// Turns on Get beta updates. The updater resets its cycle and may
+    /// find a beta right away. Off again in Settings → General → Updates.
+    static func getBetaUpdates(channel: UpdateChannel = .shared) -> WhatsNewAction {
+        WhatsNewAction(
+            title: "Turn On",
+            doneTitle: "On",
+            isDone: { channel.getsBetaUpdates },
+            perform: {
+                hyprLog(.notice, .lifecycle, "what's new: beta updates turned on")
+                channel.getsBetaUpdates = true
+            },
+            doneDetail: {
+                AnyView(Text("Turn them off in Settings → General → Updates.")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Color.hyprTextPrimary.opacity(0.5)))
+            })
     }
 }
 

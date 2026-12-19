@@ -68,7 +68,11 @@ is added at load when your `keybinds` leave that chord free.
 [Config key reference](keybinds-and-actions.md#config-key-reference) for every key. The module adds
 `version = 2`, `keybinds = [ ]`, `gapSize = 8`, `outerPadding = 8` and
 `enabled = true` for any you leave out. Set `settings.version` to override the
-schema version. Missing built-in keybinds are added at load, as for any config.
+schema version. Missing built-in keybinds are added at load on free chords.
+A config HyprMac can save remembers which defaults it offered, so one you
+delete stays deleted. A read-only Nix config is never saved, so every load
+adds any default missing from `keybinds`. To drop one, bind its chord to
+something else.
 
 `showDockIcon`, `menuBarStyle` and `updatesManagedExternally` are per-Mac
 preferences, not config keys. Nix sets them on every switch, so a change in
@@ -102,6 +106,21 @@ first turns on `launchd.enable`.
 
 After a switch that updates HyprMac, quit it and open it again. With `copyApps`
 the agent isn't restarted, so the old version keeps running.
+
+## Beta
+
+`packages.<system>.hyprmac-beta` installs the latest beta. It reads its version and SHA-256 from
+`Casks/hyprmac@beta.rb` on `main`, which the release script writes with each beta. Until the
+first beta ships, that file doesn't exist and the flake has no `hyprmac-beta`. Use it as the
+Home Manager module's `package`:
+
+```nix
+programs.hyprmac.package = inputs.hyprmac.packages.${pkgs.stdenv.hostPlatform.system}.hyprmac-beta;
+```
+
+A Nix install never shows the in-app "Get beta updates" switch; picking the package is the
+switch. `hyprmac-beta` stays on the last beta until the next one ships, even after a newer
+stable. Switch back to `hyprmac` when you want stable again.
 
 ## Read-only behavior
 

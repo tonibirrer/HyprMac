@@ -237,6 +237,7 @@ struct LayoutEngine {
     /// Smart-insert via `fittingPlacement`. Returns false if no leaf accepts
     /// the pair; the pass then reports a refusal (see `AdmissionRecovery`).
     /// `preferringTenant` is the focused tile, tried first in each pass.
+    /// `logging: false` keeps it silent for `LayoutFit`, which must not log.
     @discardableResult
     func smartInsertFitting(_ window: HyprWindow,
                             into tree: BSPTree,
@@ -244,6 +245,7 @@ struct LayoutEngine {
                             rect: CGRect,
                             skippingTenants: Set<CGWindowID> = [],
                             preferringTenant: CGWindowID? = nil,
+                            logging: Bool = true,
                             minimumSize: (HyprWindow?) -> CGSize) -> Bool {
         if tree.root.isEmpty {
             tree.root.window = window
@@ -271,7 +273,7 @@ struct LayoutEngine {
             leaf.splitOverrideIsAutomatic = true
         }
         tree.applyFullHeight()
-        if let leafRect = tree.rectForNode(leaf, in: rect, gap: gapSize, padding: outerPadding) {
+        if logging, let leafRect = tree.rectForNode(leaf, in: rect, gap: gapSize, padding: outerPadding) {
             hyprLog(.debug, .lifecycle, "smart insert fit at depth \(leaf.depth) (\(Int(leafRect.width))x\(Int(leafRect.height)))")
         }
         return true

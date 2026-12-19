@@ -34,10 +34,12 @@ final class WorkspaceOrchestrator {
     /// instead of sitting assigned, visible and in no tree.
     var noteAdmission: (TilingEngine.AdmissionResult) -> Void = { _ in }
 
-    var screenUnderCursor: () -> NSScreen = { NSScreen.main! }
+    var screenUnderCursor: () -> NSScreen? = { NSScreen.main }
     var currentFocusedWindow: () -> HyprWindow? = { nil }
     var actualFocusedWindow: () -> HyprWindow? = { nil }
     var focusTransferredWindow: (HyprWindow) -> Void = { $0.focusWithoutRaise() }
+    // the modal pop-up of a window's app that holds it (WindowManager.modalPopUp)
+    var modalHolder: (HyprWindow) -> HyprWindow? = { _ in nil }
     /// a switch put the incoming floaters back, before the retile brings
     /// the tiles back over them
     var didRevealFloaters: (Set<CGWindowID>) -> Void = { _ in }
@@ -49,6 +51,13 @@ final class WorkspaceOrchestrator {
     var warpCursor: (CGPoint) -> Void = { _ in }
     /// Settings: leave the cursor alone on a workspace switch.
     var keepsCursorOnSwitch: () -> Bool = { false }
+    /// the cursor in CG coordinates
+    var cursorLocation: () -> CGPoint? = { CGEvent(source: nil)?.location }
+    /// The last switch for a user activation warped the cursor onto one of
+    /// the app's windows. A window that app makes key next takes the
+    /// cursor while it has not moved (`followNewKeyWindow`, #126). Any
+    /// switch starts over.
+    private(set) var switchCursorClaim: UserActivationFocus.CursorClaim?
     var transferRejected: ((HyprWindow, String) -> Void)?
     var updateFocusBorder: (HyprWindow) -> Void = { _ in }
     var updatePositionCache: () -> Void = { }
@@ -113,8 +122,13 @@ final class WorkspaceOrchestrator {
     var isSwitchSettled: Bool { switchesInFlight == 0 && revealRetryPending.isEmpty }
     /// Per workspace, the floater that had focus when a switch hid it. Coming
     /// back focuses it again, in front, the way the user left it. A tile
-    /// focused at the switch clears the entry: the switch's usual pick stands.
+    /// focused at the switch clears the entry and goes in
+    /// `departedFocusedTile` instead.
     private(set) var departedFocusedFloater: [Int: CGWindowID] = [:]
+    /// Per workspace, the tile that had focus when a switch hid it. Coming
+    /// back focuses it again instead of the first tile in the walk. A
+    /// floater focused at the switch clears the entry.
+    private(set) var departedFocusedTile: [Int: CGWindowID] = [:]
     // the rule that keeps a window floating (Never tile or a float rule),
     // nil when none does. FloatingWindowController.floatRule(for:)
     var floatRule: (HyprWindow) -> FloatingRuleVerdict? = { _ in nil }
@@ -147,6 +161,9 @@ final class WorkspaceOrchestrator {
         /// focus as the switch left it. A re-tile moves focus only while it
         /// is still this, so a window the user picked since is never stolen.
         let focusAfterSwitch: CGWindowID
+        /// the window focus left this workspace from, when the switch had
+        /// one: the re-tile focuses it when it comes back
+        let departed: CGWindowID?
         let switchID: Int
     }
     private var droppedTiles: DroppedTiles?
@@ -154,6 +171,8 @@ final class WorkspaceOrchestrator {
     /// Retry delays after a dropped tile, ~1 s in total. Past that the
     /// next poll, or Hypr+N on the workspace, retries.
     private static let droppedTileRetryDelays: [TimeInterval] = [0.15, 0.3, 0.6]
+    /// The corner brackets shown while Hypr is held. Set by WindowManager.
+    weak var focusBrackets: FocusBrackets?
 
     init(workspaceManager: WorkspaceManager,
          tilingEngine: TilingEngine,
@@ -187,6 +206,7 @@ final class WorkspaceOrchestrator {
         }
         self.warpToWindow = { [weak cursorManager] in cursorManager?.warpToCenter(of: $0) }
         self.warpCursor = { [weak cursorManager] in cursorManager?.warp(to: $0) }
+        focusController.onMove = { [weak self] from, to in self?.noteFocusLeft(from, for: to) }
     }
 
     // MARK: - switch
@@ -203,7 +223,7 @@ final class WorkspaceOrchestrator {
               !stateCache.hiddenWindowIDs.contains(focused.windowID),
               !isScratchpadWindow(focused.windowID),
               let sourceWorkspace = workspaceManager.workspaceFor(focused.windowID),
-              sourceWorkspace != TilingEngine.scratchpadWorkspace,
+              !ScratchpadID.isScratchpad(sourceWorkspace),
               workspaceManager.isWorkspaceVisible(sourceWorkspace),
               let initialPhysicalScreen = displayManager.screen(for: focused),
               !workspaceManager.isMonitorDisabled(initialPhysicalScreen),
@@ -226,7 +246,7 @@ final class WorkspaceOrchestrator {
         guard sourceIDs.count > 1 else { return }
         // a direct ask: no rule refuses it. only a window that can't take a
         // tile is turned away
-        if FloatingAdmissionPolicy.reason(rule: nil, isSizeSettable: focused.isSizeSettable) != nil {
+        if FloatingAdmissionPolicy.reason(rule: nil, isSizeSettable: focused.isResizable) != nil {
             rejectTransfer(focused, message: "This window cannot be tiled")
             return
         }
@@ -395,18 +415,52 @@ final class WorkspaceOrchestrator {
     }
 
     /// A switch is hiding `hiding`. When the focused window is among them,
-    /// remember it for that workspace if it floats, and forget any earlier
-    /// floater if a tile has focus. Focus on another screen says nothing
-    /// about this workspace, so the entry stays.
+    /// remember it for that workspace. Focus on another screen says nothing
+    /// about this workspace, so the entries stay.
     private func noteDepartedFocus(hiding: Set<CGWindowID>) {
         let focused = focusController.lastFocusedID
         guard focused != 0, hiding.contains(focused),
               let workspace = workspaceManager.workspaceFor(focused) else { return }
-        if stateCache.floatingWindowIDs.contains(focused) {
-            departedFocusedFloater[workspace] = focused
+        rememberDepartedFocus(focused, on: workspace)
+    }
+
+    /// Focus moved from `from` to `to`. When `to` is on another workspace,
+    /// such as one already showing on another screen, remember `from` for
+    /// its workspace. Coming back to that workspace, still showing, focuses
+    /// it again instead of the first tile.
+    func noteFocusLeft(_ from: CGWindowID, for to: CGWindowID) {
+        guard from != 0, to != 0, let workspace = workspaceManager.workspaceFor(from),
+              !ScratchpadID.isScratchpad(workspace),
+              workspaceManager.workspaceFor(to) != workspace else { return }
+        rememberDepartedFocus(from, on: workspace)
+    }
+
+    /// a floater in `departedFocusedFloater`, a tile in
+    /// `departedFocusedTile`, each clearing the other
+    private func rememberDepartedFocus(_ id: CGWindowID, on workspace: Int) {
+        if stateCache.floatingWindowIDs.contains(id) {
+            departedFocusedFloater[workspace] = id
+            departedFocusedTile.removeValue(forKey: workspace)
         } else {
             departedFocusedFloater.removeValue(forKey: workspace)
+            departedFocusedTile[workspace] = id
         }
+    }
+
+    /// The floater and the tile remembered for `number`, each only while it
+    /// is among `windows` and still floating or tiled. A floater still
+    /// parked with its saved frame is not taken: its reveal was deferred.
+    /// Used once.
+    private func takeDepartedFocus(_ number: Int, among windows: [HyprWindow])
+        -> (floater: HyprWindow?, tile: HyprWindow?) {
+        let floater = departedFocusedFloater.removeValue(forKey: number).flatMap { id in
+            windows.first { $0.windowID == id && stateCache.floatingWindowIDs.contains(id)
+                && workspaceManager.savedFloatingFrame(for: id) == nil }
+        }
+        let tile = departedFocusedTile.removeValue(forKey: number).flatMap { id in
+            windows.first { $0.windowID == id && !stateCache.floatingWindowIDs.contains(id) }
+        }
+        return (floater, tile)
     }
 
     private func rejectTransfer(_ window: HyprWindow, message: String) {
@@ -438,8 +492,17 @@ final class WorkspaceOrchestrator {
     ///
     /// `preferredFrame` is where the caller just put the preferred window,
     /// for the warp when AX has not caught up with that write yet.
+    ///
+    /// `activatedPID` is the app whose user activation (Cmd-Tab, a Dock
+    /// click, a link) asked for the switch. When that app made another
+    /// window key while the switch ran, the switch leaves it key (#126).
     func switchWorkspace(_ number: Int, preferredWindowID: CGWindowID? = nil,
-                         preferredFrame: CGRect? = nil) {
+                         preferredFrame: CGRect? = nil, activatedPID: pid_t? = nil) {
+        // no displays at all: nowhere to switch to
+        guard let currentScreen = screenUnderCursor() else {
+            hyprLog(.notice, .workspace, "switch to \(number) skipped: no screens")
+            return
+        }
         // hold polls off for the duration of the transition. Tahoe AX
         // writes lag, so a poll mid-transition reads stale frames and
         // drift detection can falsely reassign windows. tagged as the
@@ -447,12 +510,12 @@ final class WorkspaceOrchestrator {
         // admitted under it (`isSwitchSettled`)
         suppressions.suppress(.workspaceTransition, for: SuppressionDelay.transition,
                               source: .workspaceSwitch)
+        // a switch for a user activation sets a new claim when it warps
+        switchCursorClaim = nil
         suppressions.suppress(.activationSwitch, for: SuppressionDelay.activationSwitch)
         suppressions.suppress(.mouseFocus, for: SuppressionDelay.mouseFocus)
         switchesInFlight += 1
         defer { switchesInFlight -= 1 }
-
-        let currentScreen = screenUnderCursor()
 
         // announce the switch before the AX sweep below. homeScreenForWorkspace
         // is a pure function of the workspace and the live screen layout, so
@@ -475,6 +538,66 @@ final class WorkspaceOrchestrator {
         // focusing another tile would raise it over the maximized one and end it
         let maximizedHere = tilingEngine.maximizedWindowID(onWorkspace: number)
 
+        // focus and raise the pick, unless the switch is for a user
+        // activation and its app has a key window already: the pick, which
+        // macOS made key, or another window it made key meanwhile, such as
+        // a pop-up it opened as it came forward. either way nothing is
+        // written, so the app's choice stands and a pop-up stays in front
+        // (#126). one discovery has not admitted yet gets the record and
+        // border when it is (new-pop-up, new-window)
+        func land(on pick: HyprWindow, reason: String) {
+            // a window its app's modal dialog holds: macOS fronts the dialog
+            let best = modalHolder(pick) ?? pick
+            var decision = UserActivationFocus.SwitchKey.focusPick
+            if let pid = activatedPID {
+                let readStart = Date()
+                let key = accessibility.focusedWindowID(ofPID: pid)
+                let listed = key.flatMap { id in WindowStacking.onScreen()?.first { $0.windowID == id } }
+                decision = UserActivationFocus.switchKey(
+                    pick: pick.windowID, best: best.windowID, keyWindowID: key,
+                    workspaceOf: workspaceManager.workspaceFor,
+                    isWorkspaceVisible: workspaceManager.isWorkspaceVisible,
+                    isOnScreen: { _ in listed?.isVisible ?? false })
+                let seen = listed.map { "listed, alpha \($0.alpha)" } ?? "not listed on screen"
+                hyprLog(.notice, .focus, "switch: ws\(number) for the activation of pid=\(pid): its key window "
+                        + "\(key.map(String.init) ?? "nil") (\(seen), ws \(key.flatMap(workspaceManager.workspaceFor).map(String.init) ?? "none"), "
+                        + "read in \(Self.ms(since: readStart))ms) — pick \(best.windowID): \(decision)")
+            }
+            var keptWindow: HyprWindow?
+            switch decision {
+            case .focusPick:
+                willFocusSwitchPick(best)
+                best.focus()
+            case .pickAlreadyKey:
+                break
+            case .keep(let kept):
+                keptWindow = allWindows.first { $0.windowID == kept } ?? stateCache.cachedWindows[kept]
+                if keptWindow == nil {
+                    hyprLog(.notice, .focus, "switch: ws\(number) kept key window \(kept) not admitted yet")
+                }
+            }
+            // the cursor goes where focus lands: a kept window, else the
+            // pick. a kept window not admitted yet takes it on admission
+            let plan = UserActivationFocus.switchWarp(decision, best: best.windowID,
+                                                      preferredWindowID: preferredWindowID,
+                                                      keptAdmitted: keptWindow.map { workspaceManager.workspaceFor($0.windowID) != nil } ?? false,
+                                                      keepsCursor: keepsCursorOnSwitch())
+            let onto = plan.windowID.flatMap { id in [best, keptWindow].compactMap { $0 }.first { $0.windowID == id } } ?? best
+            let target = onto.windowID
+            // the placed frame is the caller's window's, never a kept one's
+            let point = warp(plan, onto: onto,
+                             placedFrame: target == preferredWindowID ? preferredFrame : nil,
+                             workspace: number, screen: result.screen, cursorScreen: currentScreen)
+            if let pid = activatedPID {
+                switchCursorClaim = point.map { .init(pid: pid, windowID: target, point: $0) }
+                hyprLog(.notice, .focus, "switch: ws\(number) cursor for the activation of pid=\(pid): \(plan)"
+                        + (point.map { " at (\(Int($0.x)),\(Int($0.y))), a window it makes key next takes it" } ?? ", no warp onto a window"))
+            }
+            let recorded = keptWindow ?? best
+            focusController.recordFocus(recorded.windowID, reason: keptWindow == nil ? reason : "\(reason)-kept-key")
+            updateFocusBorder(recorded)
+        }
+
         if result.alreadyVisible {
             // Hypr+N on the workspace that is up retries a tile its switch
             // dropped — the one key the user reaches for when it is empty
@@ -485,12 +608,18 @@ final class WorkspaceOrchestrator {
             // window the user last had focused there wins over the first
             // tiled window in enumeration order.
             let visibleWindows = allWindows.filter { result.toShow.contains($0.windowID) }
-            // an explicit target (overview pick, dedicated-workspace move) wins,
-            // then a maximized window (focusing another tile would end it),
-            // then the window the user last had focused here
-            let remembered = preferredWindowID ?? maximizedHere
-                ?? workspaceManager.lastFocusedWindow(onWorkspace: number)
-            let best = visibleWindows.first(where: { $0.windowID == remembered })
+            // the window that already has focus here keeps it: pressing the
+            // key for the workspace you are on doesn't move focus to the
+            // first tile
+            let focusedHere = visibleWindows.first { $0.windowID == focusController.lastFocusedID }
+            // focus is on another screen: the window it left this workspace
+            // from, the way a return to a hidden workspace picks it
+            let departed = focusedHere == nil ? takeDepartedFocus(number, among: visibleWindows) : (floater: nil, tile: nil)
+            let best = visibleWindows.first(where: { $0.windowID == preferredWindowID })
+                ?? departed.floater
+                ?? visibleWindows.first(where: { $0.windowID == maximizedHere })
+                ?? focusedHere
+                ?? departed.tile
                 ?? visibleWindows.first(where: { !stateCache.floatingWindowIDs.contains($0.windowID) })
                 ?? visibleWindows.first
             // its fullscreen window comes back up if the user left its Space
@@ -498,13 +627,7 @@ final class WorkspaceOrchestrator {
             if fullscreenUp {
                 focusBorder.hide(); dimmingOverlay.hideAll()
             } else if let best {
-                willFocusSwitchPick(best)
-                best.focus()
-                warp(toSwitchPick: best, preferredWindowID: preferredWindowID,
-                     placedFrame: preferredFrame, workspace: number, screen: result.screen,
-                     cursorScreen: currentScreen)
-                focusController.recordFocus(best.windowID, reason: "switchWorkspace-already-visible")
-                updateFocusBorder(best)
+                land(on: best, reason: "switchWorkspace-already-visible")
             } else {
                 warpToEmptyScreen(result.screen, cursorScreen: currentScreen)
                 focusBorder.hide(); dimmingOverlay.hideAll()
@@ -541,15 +664,23 @@ final class WorkspaceOrchestrator {
             toShow.insert(wid)
         }
 
-        // the focused window is about to be parked: drop its border NOW,
-        // before the wallpaper swap, hide pass and retile (~0.5–1.5 s in
-        // total). Left in place it stays painted at the old rect on top of
-        // the windows arriving there. No fade — a fade would play over the
-        // incoming layout too. The border comes back on the new focus
-        // target after the retile. The outgoing floaters' outlines go with
-        // upstream's instant switch below.
-        focusBorder.hide(fade: false)
         noteDepartedFocus(hiding: toHide)
+        // the Hypr-held brackets and the focus border on an outgoing window
+        // go now, with no fade. the retile and park below hold the main
+        // thread, so they would sit on the old frame over the incoming
+        // windows until the switch's focus draws them on the new pick.
+        // (fork: after the sticky carry, so a carried window keeps its border)
+        var droppedChrome = false
+        if let brackets = focusBrackets, let tracked = brackets.trackedWindowID,
+           toHide.contains(tracked) {
+            brackets.hide(fade: false)
+            droppedChrome = true
+        }
+        if let tracked = focusBorder.trackedWindowID, toHide.contains(tracked) {
+            focusBorder.hide(fade: false)
+            droppedChrome = true
+        }
+        if droppedChrome { CATransaction.flush() }
 
         // the outgoing dim goes at once, so it never fades over the incoming
         // windows; theirs fades in once the switch's focus lands
@@ -622,21 +753,21 @@ final class WorkspaceOrchestrator {
         let newWorkspaceWindows = allWindows.filter { toShow.contains($0.windowID) }
         let own = newWorkspaceWindows.filter { !carried.contains($0.windowID) }
         // an explicit target (overview pick, dedicated-workspace move) wins
-        // over the memory, and may be a carried window
-        let remembered = workspaceManager.lastFocusedWindow(onWorkspace: number)
-        // a maximized window beats the memory: focusing another tile would
-        // raise it over the maximized one and end it
-        // the floater focused when this workspace was left, still floating
-        // here, and back on screen: a reveal that kept its saved frame (its
-        // app could not say whether it is in full screen) left it parked
-        let departed = departedFocusedFloater.removeValue(forKey: number).flatMap { id in
-            newWorkspaceWindows.first { $0.windowID == id && stateCache.floatingWindowIDs.contains(id)
-                && workspaceManager.savedFloatingFrame(for: id) == nil }
-        }
+        // over the memory, and may be a carried window. a maximized window
+        // beats the departed tile: focusing another tile would raise it over
+        // the maximized one and end it
+        // the floater or tile focused when this workspace was left, still
+        // here. a reveal that kept a floater's saved frame (its app could not
+        // say whether it is in full screen) left it parked, so it is skipped.
+        // fork: its id is kept for a dropped-tile re-tile, which may bring it
+        // back after the retile below missed it. only the workspace's own
+        // windows are recalled: a carried sticky window never wins over them
+        let departedID = departedFocusedTile[number] ?? departedFocusedFloater[number]
+        let departed = takeDepartedFocus(number, among: own)
         let recalled = newWorkspaceWindows.first { $0.windowID == preferredWindowID }
-            ?? departed
+            ?? departed.floater
             ?? newWorkspaceWindows.first { $0.windowID == maximizedHere }
-            ?? own.first { $0.windowID == remembered }
+            ?? departed.tile
         let tiled = own.first { !stateCache.floatingWindowIDs.contains($0.windowID) }
             ?? newWorkspaceWindows.first { !stateCache.floatingWindowIDs.contains($0.windowID) }
         let best = recalled ?? tiled ?? own.first ?? newWorkspaceWindows.first
@@ -684,13 +815,7 @@ final class WorkspaceOrchestrator {
         if fullscreenUp {
             focusBorder.hide(); dimmingOverlay.hideAll()
         } else if let best {
-            willFocusSwitchPick(best)
-            best.focus()
-            warp(toSwitchPick: best, preferredWindowID: preferredWindowID,
-                 placedFrame: preferredFrame, workspace: number, screen: result.screen,
-                 cursorScreen: currentScreen)
-            focusController.recordFocus(best.windowID, reason: "switchWorkspace-after-show")
-            updateFocusBorder(best)
+            land(on: best, reason: "switchWorkspace-after-show")
         } else {
             warpToEmptyScreen(result.screen, cursorScreen: currentScreen)
             // the outgoing windows are parked: their dim goes at once
@@ -698,7 +823,7 @@ final class WorkspaceOrchestrator {
         }
 
         leaveForeignFullscreen(number, focused: fullscreenUp ? nil : best)
-        noteDroppedTiles(tiledBefore, on: number, evidence: evidence)
+        noteDroppedTiles(tiledBefore, on: number, evidence: evidence, departed: departedID)
 
         NotificationCenter.default.post(name: .hyprMacWorkspaceChanged, object: nil)
         onDidSwitch(number, result.screen)
@@ -713,7 +838,7 @@ final class WorkspaceOrchestrator {
         if totalMS > Self.slowSwitchMS {
             hyprLog(.notice, .lifecycle, "switch: ws\(number) took \(totalMS)ms (walk \(walkMS)ms, retile \(tileMS)ms, focus and rest \(totalMS - walkMS - tileMS)ms; \(phases))")
         } else {
-            hyprLog(.debug, .lifecycle, "switch: ws\(number) took \(totalMS)ms (\(phases))")
+            hyprLog(.debug, .lifecycle, "switch: ws\(number) took \(totalMS)ms (walk \(walkMS)ms, retile \(tileMS)ms, focus and rest \(totalMS - walkMS - tileMS)ms; \(phases))")
         }
     }
 
@@ -856,7 +981,7 @@ final class WorkspaceOrchestrator {
         defer { if !revealed.isEmpty { onFloatersRevealed(revealed) } }
         for w in allWindows where stateCache.floatingWindowIDs.contains(w.windowID) {
             guard let ws = workspaceManager.workspaceFor(w.windowID),
-                  ws != ScratchpadController.workspace,
+                  !ScratchpadID.isScratchpad(ws),
                   workspaceManager.isWorkspaceVisible(ws),
                   workspaceManager.savedFloatingFrame(for: w.windowID) != nil
             else { continue }
@@ -907,13 +1032,14 @@ final class WorkspaceOrchestrator {
     /// does not retile. Both screens stay empty until the user switches
     /// away and back. So the switch notes every live tile its retile
     /// dropped, and retiles again once the window list has it.
-    private func noteDroppedTiles(_ tiledBefore: Set<CGWindowID>, on workspace: Int, evidence: String?) {
+    private func noteDroppedTiles(_ tiledBefore: Set<CGWindowID>, on workspace: Int, evidence: String?,
+                                  departed: CGWindowID? = nil) {
         let dropped = untiledLiveTiles(tiledBefore, on: workspace)
         guard !dropped.isEmpty else { return }
         hyprLog(.notice, .lifecycle, "switch: ws\(workspace) retile dropped tiles \(dropped.sorted()) — not in the window list (\(evidence ?? describeUnlistedWindows(dropped))); retrying")
         droppedTiles = DroppedTiles(workspace: workspace, ids: dropped,
                                     focusAfterSwitch: focusController.lastFocusedID,
-                                    switchID: switchCount)
+                                    departed: departed, switchID: switchCount)
         scheduleDroppedTileRetry(attempt: 0)
     }
 
@@ -976,9 +1102,8 @@ final class WorkspaceOrchestrator {
             targetID = focused
         } else if workspaceManager.windowIDs(onWorkspace: dropped.workspace).contains(focused) {
             return
-        } else if let remembered = workspaceManager.lastFocusedWindow(onWorkspace: dropped.workspace),
-                  placed.contains(remembered) {
-            targetID = remembered
+        } else if let departed = dropped.departed, placed.contains(departed) {
+            targetID = departed
         } else if let first = placed.min() {
             targetID = first
         } else {
@@ -1069,18 +1194,58 @@ final class WorkspaceOrchestrator {
     /// With the keep-cursor setting on, a plain pick leaves the cursor where
     /// it is, unless the workspace is on another display. A picked window
     /// still gets the cursor: that is a move following its window, or a pick
-    /// in the overview, not a plain switch.
-    private func warp(toSwitchPick window: HyprWindow, preferredWindowID: CGWindowID?,
+    /// in the overview, not a plain switch. `UserActivationFocus.switchWarp`
+    /// decides which; `window` is the one the plan names.
+    ///
+    /// Returns where the cursor went when it went onto the window.
+    private func warp(_ plan: UserActivationFocus.SwitchWarp, onto window: HyprWindow,
                       placedFrame: CGRect?, workspace: Int, screen: NSScreen,
-                      cursorScreen: NSScreen) {
-        if window.windowID == preferredWindowID {
-            warpCursor(followPoint(for: window, workspace: workspace, screen: screen,
-                                   placedFrame: placedFrame))
-        } else if keepsCursorOnSwitch() {
+                      cursorScreen: NSScreen) -> CGPoint? {
+        switch plan {
+        case .follow:
+            let point = followPoint(for: window, workspace: workspace, screen: screen,
+                                    placedFrame: placedFrame)
+            warpCursor(point)
+            return point
+        case .center:
+            guard let center = window.onScreenCenter else { return nil }
+            warpCursor(center)
+            return center
+        case .screenOnly:
             warpToScreenCenterIfElsewhere(screen, cursorScreen: cursorScreen)
-        } else {
-            cursorManager.warpToCenter(of: window)
+            return nil
         }
+    }
+
+    /// A window the activated app made key after its switch warped the
+    /// cursor (a late pop-up, a new window, a kept window admitted only
+    /// now) takes the cursor while the user has not moved it
+    /// (`UserActivationFocus.newKeyCursor`). `frame` is its tile's slot,
+    /// else its on-screen frame. The app's first such window spends the
+    /// switch's claim.
+    func followNewKeyWindow(_ window: HyprWindow, frame: CGRect?, reason: String) {
+        guard let claim = switchCursorClaim else { return }
+        let cursor = cursorLocation()
+        let decision = UserActivationFocus.newKeyCursor(claim: claim, windowID: window.windowID,
+                                                        pid: window.ownerPID, cursor: cursor, frame: frame)
+        if claim.pid == window.ownerPID { switchCursorClaim = nil }
+        let at = cursor.map { "(\(Int($0.x)),\(Int($0.y)))" } ?? "nil"
+        switch decision {
+        case .warp(let point):
+            warpCursor(point)
+            hyprLog(.notice, .focus, "\(reason) \(window.windowID) of pid=\(window.ownerPID): cursor \(at) → "
+                    + "(\(Int(point.x)),\(Int(point.y))), off \(claim.windowID) where the switch put it")
+        case .leave(let why):
+            hyprLog(.notice, .focus, "\(reason) \(window.windowID) of pid=\(window.ownerPID): cursor stays at \(at): \(why)")
+        }
+    }
+
+    /// Another app came forward: a window the earlier activation's app
+    /// opens from now on is not part of that activation.
+    func noteAppActivated(pid: pid_t) {
+        guard let claim = switchCursorClaim, claim.pid != pid else { return }
+        switchCursorClaim = nil
+        hyprLog(.notice, .focus, "switch cursor claim for pid=\(claim.pid) dropped: pid=\(pid) activated")
     }
 
     /// An empty workspace has no window to go to.
@@ -1438,22 +1603,30 @@ final class WorkspaceOrchestrator {
     private func followPoint(for window: HyprWindow, workspace: Int, screen: NSScreen,
                              placedFrame: CGRect? = nil) -> CGPoint {
         let rect = displayManager.cgRect(for: screen)
-        let candidates: [(String, CGRect?)] = [
-            ("slot", tilingEngine.intendedRect(for: window.windowID, onWorkspace: workspace, screen: screen)),
-            ("placed frame", placedFrame),
-            ("live frame", window.frame),
+        // asked in order, so the live frame's AX read only runs when the
+        // slot and the placed frame both miss
+        let candidates: [(String, () -> CGRect?)] = [
+            ("slot", { self.tilingEngine.intendedRect(for: window.windowID, onWorkspace: workspace, screen: screen) }),
+            ("placed frame", { placedFrame }),
+            ("live frame", { window.frame }),
         ]
-        var point = CGPoint(x: rect.midX, y: rect.midY)
-        var source = "screen middle"
-        for case let (name, frame?) in candidates
-        where rect.contains(CGPoint(x: frame.midX, y: frame.midY)) {
-            point = CGPoint(x: frame.midX, y: frame.midY)
-            source = name
-            break
-        }
+        let (point, source) = Self.followPoint(in: rect, candidates: candidates)
         hyprLog(.notice, .workspace, "follow warp: \(window.windowID) → ws\(workspace)"
                 + " \(screen.localizedName) at (\(Int(point.x)),\(Int(point.y))) from \(source)")
         return point
+    }
+
+    /// The middle of the first candidate frame whose middle lies in `rect`,
+    /// else the middle of `rect`. A candidate is read only when every one
+    /// before it missed.
+    static func followPoint(in rect: CGRect,
+                            candidates: [(String, () -> CGRect?)]) -> (CGPoint, String) {
+        for (name, read) in candidates {
+            guard let frame = read() else { continue }
+            let mid = CGPoint(x: frame.midX, y: frame.midY)
+            if rect.contains(mid) { return (mid, name) }
+        }
+        return (CGPoint(x: rect.midX, y: rect.midY), "screen middle")
     }
 
     /// Focus the best remaining window on `screen`'s active workspace
@@ -1560,7 +1733,7 @@ final class WorkspaceOrchestrator {
             let id = window.windowID
             let source = workspaceManager.workspaceFor(id)
             if source == number { continue }
-            if number == TilingEngine.scratchpadWorkspace || source == TilingEngine.scratchpadWorkspace
+            if ScratchpadID.isScratchpad(number) || (source.map(ScratchpadID.isScratchpad) ?? false)
                 || isScratchpadWindow(id) {
                 result.refused[id] = .scratchpad
                 continue

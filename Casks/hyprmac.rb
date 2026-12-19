@@ -1,6 +1,6 @@
 cask "hyprmac" do
-  version "0.29.0"
-  sha256 "7e11cc0d0e71dd44cf37288577a9cccd1f36e3c5d7ba4cb4e3aa45d361ef5021"
+  version "0.30.1"
+  sha256 "9d7d32f3e977d77000472f477988046d4cb4344a94bd71151b2b1f8faa5f4359"
 
   url "https://github.com/zacharytgray/HyprMac/releases/download/v#{version}/HyprMac.dmg"
   name "HyprMac"
@@ -8,6 +8,7 @@ cask "hyprmac" do
   homepage "https://hyprmac.app"
 
   auto_updates true
+  conflicts_with cask: "hyprmac@beta"
   depends_on macos: :ventura
 
   app "HyprMac.app"

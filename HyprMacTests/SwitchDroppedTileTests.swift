@@ -119,7 +119,10 @@ final class SwitchDroppedTileTests: XCTestCase {
     }
 
     func testTheRetryFocusesAReTiledWindowWhenTheSwitchFoundNone() {
-        manager.noteFocus(402)
+        // focus left the hidden workspace from 402 for a window on the
+        // visible one
+        manager.assignWindow(999, toWorkspace: visibleWorkspace)
+        orchestrator.noteFocusLeft(402, for: 999)
         listed = []
         orchestrator.switchWorkspace(hiddenWorkspace)
         XCTAssertNotEqual(focus.lastFocusedID, 402, "the switch had nothing to focus")

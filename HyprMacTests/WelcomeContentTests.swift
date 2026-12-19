@@ -1,17 +1,83 @@
+import AppKit
 import XCTest
 @testable import HyprMac
 import Carbon
 
 final class WelcomeContentTests: XCTestCase {
-    func testWhatsNewDescribesOnlyThe0290Changes() {
-        let features = WhatsNewFeatures.current
+    func testWhatsNewDescribesOnlyThe0301Changes() {
+        // 0.30.1's fix comes first; 0.30.0's entries stay for anyone skipping it
+        let all = WhatsNewFeatures.current
+        XCTAssertEqual(all[0].title, "Focus Returns Across Monitors")
+        XCTAssertTrue(all[0].description.contains("other monitor"))
+        XCTAssertNil(all[0].action)
+        XCTAssertNil(all[0].credit)
+        XCTAssertNotNil(NSImage(systemSymbolName: all[0].icon, accessibilityDescription: nil))
+        let features = Array(all.dropFirst())
 
-        XCTAssertEqual(features.map(\.title), ["Floating Windows Stay in Front", "Resize From the Gap", "Cleaner Dim on Switch", "Pop-Ups Stay Open", "Floaters Come Back in Front", "Full Screen Stays Put", "Outlines Leave With Their Windows", "Caps Lock on Every Keyboard"])
-        XCTAssertEqual(features.compactMap(\.credit), ["dex157", "dex157", "kenmencher"])
-        // only the top row has a button: Turn On for floaters in front
-        XCTAssertEqual(features.compactMap { $0.action?.title }, ["Turn On"])
-        XCTAssertTrue(features[0].description.contains("Screen Recording"))
+        XCTAssertEqual(features.map(\.title), ["Custom Scratchpads", "Trackpad Swipe", "Better Switching",
+                                               "Focus Next and Previous", "Menu Bar Numbers", "Fixes"])
+        XCTAssertEqual(features.compactMap(\.credit), ["gtkatakura", "nasrullo-m and gtkatakura", "nasrullo-m",
+                                                       "Amin-El-Sayed"])
+        XCTAssertEqual(features[0].tint, .magenta)
+        // Set One Up for custom scratchpads; the switching changes are always on
+        XCTAssertEqual(features.compactMap { $0.action?.title }, ["Set One Up"])
+        XCTAssertTrue(features[0].description.contains("taken key"), "the shortcut checker rides on the scratchpads row")
+        // swipe is on by default, so its row has no button
+        XCTAssertEqual(features[1].tint, .cyan)
+        XCTAssertNil(features[1].action)
+        XCTAssertEqual(features[1].credit, "gtkatakura")
+        XCTAssertTrue(features[1].description.contains("three fingers"))
+        XCTAssertTrue(features[1].description.contains("Settings → Mouse"))
+        XCTAssertNil(features[2].action)
+        XCTAssertTrue(features[2].description.contains("window you left"))
+        XCTAssertTrue(features[2].description.contains("Hypr+Shift+arrow"))
+        XCTAssertFalse(features[2].description.contains("beta"), "on for everyone, not only betas")
+        XCTAssertNotNil(NSImage(systemSymbolName: features[2].icon, accessibilityDescription: nil))
+        XCTAssertTrue(features[3].description.contains("Hypr+]"))
+        XCTAssertTrue(features[3].description.contains("Restore Default Keys"))
+        XCTAssertTrue(features[5].description.contains("0.28.0"))
+        XCTAssertTrue(features[5].description.contains("Open and Save panels"))
+        XCTAssertTrue(features[5].description.contains("Dialogs, alerts, palettes and About This Mac"))
         XCTAssertEqual(WelcomeContent.productURL.absoluteString, "https://hyprmac.app/")
+    }
+
+    // Set One Up opens Settings at the scratchpads, and is done once one exists
+    func testSetOneUpOpensSettingsAndIsDoneOnceAScratchpadExists() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = ConfigStore(localConfigURL: dir.appendingPathComponent("config.json"),
+                                monitorConfigURL: dir.appendingPathComponent("monitors.json"),
+                                iCloudRootURL: dir.appendingPathComponent("icloud"))
+        let config = UserConfig(store: store, iCloudSyncEnabled: false, showDockIcon: false, repairsOnLaunch: false)
+        var opened = 0
+        let action = WhatsNewFeatures.setUpScratchpad(config: config, open: { opened += 1 })
+        XCTAssertFalse(action.isDone())
+        action.perform()
+        XCTAssertEqual(opened, 1)
+        XCTAssertFalse(action.isDone(), "opening Settings alone sets nothing up")
+        _ = config.addScratchpad(named: "Terminal")
+        XCTAssertTrue(action.isDone())
+        XCTAssertEqual(action.doneTitle, "Set Up")
+    }
+
+    // Turn On flips Get beta updates, which resets the updater's cycle
+    func testTurnOnGetsBetaUpdates() throws {
+        let suite = "WelcomeContentTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let channel = UpdateChannel(defaults: defaults, runningVersion: "0.29.1")
+        var resets = 0
+        channel.onChange = { resets += 1 }
+        let action = WhatsNewFeatures.getBetaUpdates(channel: channel)
+        XCTAssertFalse(action.isDone())
+        action.perform()
+        XCTAssertTrue(channel.getsBetaUpdates)
+        XCTAssertEqual(channel.allowedChannels, ["beta"])
+        XCTAssertEqual(resets, 1)
+        XCTAssertTrue(action.isDone())
+        XCTAssertEqual(action.doneTitle, "On")
+        XCTAssertNotNil(action.doneDetail)
     }
 
     // Turn On flips the switch, which asks macOS for Screen Recording, and

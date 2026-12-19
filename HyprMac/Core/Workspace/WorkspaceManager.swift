@@ -40,13 +40,6 @@ class WorkspaceManager {
     /// reveal so floaters return to their last user-chosen position.
     private var savedFloatingFrames: [CGWindowID: CGRect] = [:]
 
-    /// Workspace → the window that last had focus while assigned to it.
-    /// Fed by `noteFocus`; read by the workspace switch so returning to a
-    /// workspace lands on the tile the user left, not the first tile in
-    /// enumeration order (in accordion mode that is the front slot, so a
-    /// Cmd-Tab away and back used to snap the stack to tile 1). Entries
-    /// drop when the window closes or moves to another workspace.
-    private var lastFocusedWindow: [Int: CGWindowID] = [:]
 
     /// The workspace each display last showed, so a display that leaves and
     /// comes back shows it again. Written under the display's name and
@@ -138,12 +131,12 @@ class WorkspaceManager {
     /// Total number of virtual workspaces (`Constants.workspaceRange`).
     let workspaceCount = Constants.workspaceCount
 
-    /// True while the scratchpad layer is summoned. Workspace 0 is the
-    /// scratchpad pseudo-workspace — never in `monitorWorkspace`, so its
-    /// visibility is this flag alone. Routing it through
-    /// `isWorkspaceVisible` propagates member behavior to FFM, floater
-    /// cycling, raise-behind, dim carve-outs, and discovery for free.
-    var scratchpadVisible = false
+    /// The scratchpad layer that is up, nil while none is. A scratchpad's
+    /// pseudo-workspace is never in `monitorWorkspace`, so its visibility is
+    /// this alone. Routing it through `isWorkspaceVisible` propagates member
+    /// behavior to FFM, floater cycling, raise-behind, dim carve-outs, and
+    /// discovery for free.
+    var visibleScratchpad: ScratchpadID?
 
     /// Workspaces (within `Constants.workspaceRange`) that opt into showing sticky windows. Mirrors
     /// `UserConfig.stickyWorkspaces`; set by the owner.
@@ -396,9 +389,9 @@ class WorkspaceManager {
     }
 
     /// `true` when `workspace` is currently shown on any screen.
-    /// Workspace 0 (scratchpad) is visible only while summoned.
+    /// A scratchpad is visible only while its layer is up.
     func isWorkspaceVisible(_ workspace: Int) -> Bool {
-        if workspace == 0 { return scratchpadVisible }
+        if let id = ScratchpadID(workspace: workspace) { return visibleScratchpad == id }
         return monitorWorkspace.values.contains(workspace)
     }
 
@@ -408,7 +401,6 @@ class WorkspaceManager {
         let oldDesc: String
         if let old = windowWorkspaces[windowID] {
             workspaceWindowSets[old]?.remove(windowID)
-            if old != workspace { forgetFocus(windowID, leaving: old) }
             oldDesc = "ws\(old)"
         } else {
             oldDesc = "none"
@@ -439,28 +431,6 @@ class WorkspaceManager {
         workspaceWindowSets[workspace] ?? []
     }
 
-    /// Remember `windowID` as the last-focused window of its workspace.
-    /// No-op for unassigned windows (floaters without a workspace).
-    func noteFocus(_ windowID: CGWindowID) {
-        guard let ws = windowWorkspaces[windowID] else { return }
-        lastFocusedWindow[ws] = windowID
-    }
-
-    /// The window that last had focus on `workspace`, or `nil` when none
-    /// was recorded or it has since left the workspace.
-    func lastFocusedWindow(onWorkspace workspace: Int) -> CGWindowID? {
-        guard let wid = lastFocusedWindow[workspace],
-              windowWorkspaces[wid] == workspace else { return nil }
-        return wid
-    }
-
-    /// Drop `windowID` from the per-workspace focus memory when it stops
-    /// being `old`'s window. Called on every reassignment and removal.
-    private func forgetFocus(_ windowID: CGWindowID, leaving old: Int?) {
-        guard let old, lastFocusedWindow[old] == windowID else { return }
-        lastFocusedWindow.removeValue(forKey: old)
-    }
-
     /// Snapshot regular workspace membership for deterministic bulk operations.
     func regularWorkspaceWindowIDs() -> [Int: Set<CGWindowID>] {
         Dictionary(uniqueKeysWithValues: Constants.workspaceRange.map {
@@ -480,7 +450,6 @@ class WorkspaceManager {
         let oldDesc: String
         if let old = windowWorkspaces[windowID] {
             workspaceWindowSets[old]?.remove(windowID)
-            if old != workspace { forgetFocus(windowID, leaving: old) }
             oldDesc = "ws\(old)"
         } else {
             oldDesc = "none"
@@ -498,7 +467,6 @@ class WorkspaceManager {
         parkFailures.removeValue(forKey: windowID)
         if let old = windowWorkspaces[windowID] {
             workspaceWindowSets[old]?.remove(windowID)
-            forgetFocus(windowID, leaving: old)
         }
         windowWorkspaces.removeValue(forKey: windowID)
         savedFloatingFrames.removeValue(forKey: windowID)
@@ -546,7 +514,7 @@ class WorkspaceManager {
         }
         let pos = hidePosition()
         let rc = window.setPositionOnly(pos)
-        guard rc == .success else {
+        guard AXFault.classify(rc, .write) == .none else {
             parkFailed(window, reason: "park write failed rc=\(rc.rawValue)")
             return
         }

@@ -3,7 +3,8 @@
 Tiling window manager for macOS, inspired by Hyprland. It is an unsandboxed Swift/SwiftUI menu
 bar app built on Accessibility plus private SkyLight APIs, so SIP stays on. The Hypr key is
 Caps Lock by default (remapped to F18 through `hidutil`). It has BSP dwindle tiling, 10
-workspaces with home monitors, a floating scratchpad layer, and multi-monitor support.
+workspaces with home monitors, scratchpad layers (a main one and custom ones with their own key),
+and multi-monitor support.
 
 ## Where work runs
 
@@ -18,6 +19,8 @@ workspaces with home monitors, a floating scratchpad layer, and multi-monitor su
   removing files. Never hand-edit `project.pbxproj`. On a PR, regenerate and compare; stale
   hand-edited copies have dropped tests before.
 - `TilingEngine` owns the BSP trees. Nothing else mutates a tree.
+- Never compare a workspace number to 0. Use `ScratchpadID`: `isScratchpad(_:)` for "any
+  scratchpad", an ID comparison for "this one". `ScratchpadIDUsageTests` scans for it.
 - `Action` JSON wire keys are frozen, including legacy ones like `switchDesktop`. Never rename
   one. Config decoding drops only the bad keybind. Schema changes need a `ConfigMigration` step
   and `KeybindDecoderToleranceTests` updates.
@@ -58,7 +61,8 @@ Tests do not prove window behavior; say so if you did not check it live.
   update flow against a fake feed.
 - `docs/laptop-debug-deployment.md`: `build-debug.sh` and the MacBook redeploy recipe.
 - `docs/debugging.md`: log subsystems, `/usr/bin/log`, file log, debug recipes.
-- `docs/release.md`: What's New step, `scripts/release.sh`, failure recovery.
+- `docs/release.md`: stable and beta channels, build numbers, What's New step,
+  `scripts/release.sh`, failure recovery.
 - `docs/architecture.md`: component map, ownership, threading, module layout.
 - `docs/tiling-algorithm.md`: dwindle, smart insert, layout passes, drag classification.
 - `docs/keybinds-and-actions.md`: Action wire format, frozen keys, decoder tolerance.

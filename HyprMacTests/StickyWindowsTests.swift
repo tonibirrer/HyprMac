@@ -86,7 +86,7 @@ final class StickyWindowsTests: XCTestCase {
     func testScratchpadMembersNeverCarry() {
         sticky = [10]
         workspaces.stickyWorkspaces = [1, 2]
-        workspaces.assignWindow(10, toWorkspace: ScratchpadController.workspace)
+        workspaces.assignWindow(10, toWorkspace: ScratchpadID.main.workspace)
         switchTo(2)
         XCTAssertEqual(workspaces.stickyWindowsToCarry(into: 2), [])
     }
