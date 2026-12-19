@@ -6,13 +6,19 @@ final class WelcomeContentTests: XCTestCase {
     func testWhatsNewDescribesOnlyThe0300Changes() {
         let features = WhatsNewFeatures.current
 
-        XCTAssertEqual(features.map(\.title), ["Custom Scratchpads", "Experimental Switches", "Menu Bar Numbers", "Fixes"])
+        XCTAssertEqual(features.map(\.title), ["Custom Scratchpads", "Experimental Switches", "Focus Next and Previous",
+                                               "Menu Bar Numbers", "Fixes"])
         XCTAssertEqual(features.compactMap(\.credit), ["nasrullo-m and gtkatakura", "nasrullo-m", "Amin-El-Sayed"])
         XCTAssertEqual(features[0].tint, .magenta)
         // Set One Up for custom scratchpads, Show Switches for the Experimental card
         XCTAssertEqual(features.compactMap { $0.action?.title }, ["Set One Up", "Show Switches"])
         XCTAssertTrue(features[0].description.contains("taken key"), "the shortcut checker rides on the scratchpads row")
-        XCTAssertTrue(features[3].description.contains("0.28.0"))
+        XCTAssertFalse(features[1].description.contains("Open and Save panels"), "panels float with no switch")
+        XCTAssertTrue(features[2].description.contains("Hypr+]"))
+        XCTAssertTrue(features[2].description.contains("Restore Default Keys"))
+        XCTAssertTrue(features[4].description.contains("0.28.0"))
+        XCTAssertTrue(features[4].description.contains("Open and Save panels"))
+        XCTAssertTrue(features[4].description.contains("Dialogs, alerts, palettes and About This Mac"))
         XCTAssertEqual(WelcomeContent.productURL.absoluteString, "https://hyprmac.app/")
     }
 

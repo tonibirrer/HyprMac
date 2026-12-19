@@ -23,6 +23,7 @@ final class ActionWireKeyTests: XCTestCase {
         case .toggleMaximize: "toggleMaximize"
         case .closeWindow: "closeWindow"
         case .cycleWorkspace: "cycleWorkspace"
+        case .cycleWindowFocus: "cycleWindowFocus"
         case .toggleScratchpad: "toggleScratchpad"
         case .moveToScratchpad: "moveToScratchpad"
         case .toggleCustomScratchpad: "toggleCustomScratchpad"
@@ -57,6 +58,7 @@ final class ActionWireKeyTests: XCTestCase {
         (.toggleMaximize, #"{"toggleMaximize":{}}"#),
         (.closeWindow, #"{"closeWindow":{}}"#),
         (.cycleWorkspace(-1), #"{"cycleWorkspace":{"_0":-1}}"#),
+        (.cycleWindowFocus(1), #"{"cycleWindowFocus":{"_0":1}}"#),
         (.toggleScratchpad, #"{"toggleScratchpad":{}}"#),
         (.moveToScratchpad, #"{"moveToScratchpad":{}}"#),
         (.toggleCustomScratchpad(101), #"{"toggleCustomScratchpad":{"_0":101}}"#),
@@ -74,7 +76,7 @@ final class ActionWireKeyTests: XCTestCase {
 
     func testTableCoversEveryKeyOnce() {
         XCTAssertEqual(Set(Self.table.map { Self.wireKey($0.action) }).count, Self.table.count)
-        XCTAssertEqual(Self.table.count, 27 + 2) // + the fork's two
+        XCTAssertEqual(Self.table.count, 28 + 2) // + the fork's two
     }
 
     func testEveryActionEncodesToItsFrozenJSON() throws {

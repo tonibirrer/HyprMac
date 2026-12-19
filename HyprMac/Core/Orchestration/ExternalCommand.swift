@@ -49,7 +49,7 @@ enum ExternalCommand: Equatable {
     static let actionNames: [String] = [
         "focusDirection", "swapDirection", "resizeDirection", "moveWindowToMonitor",
         "switchWorkspace", "moveToWorkspace", "moveToWorkspaceAndFollow",
-        "cycleWorkspace",
+        "cycleWorkspace", "cycleWindowFocus",
         "toggleFloating", "toggleSplit", "showKeybinds", "showWorkspaceOverview",
         "focusMenuBar", "focusFloating", "moveToNextEmptyWorkspace", "closeWindow",
         "toggleScratchpad", "moveToScratchpad", "toggleTiling", "restoreLayout", "retileAll",
@@ -79,6 +79,13 @@ enum ExternalCommand: Equatable {
                 switch single("delta", in: query) {
                 case "1": return .cycleWorkspace(1)
                 case "-1": return .cycleWorkspace(-1)
+                default: return nil
+                }
+            },
+            "cycleWindowFocus": { query in
+                switch single("delta", in: query) {
+                case "1": return .cycleWindowFocus(1)
+                case "-1": return .cycleWindowFocus(-1)
                 default: return nil
                 }
             },

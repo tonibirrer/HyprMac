@@ -277,7 +277,7 @@ tree, nothing written to it) for one of three reasons
 |---|---|---|
 | `standIn` | The window server shows a window of the app in the leaver's frame that discovery does not know and the walk did not read: the app is busy. | 5 s per stand-in. Another window in the frame starts it again, so a held key on a busy app keeps the tile. |
 | `unsized` | The walk read a new window of the app at 0×0: a new tab not sized yet. It is kept out of `newWindows` meanwhile. | 1 s |
-| `orderedOut` | Nothing stands in the frame, the app does not list the leaver, and the window server still has it off screen beside another off-screen window of the app (`WindowStacking.isOrderedOut`). | 0.5 s |
+| `orderedOut` | Nothing stands in the frame, the app does not list the leaver, the window server still has it off screen beside another off-screen window of the app (`WindowStacking.isOrderedOut`), and its AX element still answers. | 0.5 s |
 
 Selecting a background tab sends only a main-window change. That event
 polls when the app's focused window is one discovery holds as hidden, so
@@ -285,6 +285,15 @@ the tile takes the shown tab within a poll instead of at the next
 reconcile. The window a hold waits on gets the quick re-polls, and
 `secondsUntilAHoldEnds` asks for the poll that ends it. A hold that runs
 out is a close.
+
+A window ordered out with its AX element gone is a close, not a tab, and
+closes in the same poll. AppKit destroys a window's element when the app
+orders it out, but a background tab keeps its own. BetterTouchTool orders
+its settings window out on close, beside other off-screen windows of its
+own, and every close waited out the half-second hold. The off-screen
+window's frame can't tell them apart: a background tab keeps the frame it
+had when it was last shown, so after a tile pass resizes the group it
+stands somewhere else.
 
 What stays ordinary: a window its app destroyed with nothing in its frame
 closes in the same poll (the last tab, or any plain close), and so does a
@@ -882,7 +891,8 @@ coordinates, and a migrated tree has still never had a layout accepted.
 
 `intendedTileRects` omits every window under a marked key. Directional focus
 and directional swap then fall back to the window's own frame for all of
-them together, which is the only consistent thing to do when the tree and the
+them together (for directional focus, the window list's frame, which asks no
+app), which is the only consistent thing to do when the tree and the
 screen disagree. A visible nonfloating window that is in no tree at all — a
 newcomer stranded by a discarded candidate — is never dropped from the
 candidate set for having no intended rect; it is picked on its actual frame.
@@ -1084,6 +1094,12 @@ A tiled window in native full screen (the green button, Ctrl-Cmd-F, Split
 View) is never written. It stands at the display's frame, and a size write
 takes it out of full screen (issue #104). It keeps its leaf, so its
 neighbours keep their slots, and its tile is there when it comes back.
+That holds while its Space is shown. When the user goes back to the desktop
+and the window stays in full screen, discovery hides it at once, slot
+reserved, and the desktop is laid out without it: its neighbours are not
+shrunk around a slot nobody on the desktop can see. Its Space shown again,
+it returns to its remembered slot while the desktop tiles are held, so
+nothing is written to them.
 
 - **Drift.** A drifted reading asks `AXFullScreen` before it counts. One in
   full screen ends its episode and asks for nothing. Only a drifted window is
@@ -1241,7 +1257,7 @@ bound gets invented.
 is another window of the same app's `observed` bound, carried across.
 Fit checks read all three the same way; the state dump and the logs print
 the source. A bypass keys on `observed`, and an explicit user request — a
-float→tile, a move, the fit diagnostic — sets an `appHint` aside as well,
+float→tile, a move, the fit diagnostic, a tiled drag — sets an `appHint` aside as well,
 because a hint is somebody else's evidence and the window it is refusing has
 never been asked. Real evidence *replaces* a `seeded` guess rather than
 merging with it, so the axis a readback did not refuse goes back to unknown
@@ -1257,7 +1273,12 @@ never feeds the app's hint, which only real refusals raise.
 **Per-app hints.** Every `observed` bound also raises a per-bundle-id hint,
 the per-axis max of what that app's windows have refused. One exception
 is a bound read back from a position-first window (a reveal from the hide
-corner): it stays with that window and does not raise the hint. The other is
+corner): it stays with that window and does not raise the hint. Another is
+an open or save panel (`HyprWindow.isFilePanel`, AppKit's `open-panel` and
+`save-panel` identifiers): the panel reports `AXStandardWindow`, so it can
+tile, but its floor is sized for its file browser and says nothing about the
+app's other windows. Zed's Open panel refused 829 pt and every Zed window
+then started there. The last is
 `adoptOwnEvidence`, which creates an `observed` entry without raising the hint. A new window of
 that app with no entry of its own is primed from the hint, marked `appHint`,
 so the structural fit check can refuse it before a single frame is written —
@@ -1267,23 +1288,43 @@ the app's own windows really refused that size, while the seed is a number
 the app published without being asked. An empty bundle id names no app and
 gets no hint.
 
+A window's own declared floor (`DeclaredSizeLimits`, from WindowServer)
+caps a hint it borrows, per axis: Zed's main window declares 360 pt, so a
+sibling's 829 cannot hold it wider. The cap only lowers. A declared floor
+is not proof, so it never raises a hint or creates an entry, and an axis
+declared as 0 or 1 pt keeps the hint. A declared value often arrives after
+the window does, so every prime caps a borrowed entry again and logs
+`min-size app hint capped: wid=<id> old=<w>x<h> new=<w>x<h> source=declared`
+when it comes down.
+
 A hint is session-only, it moves both ways, and the user can always step
 past it:
 
 - **It rises** on a window's `observed` refusal, per axis, and only on real
   readback evidence — a hint never feeds a hint, so it cannot ratchet itself
   upward window after window.
-- **It falls** when a window of that app accepts a size below it, by the
-  same `lowerMinSizeAcceptedDeltaPx` margin the per-window bound uses. A
-  window whose entry is only a `seeded` guess does not lower it. One
-  stubborn window's floor is not the app's floor: Safari has many kinds of
-  window, and the one that refused 938 is not the Start Page.
+- **It falls** when any window of that app accepts a size below it, by the
+  same `lowerMinSizeAcceptedDeltaPx` margin the per-window bound uses, per
+  axis and only down. The window's own entry does not matter: one with an
+  `observed`, `appHint` or `seeded` entry lowers it, and so does one with
+  no entry at all. Zed's main window had no entry, took 659 pt, and the
+  hint used to stay at the 829 an earlier window refused. Only an accepted
+  pass counts, and a pass is accepted only after a complete, stable
+  readback. An open or save panel's accept never moves the hint, the same
+  way its refusal never raises it. One stubborn window's floor is not the
+  app's floor: Safari has many kinds of window, and the one that refused
+  938 is not the Start Page.
 - **An explicit user action sets it aside** for one attempt: a float→tile,
   a move, and the fit diagnostic all ignore the `appHint` the way they
   ignore an `observed` bound, so the window is probed for real instead of
   being refused on a sibling's word. When that attempt is accepted the entry
   becomes the window's own `observed` record at the size it took, and the
-  app's hint comes down with it. Without this a hinted window could never
+  app's hint comes down with it. A tiled drag (resize or drop) reads a
+  borrowed `appHint` as zero too (`dragMinimumSize`). An accepted drop lowers
+  each borrowed entry, and the app's hint, to the size the window took, and
+  keeps it `appHint`, so the next drag can still go smaller and the next
+  ordinary pass does not pull the tile back out. A drop the app refuses is
+  restored like any refused drop; the drag path records no minimum. Without this a hinted window could never
   get back into a tree — the recovery floats it, and a floating window never
   reaches the code that would lower anything.
 - **It is gone on restart**, because a floor depends on the UI state the

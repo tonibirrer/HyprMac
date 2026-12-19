@@ -40,7 +40,9 @@ struct ExperimentalFeature: Identifiable, Equatable {
         icon: "rectangle.2.swap",
         introducedIn: "0.30")
 
-    /// Every switch. The card and the checks both read this list.
+    /// Every switch. The card and the checks both read this list. A key
+    /// left behind by a removed switch ("floatFilePanels", now always on)
+    /// is never read.
     static let all: [ExperimentalFeature] = [returnToLeftWindow, swapAcrossMonitors]
 }
 

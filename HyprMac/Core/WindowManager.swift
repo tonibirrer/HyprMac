@@ -5,6 +5,7 @@
 
 import Cocoa
 import Combine
+import notify
 
 /// Long-lived orchestrator that owns every subsystem and routes work between them.
 ///
@@ -58,6 +59,8 @@ class WindowManager {
     private(set) lazy var floatingRuleCommands = FloatingRuleCommands(config: config)
     let windowRulesOverlay = WindowRulesOverlayController()
     let failedTilePrompt = FailedTilePromptController()
+    // a physical Caps Lock press that never became Hypr
+    let hyprMisses = HyprMissResponder()
     private let failedTilePolicy = FailedTilePromptPolicy(defaults: .standard)
 
     private(set) var workspaceManager: WorkspaceManager!
@@ -143,6 +146,10 @@ class WindowManager {
 
     // re-polls an app's announced window until a poll admits it
     private var discoveryFollowUp = DiscoveryFollowUp()
+    // hover and the window list tick: windows no event announced
+    private var unseenWindowWatch = UnseenWindowWatch()
+    // a window create walks only when a look finds something to admit
+    private var createdWalkGate = CreatedWalkGate()
     // a press whose mouse-up never came, checked when it defers a poll
     private var stalePress = StalePressCheck()
 
@@ -238,6 +245,15 @@ class WindowManager {
     /// change hook; entries drop with the window or the app.
     private var lastFocusedWindowByApp: [pid_t: CGWindowID] = [:]
     private var previousActivationBundleID: String?
+    // hover's front switch waits while Universal Control holds the keyboard (UniversalControlHold)
+    private var universalControl = UniversalControlHold()
+    // its notify key; NOTIFY_TOKEN_INVALID when not registered
+    private var universalControlToken: Int32 = NOTIFY_TOKEN_INVALID
+    // last hover focus that fronted its window, system uptime
+    private var lastHoverFrontAt: TimeInterval = 0
+    #if DEBUG
+    private var debugUniversalControlObserver: NSObjectProtocol?
+    #endif
 
     // date-gated suppression flags. owned here, shared with subsystems via closures.
     // keys: activation-switch, mouse-focus, workspace-transition.
@@ -312,6 +328,8 @@ class WindowManager {
         self.workspaceManager.onRevealDeferred = { [weak self] in self?.pollingScheduler.schedule(after: 0.3, trigger: .reveal) }
         self.tilingEngine = TilingEngine(displayManager: displayManager)
         self.tilingEngine.keepFixedSizeHints(in: .shared)
+        self.tilingEngine.declaredMinimum = { DeclaredSizeLimits.read($0)?.min }
+        self.tilingEngine.declaresFixedSize = { DeclaredSizeLimits.read($0)?.isFixedSize == true }
         self.discovery = WindowDiscoveryService(
             stateCache: stateCache,
             accessibility: accessibility,
@@ -346,7 +364,7 @@ class WindowManager {
             revalidation: minimaRevalidation
         )
         self.workspaceOrchestrator.focusBrackets = focusBrackets
-        self.workspaceOrchestrator.screenUnderCursor = { [weak self] in self?.displayManager.screenUnderCursor() ?? NSScreen.main! }
+        self.workspaceOrchestrator.screenUnderCursor = { [weak self] in self?.displayManager.screenUnderCursor() }
         self.workspaceOrchestrator.keepsCursorOnSwitch = { [weak self] in
             self?.config.keepCursorOnWorkspaceSwitch ?? false
         }
@@ -506,8 +524,7 @@ class WindowManager {
             self?.appLauncher.revive(bundleID: bundleID, state: state)
         }
         scratchpad.showHUD = { [weak self] caption, title, detail, failed in
-            guard let self else { return }
-            let screen = self.displayManager.screenUnderCursor()
+            guard let self, let screen = self.displayManager.screenUnderCursor() else { return }
             let target = self.workspaceManager.isMonitorDisabled(screen)
                 ? self.displayManager.screens.first { !self.workspaceManager.isMonitorDisabled($0) }
                 : screen
@@ -573,6 +590,7 @@ class WindowManager {
                 sessionInterrupted: self.discovery.isSessionInterrupted)
         }
         pollingScheduler.onAdmitDuringHold = { [weak self] in self?.admitNewWindowsDuringHold() }
+        pollingScheduler.onListCheck = { [weak self] in self?.checkWindowListForUnseen() }
 
         hotkeyManager.onAction = { [weak self] action in
             guard let self else { return }
@@ -616,6 +634,13 @@ class WindowManager {
             self.showFocusBracketsForCurrentFocus()
             NotificationCenter.default.post(name: .hyprMacHyprKeyChanged, object: nil, userInfo: ["down": true])
         }
+        hotkeyManager.onHyprMiss = { [weak self] miss in
+            guard let self else { return }
+            self.hyprMisses.handle(miss, hotkeys: self.hotkeyManager, hyprKey: self.config.hyprKey,
+                                   enabled: self.config.enabled,
+                                   hyprMacButtonDown: self.mouseButtonDown,
+                                   menuTracking: self.mouseTracker.menuTracking)
+        }
         hotkeyManager.onHyprKeyUp = { [weak self] in
             self?.hyprHeld = false
             self?.focusBrackets.hide()
@@ -640,7 +665,13 @@ class WindowManager {
         mouseTracker.primaryScreenHeight = { [weak self] in self?.displayManager.primaryScreenHeight ?? 0 }
         mouseTracker.screenAt = { [weak self] pt in self?.displayManager.screen(at: pt) }
         mouseTracker.floatingWindowIDs = { [weak self] in self?.stateCache.floatingWindowIDs ?? [] }
-        mouseTracker.isPopupWindow = { [weak self] wid in self?.stateCache.popupWindowIDs.contains(wid) ?? false }
+        mouseTracker.modalHolder = { [weak self] w in self?.modalPopUp(holding: w) }
+        // hover never focuses an app's pop-up (#114), a dialog or a palette
+        mouseTracker.isPopupWindow = { [weak self] wid in
+            guard let self else { return false }
+            return self.stateCache.popupWindowIDs.contains(wid)
+                || self.stateCache.cachedWindows[wid]?.isPopUpWindow == true
+        }
         mouseTracker.isWindowVisible = { [weak self] wid in self?.focusResolver.isInteractive(wid) ?? false }
         // our own panels sit over other windows; hover must not reach through them
         mouseTracker.isOwnUIOpen = { OwnPanelTracker.shared.isAnyOpen }
@@ -652,6 +683,7 @@ class WindowManager {
             return self.stateCache.tiledPositions.filter { self.scratchpad.isSummoned($0.key) }
         }
         mouseTracker.onFocusForFFM = { [weak self] w in self?.focusForFFM(w) }
+        mouseTracker.onUnmanagedTopmost = { [weak self] w in self?.pollIfUnseen(underPointer: w) }
         // a floater's stand-in counts as the floater for hover
         mouseTracker.standInFloaterAt = { [weak self] point in self?.floaterStandIn.floater(at: point) }
         mouseTracker.onUpdateFocusBorder = { [weak self] w in self?.updateFocusBorder(for: w) }
@@ -705,6 +737,7 @@ class WindowManager {
             self?.mouseTracker.livePopup(in: windows, frontmostPID: front)
         }
         floatingController.drawnFrame = { $0.onScreenFrame() }
+        floatingController.axFrame = { $0.frame }
         floatingController.restoreFrame = { [weak self] w, frame in
             guard let self else { return }
             // exactly where it was, past a screen edge too: no clamp
@@ -730,7 +763,15 @@ class WindowManager {
             guard let self, let frame = w.onScreenFrame()
                     ?? self.stateCache.cachedWindows[w.windowID]?.frame else { return }
             self.focusBorder.flashError(around: frame, windowID: w.windowID,
-                                        message: FloatToTileRejectionMessage.text(for: reason))
+                                        message: FloatToTileRejectionMessage.text(
+                                            for: reason,
+                                            toggleChord: self.config.keybinds
+                                                .first { $0.action == .toggleFloating }?.chordText))
+        }
+        floatingController.refuseFloatToTile = { [weak self] w, message in
+            guard let self, let frame = w.onScreenFrame()
+                    ?? self.stateCache.cachedWindows[w.windowID]?.frame else { return }
+            self.focusBorder.flashError(around: frame, windowID: w.windowID, message: message)
         }
 
         // the restore must not lift the tile back over the floater it just raised
@@ -751,6 +792,9 @@ class WindowManager {
         tiledFocusRouter.noteActivation = { [weak self] pid in self?.suppressions.expectActivation(of: pid) }
         // every focus HyprMac asks a window for, whichever path asks
         HyprWindow.activationObserver = { [weak self] pid in self?.suppressions.expectActivation(of: pid) }
+        // a modal dialog keeps the keyboard in its app; no focus write fights it
+        HyprWindow.modalHolder = { [weak self] w in self?.modalPopUp(holding: w) }
+        workspaceOrchestrator.modalHolder = { [weak self] w in self?.modalPopUp(holding: w) }
         // the usual path can lift the tile over a floater. hover focus clicks
         // only once the activation verifiably did not land, and never into
         // apps that forward mouse input (see focusForFFM)
@@ -832,7 +876,7 @@ class WindowManager {
         actionDispatcher.appFocusedWindowID = { [weak self] in self?.accessibility.frontmostAppFocusedWindowID() }
         actionDispatcher.updateFocusBorder = { [weak self] w in self?.updateFocusBorder(for: w) }
         actionDispatcher.updatePositionCache = { [weak self] in self?.updatePositionCache() }
-        actionDispatcher.screenUnderCursor = { [weak self] in self?.displayManager.screenUnderCursor() ?? NSScreen.main! }
+        actionDispatcher.screenUnderCursor = { [weak self] in self?.displayManager.screenUnderCursor() }
         actionDispatcher.applyForgottenIDCleanup = { [weak self] id in self?.applyForgottenIDExternalCleanup(id) }
         actionDispatcher.hideChromeForGoneWindow = { [weak self] id in self?.hideChromeForGoneWindow(id) }
         actionDispatcher.retile = { [weak self] windows in
@@ -858,6 +902,7 @@ class WindowManager {
         actionDispatcher.focusWindow = { [weak self] w, reason in
             self?.tiledFocusRouter.focus(w, reason: reason, fallback: .activate)
         }
+        actionDispatcher.modalHolder = { [weak self] w in self?.modalPopUp(holding: w) }
         actionDispatcher.toggleScratchpad = { [weak self] in self?.scratchpad.toggle(.main) }
         actionDispatcher.moveToScratchpad = { [weak self] in self?.scratchpad.sendFocusedWindow() }
         actionDispatcher.toggleCustomScratchpad = { [weak self] id in self?.scratchpad.pressKey(id) }
@@ -1244,7 +1289,10 @@ class WindowManager {
                 self.dropStandInsNoLongerAllowed("destroyed")
                 self.destroyRecheck.noteDestroy(pid: pid)
                 self.pollingScheduler.schedule(trigger: .destroy)
-            case .windowCreated, .windowDeminiaturized:
+            case .windowCreated:
+                // onWindowCreated looks before anything walks
+                break
+            case .windowDeminiaturized:
                 // trailing: a poll already pending can run ms after this,
                 // before AX lists the window. the watch re-polls if this one
                 // misses it too
@@ -1253,6 +1301,11 @@ class WindowManager {
                 let outcome = self.pollingScheduler.schedule(after: 0.2, trigger: .create, trailing: true)
                 hyprLog(.notice, .discovery, "ax \(kind) pid=\(pid): \(outcome.description)"
                         + (self.pollHoldReason.map { ", polls held: \($0)" } ?? ""))
+                // a stalled app's create poll would skip it while it backs off
+                if self.accessibility.isStalled(pid: pid), let stack = WindowStacking.onScreen() {
+                    self.askStalledAppsSoon(self.unknownOnScreen(stack.filter { $0.ownerPID == pid }),
+                                            via: "ax \(kind)", pollAfter: nil)
+                }
             case .windowMiniaturized:
                 self.dropStandInsNoLongerAllowed("minimized")
                 self.pollingScheduler.schedule(after: 0.2)
@@ -1279,6 +1332,9 @@ class WindowManager {
                 }
                 self.scheduleRestackRefresh(after: 0.05)
             }
+        }
+        axNotifications.onWindowCreated = { [weak self] pid, created in
+            self?.noteWindowCreated(pid: pid, created: created)
         }
 
         tilingEngine.gapSize = config.gapSize
@@ -1459,6 +1515,34 @@ class WindowManager {
         screenshotPicker.start()
 
         let wsnc = NSWorkspace.shared.notificationCenter
+        // started while Universal Control has the keyboard
+        universalControl = UniversalControlHold()
+        watchUniversalControlInput(UniversalControlHold.inputStateName())
+        noteUniversalControl(NSWorkspace.shared.frontmostApplication)
+        #if DEBUG
+        // live checks on a Mac with no iPad: a test app plays Universal
+        // Control. userInfo bundleID (empty ends it) and inputStateName, a
+        // notify key to read in place of Universal Control's (empty puts
+        // its own back). debug builds only
+        if debugUniversalControlObserver == nil {
+            debugUniversalControlObserver = DistributedNotificationCenter.default().addObserver(
+                forName: Notification.Name("com.zachgray.HyprMac.debug.universalControlStandIn"), object: nil,
+                queue: .main
+            ) { [weak self] note in
+                guard let self else { return }
+                if let raw = note.userInfo?["bundleID"] as? String {
+                    let id = raw.isEmpty ? nil : raw
+                    hyprLog(.notice, .focus, "debug: Universal Control stand-in = \(id ?? "none")")
+                    self.universalControl.standInBundleID = id
+                }
+                if let name = note.userInfo?["inputStateName"] as? String {
+                    let key = name.isEmpty ? UniversalControlHold.inputStateName() : name
+                    hyprLog(.notice, .focus, "debug: Universal Control input state read from \(key)")
+                    self.watchUniversalControlInput(key)
+                }
+            }
+        }
+        #endif
         wsnc.addObserver(self, selector: #selector(appDidActivate(_:)),
                          name: NSWorkspace.didActivateApplicationNotification, object: nil)
         wsnc.addObserver(self, selector: #selector(appDidLaunch(_:)),
@@ -1665,8 +1749,11 @@ class WindowManager {
         axNotifications.detachAll()
         pollingScheduler.stop()
         discoveryFollowUp = DiscoveryFollowUp()
+        unseenWindowWatch = UnseenWindowWatch()
+        createdWalkGate.reset()
         screenshotPicker.stop()
         stopMouseTracking()
+        watchUniversalControlInput(nil)
         if !keepPauseShortcut { hotkeyManager.stop() }
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         NotificationCenter.default.removeObserver(self)
@@ -1761,11 +1848,16 @@ class WindowManager {
     /// focus-follows-mouse.
     private func startMouseTracking() {
         mouseMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
+            self?.noteUniversalControlPointer()
             self?.mouseTracker.handleMouseMove()
             self?.noteCursorScreen()
         }
         mouseDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
             guard let self else { return }
+            // a real click here is what takes the keyboard back from Universal Control
+            if !Self.isOwnSyntheticEvent(event) {
+                self.universalControl.notePress(at: ProcessInfo.processInfo.systemUptime)
+            }
             self.mouseDragLifecycle.beginPress(hyprHeld: self.hyprHeld)
             self.stalePress.reset()
             self.mouseDownFloatingWindowID = 0
@@ -1823,7 +1915,8 @@ class WindowManager {
             // it in the same tick, so the click lands on the tile it aimed at
             if self.scratchpad.isVisible {
                 let cgPoint = self.displayManager.flippedY(downNS)
-                self.scratchpad.handleMouseDown(atCG: cgPoint, synthetic: Self.isOwnSyntheticEvent(event))
+                self.scratchpad.handleMouseDown(atCG: cgPoint, synthetic: Self.isOwnSyntheticEvent(event),
+                                                pressedAt: event.timestamp)
             }
         }
         // when the user drags a floating window, its frame changes 60Hz but the
@@ -1972,8 +2065,7 @@ class WindowManager {
     private func noteCursorScreen() {
         guard displayManager.screens.count > 1, cursorScreenWatch.noteMove() else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + CursorScreenWatch.delay) { [weak self] in
-            guard let self else { return }
-            let cursorScreen = self.displayManager.screenUnderCursor()
+            guard let self, let cursorScreen = self.displayManager.screenUnderCursor() else { return }
             let screen = self.workspaceManager.screenID(for: cursorScreen)
             guard self.cursorScreenWatch.check(screen: screen) else { return }
             // the switch's own warp lands on the switched-to screen, so that one doesn't count
@@ -2060,7 +2152,7 @@ class WindowManager {
             guard !self.isFullscreenSuppressed(focused: self.stateCache.cachedWindows[fid]) else { return }
             self.mouseTracker.invalidateWindowListCache()
             self.refreshFloatingBorders()
-            self.refreshDimming()
+            self.refreshDimming(fullScreenCheckedFor: fid)
         }
     }
 
@@ -2113,7 +2205,7 @@ class WindowManager {
         guard !isFullscreenSuppressed(focused: stateCache.cachedWindows[fid]) else { return }
         mouseTracker.invalidateWindowListCache()
         refreshFloatingBorders()
-        refreshDimming()
+        refreshDimming(fullScreenCheckedFor: fid)
     }
 
     /// Before a floater's tile attempt: take what `TileAttemptChrome` names
@@ -2157,9 +2249,49 @@ class WindowManager {
         // while the scratchpad is up, hovering the dimmed tiles behind it
         // must not steal focus — the layer is quasimodal
         if scratchpad.isVisible && !scratchpad.isSummoned(window.windowID) { return }
+
+        // the keys are on the other device until a click here. the dim,
+        // border and record follow; fronting the app would only make the
+        // window look ready for keys that go elsewhere
+        _ = universalControlHoldsKeyboard()
+        if universalControl.hoverFocus(window.windowID) == .visualOnly {
+            hyprLog(.debug, .focus, "ffm \(window.windowID): front switch waits for Universal Control")
+            updateFocusBorder(for: window)
+            return
+        }
+
         suppressions.suppress(.activationSwitch, for: SuppressionDelay.activationSwitch)
+        lastHoverFrontAt = ProcessInfo.processInfo.systemUptime
+        let start = lastHoverFrontAt
         tiledFocusRouter.focus(window, reason: "ffm", fallback: .activateAndClick)
+        let focused = ProcessInfo.processInfo.systemUptime
         updateFocusBorder(for: window)
+        // main-thread cost per hover, split where the click goes out
+        let ms = { (a: TimeInterval, b: TimeInterval) in Int(((b - a) * 1000).rounded()) }
+        hyprLog(.debug, .focus, "ffm \(window.windowID): focus \(ms(start, focused))ms, "
+                + "chrome \(ms(focused, ProcessInfo.processInfo.systemUptime))ms")
+    }
+
+    /// The modal pop-up of `window`'s app that holds it, if one is up: a
+    /// known, shown window admitted as a modal pop-up that AX still calls
+    /// modal. nil for the modal window itself. One AX read per candidate.
+    func modalPopUp(holding window: HyprWindow) -> HyprWindow? {
+        guard window.popUp?.isModal != true else { return nil }
+        return Self.modalHolder(of: window, among: stateCache.cachedWindows.values,
+                                known: stateCache.knownWindowIDs, hidden: stateCache.hiddenWindowIDs,
+                                isStillModal: { $0.isStillModal })
+    }
+
+    /// Pure half of `modalPopUp(holding:)`, for tests.
+    static func modalHolder<S: Sequence>(of window: HyprWindow, among windows: S,
+                                         known: Set<CGWindowID>, hidden: Set<CGWindowID>,
+                                         isStillModal: (HyprWindow) -> Bool) -> HyprWindow?
+    where S.Element == HyprWindow {
+        guard window.popUp?.isModal != true else { return nil }
+        return windows.filter {
+            $0.ownerPID == window.ownerPID && $0.windowID != window.windowID && $0.popUp?.isModal == true
+                && known.contains($0.windowID) && !hidden.contains($0.windowID)
+        }.sorted { $0.windowID > $1.windowID }.first(where: isStillModal)
     }
 
     /// How long the AX/SkyLight activation gets before the synthetic click
@@ -2194,7 +2326,9 @@ class WindowManager {
     /// `true` when a fullscreen window is currently driving the active Space.
     /// Checks `window` first (commonly the new focus target), falls back to
     /// the active app's focused-window AX query. Results are not cached:
-    /// two AX reads per call, on focus change rather than every frame.
+    /// up to three AX reads per call, on focus change rather than every
+    /// frame. The front app's two reads get the walk's short timeout, so a
+    /// hung app holds the main thread 0.25 s per read instead of the global 1 s.
     private func isFullscreenSuppressed(focused window: HyprWindow?) -> Bool {
         if let w = window, w.isFullscreen { return true }
         // also check the AX-reported focused window of the frontmost app;
@@ -2203,9 +2337,11 @@ class WindowManager {
         // video players spawn a separate fullscreen window).
         if let app = NSWorkspace.shared.frontmostApplication {
             let appEl = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(appEl, AccessibilityManager.discoveryMessagingTimeout)
             var focusedRaw: AnyObject?
             let err = AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedRaw)
             if err == .success, let focusedEl = focusedRaw {
+                AXUIElementSetMessagingTimeout(focusedEl as! AXUIElement, AccessibilityManager.discoveryMessagingTimeout)
                 var fsRaw: AnyObject?
                 let fsErr = AXUIElementCopyAttributeValue(focusedEl as! AXUIElement, "AXFullScreen" as CFString, &fsRaw)
                 if fsErr == .success, let n = fsRaw as? NSNumber, n.boolValue {
@@ -2276,7 +2412,8 @@ class WindowManager {
             // corners mode still marks the floaters; none hides them
             refreshFloatingBorders()
         }
-        refreshDimming(focusedID: window.windowID)
+        // the check at the top covered this window and the front app
+        refreshDimming(focusedID: window.windowID, fullScreenCheckedFor: window.windowID)
     }
 
     /// Move focus tracking and the border to whatever macOS reports as the
@@ -2502,8 +2639,12 @@ class WindowManager {
     ///
     /// - Parameter focusedID: Override for the "bright" window. Defaults to
     ///   `focusBorder.trackedWindowID`, then `focusController.lastFocusedID`.
+    /// - Parameter fullScreenCheckedFor: the window the caller just ran
+    ///   `isFullscreenSuppressed` for and got `false`. When it is the
+    ///   focused window here too, its AX reads are not repeated.
     private func refreshDimming(focusedID: CGWindowID? = nil,
-                                tiledRectsOverride: [CGWindowID: CGRect]? = nil) {
+                                tiledRectsOverride: [CGWindowID: CGRect]? = nil,
+                                fullScreenCheckedFor: CGWindowID? = nil) {
         // the dim stays down while a screenshot picker is up
         if screenshotPicker.isOpen {
             dimmingOverlay.hideImmediately()
@@ -2544,7 +2685,7 @@ class WindowManager {
         dimmingOverlay.fillOverride = nil
         let fid = focusedID ?? focusBorder.trackedWindowID ?? focusController.lastFocusedID
         let focusedWindow = stateCache.cachedWindows[fid]
-        if isFullscreenSuppressed(focused: focusedWindow) {
+        if fullScreenCheckedFor != fid, isFullscreenSuppressed(focused: focusedWindow) {
             dimmingOverlay.hideAll()
             return
         }
@@ -3297,7 +3438,7 @@ class WindowManager {
     }
 
     private static let untouchingActions: Set<String> = [
-        "switchWorkspace", "cycleWorkspace", "focusDirection", "focusFloating", "focusMenuBar",
+        "switchWorkspace", "cycleWorkspace", "focusDirection", "cycleWindowFocus", "focusFloating", "focusMenuBar",
         "showKeybinds", "showWorkspaceOverview", "showWindowRules", "toggleTiling", "retileAll",
         "saveLayout", "restoreLayout", "toggleScratchpad", "toggleCustomScratchpad", "launchApp", "runCommand",
     ]
@@ -4090,7 +4231,7 @@ class WindowManager {
         let fid = focusBorder.trackedWindowID ?? focusController.lastFocusedID
         guard !isFullscreenSuppressed(focused: stateCache.cachedWindows[fid]) else { return }
         refreshFloatingBorders()
-        refreshDimming()
+        refreshDimming(fullScreenCheckedFor: fid)
     }
 
     /// Compute per-border occluder rects and push them into the focus
@@ -4485,9 +4626,7 @@ class WindowManager {
                                           fire: PollingScheduler.Fire?) {
         let now = CFAbsoluteTimeGetCurrent()
         let stack = WindowStacking.onScreen() ?? []
-        let unknown = DiscoveryFollowUp.unknownOnScreen(
-            stack, known: stateCache.knownWindowIDs, hidden: stateCache.hiddenWindowIDs,
-            filtered: accessibility.filteredWindowIDs, ownPID: getpid())
+        let unknown = unknownOnScreen(stack)
         var admitted: [pid_t: [CGWindowID]] = [:]
         for w in changes.newWindows + changes.returned { admitted[w.ownerPID, default: []].append(w.windowID) }
         let trigger = "(" + (fire?.summary ?? "direct") + ")"
@@ -4519,13 +4658,18 @@ class WindowManager {
             }
         }
 
+        // a stalled app's window is on screen now: ask it next walk, not
+        // when its backoff runs out
+        askStalledAppsSoon(unknown, via: "poll", pollAfter: 0.05)
+
         func walk(_ pid: pid_t) -> String {
             let cg = stack.filter { $0.ownerPID == pid && $0.layer == 0 }
             let unreadable = cg.filter { accessibility.unreadableWindowIDs.contains($0.windowID) }.count
             return "AX \(allWindows.filter { $0.ownerPID == pid }.count), CG \(cg.count), "
                 + "unknown on screen \((unknown[pid] ?? []).sorted()), unreadable \(unreadable)"
         }
-        for outcome in discoveryFollowUp.afterPoll(admitted: admitted, unknown: unknown, now: now) {
+        for outcome in discoveryFollowUp.afterPoll(admitted: admitted, unknown: unknown,
+                                                   lookedAt: accessibility.lookedAtWindowIDs, now: now) {
             switch outcome {
             case let .admitted(pid, ids, afterMS, retries, reason):
                 hyprLog(.notice, .discovery, "new-window watch pid=\(pid) (\(reason)): admitted \(ids) "
@@ -4572,17 +4716,135 @@ class WindowManager {
     @discardableResult
     private func pollIfUnseenWindow(pid: pid_t, via: String, after delay: TimeInterval) -> Bool {
         guard let stack = WindowStacking.onScreen() else { return false }
-        let now = CFAbsoluteTimeGetCurrent()
-        let unknown = DiscoveryFollowUp.unknownOnScreen(
-            stack.filter { $0.ownerPID == pid }, known: stateCache.knownWindowIDs,
-            hidden: stateCache.hiddenWindowIDs, filtered: accessibility.filteredWindowIDs,
-            ownPID: getpid())[pid] ?? []
-        let unseen = discoveryFollowUp.unpolled(unknown, now: now)
-        guard !unseen.isEmpty else { return false }
-        discoveryFollowUp.watch(pid: pid, reason: via, blindRetry: false, now: now)
-        let outcome = pollingScheduler.schedule(after: delay, trigger: .newWindow, trailing: true)
-        hyprLog(.notice, .discovery, "ax \(via) pid=\(pid): window(s) \(unseen.sorted()) on screen that no poll has seen — "
-                + outcome.description + (pollHoldReason.map { ", polls held: \($0)" } ?? ""))
+        return pollForUnseen(unknownOnScreen(stack.filter { $0.ownerPID == pid }), via: "ax \(via)", after: delay)
+    }
+
+    /// Hover found `window` on top under the pointer and does not manage
+    /// it. Asked at most once a second per window, and polls only for one
+    /// discovery does not know. No list read: hover's own is fresh.
+    private func pollIfUnseen(underPointer window: StackedWindow) {
+        guard isRunning,
+              unseenWindowWatch.hoverShouldLook(window.windowID, now: CFAbsoluteTimeGetCurrent()) else { return }
+        pollForUnseen(unknownOnScreen([window]), via: "hover", after: 0.05)
+    }
+
+    /// A window create: one look at the debounce, a second where the blind
+    /// retry ran, and a walk only when a look finds something a walk could
+    /// admit or adopt (`CreatedWalkGate`).
+    private func noteWindowCreated(pid: pid_t, created: CreatedWindow) {
+        guard isRunning else { return }
+        let (entry, isNew) = createdWalkGate.note(pid: pid, created: created, now: CFAbsoluteTimeGetCurrent())
+        hyprLog(.debug, .discovery, "ax windowCreated pid=\(pid) wid=\(created.windowID.map(String.init) ?? "unread"): "
+                + (isNew ? "look due in \(Int(CreatedWalkGate.firstLook * 1000))ms" : "rides the pending look"))
+        if isNew { armCreatedLook(entry, after: CreatedWalkGate.firstLook) }
+    }
+
+    private func armCreatedLook(_ entry: Int, after delay: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.runCreatedLook(entry)
+        }
+    }
+
+    private func runCreatedLook(_ id: Int) {
+        guard isRunning, let entry = createdWalkGate.entries[id] else { return }
+        let known = stateCache.knownWindowIDs
+        let filtered = accessibility.filteredWindowIDs
+        // ids only, then describe the few discovery does not hold
+        let fresh = (WindowStacking.onScreenIDs() ?? []).filter { $0 != 0 && !known.contains($0) && !filtered.contains($0) }
+        let unknown = CreatedWalkGate.unknownOnScreen(fresh.isEmpty ? [] : WindowStacking.describe(fresh),
+                                                      pid: entry.pid, known: known, filtered: filtered)
+        let reason = CreatedWalkGate.walkReason(
+            created: entry.created, unknownOnScreen: unknown,
+            isKnown: { known.contains($0) },
+            elementLive: { [stateCache] window in
+                guard let id = window.windowID, let cached = stateCache.cachedWindows[id] else { return false }
+                if let element = window.element, CFEqual(cached.element, element) { return true }
+                // a re-created window's old element answers -25202. the walk
+                // set its 0.25 s timeout
+                var role: AnyObject?
+                return AXUIElementCopyAttributeValue(cached.element, kAXRoleAttribute as CFString, &role) == .success
+            })
+        let afterMS = Int(((CFAbsoluteTimeGetCurrent() - entry.since) * 1000).rounded())
+        switch createdWalkGate.decide(entry: id, reason: reason) {
+        case let .walk(pid, since, blindRetry, reason)?:
+            // the watch re-polls if this walk misses the window
+            discoveryFollowUp.watch(pid: pid, reason: "windowCreated", blindRetry: blindRetry, now: since)
+            let outcome = pollingScheduler.schedule(after: 0, trigger: .create, trailing: true)
+            hyprLog(.notice, .discovery, "ax windowCreated pid=\(pid): \(reason) at +\(afterMS)ms — \(outcome.description)"
+                    + (pollHoldReason.map { ", polls held: \($0)" } ?? ""))
+        case let .lookAgain(delay)?:
+            armCreatedLook(id, after: delay)
+        case let .letGo(pid, ids)?:
+            hyprLog(.debug, .discovery, "ax windowCreated pid=\(pid) \(ids): nothing new on screen by +\(afterMS)ms"
+                    + " — no walk")
+        case nil:
+            break
+        }
+    }
+
+    /// The window list tick (`UnseenWindowWatch`): on-screen ids diffed
+    /// against what discovery holds. Only ids it has not settled are
+    /// described, so a quiet desktop costs one ids-only read.
+    private func checkWindowListForUnseen() {
+        guard isRunning, let listed = WindowStacking.onScreenIDs() else { return }
+        let skip = DiscoveryFollowUp.heldIDs(stateCache, filtered: accessibility.filteredWindowIDs)
+        let found = unseenWindowWatch.listTick(
+            listed: listed, skip: skip, describe: WindowStacking.describe,
+            isRegular: { NSRunningApplication(processIdentifier: $0)?.activationPolicy == .regular },
+            ownPID: getpid())
+        if !found.isEmpty { pollForUnseen(found, via: "window list", after: 0.05) }
+        // a close from an app that sent no destroy event
+        let left = unseenWindowWatch.departures(listed: listed, known: stateCache.knownWindowIDs)
+        if !left.isEmpty {
+            let outcome = pollingScheduler.schedule(after: 0.05, trigger: .destroy)
+            hyprLog(.notice, .discovery, "window list: known window(s) \(left.sorted()) left the screen — "
+                    + outcome.description + (pollHoldReason.map { ", polls held: \($0)" } ?? ""))
+        }
+    }
+
+    /// A closed window back on screen under its old id counts as unknown
+    /// (`DiscoveryFollowUp.heldIDs`).
+    private func unknownOnScreen(_ windows: [StackedWindow]) -> [pid_t: [CGWindowID]] {
+        DiscoveryFollowUp.unknownOnScreen(windows, cache: stateCache,
+                                          filtered: accessibility.filteredWindowIDs, ownPID: getpid())
+    }
+
+    /// One prompt poll for unknown on-screen windows no poll has seen yet.
+    /// Each window counts once (`DiscoveryFollowUp.ask`), so its notice
+    /// line logs once too.
+    @discardableResult
+    private func pollForUnseen(_ unknown: [pid_t: [CGWindowID]], via: String,
+                               after delay: TimeInterval) -> Bool {
+        let stalled = askStalledAppsSoon(unknown, via: via, pollAfter: nil)
+        let asked = discoveryFollowUp.ask(unknown, reason: via, now: CFAbsoluteTimeGetCurrent())
+        // a window a poll already walked past asks no poll above
+        if stalled && asked.isEmpty { pollingScheduler.schedule(after: delay, trigger: .axRetry) }
+        for (pid, ids) in asked {
+            let outcome = pollingScheduler.schedule(after: delay, trigger: .newWindow, trailing: true)
+            hyprLog(.notice, .discovery, "\(via) pid=\(pid): window(s) \(ids) on screen that no poll has seen — "
+                    + outcome.description + (pollHoldReason.map { ", polls held: \($0)" } ?? ""))
+        }
+        return !asked.isEmpty
+    }
+
+    /// A stalled app the window server shows with a window discovery does
+    /// not know is asked on the next walk, backoff or not, ahead of stalled
+    /// apps with nothing new (`StallBackoff`). `pollAfter` asks for that
+    /// walk; nil when the caller has a poll coming.
+    @discardableResult
+    private func askStalledAppsSoon(_ unknown: [pid_t: [CGWindowID]], via: String,
+                                    pollAfter delay: TimeInterval?) -> Bool {
+        var noted: [(pid: pid_t, ids: [CGWindowID])] = []
+        for (pid, ids) in unknown.sorted(by: { $0.key < $1.key }) {
+            let fresh = accessibility.noteUnknownWindows(ids, of: pid)
+            if !fresh.isEmpty { noted.append((pid, fresh)) }
+        }
+        guard !noted.isEmpty else { return false }
+        let outcome = delay.map { pollingScheduler.schedule(after: $0, trigger: .axRetry).description }
+        for (pid, ids) in noted {
+            hyprLog(.notice, .discovery, "stalled pid=\(pid) shows new window(s) \(ids) (\(via)) — asked on the next walk"
+                    + (outcome.map { ", \($0)" } ?? ""))
+        }
         return true
     }
 
@@ -4876,7 +5138,8 @@ class WindowManager {
            !workspaceManager.isMonitorDisabled(screen) {
             return workspaceManager.workspaceForScreen(screen)
         }
-        return workspaceManager.workspaceForScreen(displayManager.screenUnderCursor())
+        guard let screen = displayManager.screenUnderCursor() ?? displayManager.screens.first else { return 1 }
+        return workspaceManager.workspaceForScreen(screen)
     }
 
     /// A tile that went fullscreen leaves tiling: forgotten like a closed
@@ -4980,6 +5243,13 @@ class WindowManager {
     /// 4. Otherwise, schedule a discovery poll and re-raise floating
     ///    windows after a brief settle so they stay visually on top.
     @objc private func appDidActivate(_ notification: Notification) {
+        noteUniversalControl(notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
+        // a window the switch's app opens after another app came forward
+        // never takes the cursor
+        if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+            workspaceOrchestrator.noteAppActivated(pid: app.processIdentifier)
+        }
+
         // an app that syncs the lock on focus (a Citrix session) sets it a
         // moment after it activates
         for delay in [0.3, 1.0] {
@@ -5057,8 +5327,14 @@ class WindowManager {
 
             // only consider windows still tracked (not hidden/closed)
             let appWindows = trackedWindows(ofApp: pid)
+            // the window macOS made key for the app: the user's pick.
+            // an app with nothing tracked has nothing to switch to or adopt
+            let keyID = appWindows.isEmpty ? nil : accessibility.focusedWindowID(ofPID: pid)
+            let appWindowWorkspaces = appWindows.keys.reduce(into: [CGWindowID: Int]()) { result, wid in
+                if let ws = workspaceManager.workspaceFor(wid) { result[wid] = ws }
+            }
             // a native-fullscreen window is no tracked window but belongs to a workspace
-            let appWorkspaces = appWindows.compactMap { (wid, _) in workspaceManager.workspaceFor(wid) }
+            let appWorkspaces = Array(appWindowWorkspaces.values)
                 + fullscreen.members.workspaces(ownedBy: pid).sorted()
             let hasVisibleWindow = appWorkspaces.contains {
                 visibleWorkspaces.contains($0) || (scratchpad.activeID.map { $0.workspace } == $0)
@@ -5096,6 +5372,9 @@ class WindowManager {
                     showYieldedTiles(onWorkspace: workspace, ofApp: pid, appWindows: appWindows.keys)
                     return
                 }
+                // the app already shows a window: HyprMac's focus follows the
+                // one macOS made key (upstream issue #123)
+                adoptUserActivation(app, keyID: keyID, appWindowIDs: Set(appWindows.keys))
             case .clickedAppWindow(let why):
                 hyprLog(.notice, .lifecycle, "dock-affordance: \(bid) activated by a click on its own unmanaged window — staying on ws\(visibleWorkspaces.sorted()), not switching to \(appWorkspaces.sorted()) (\(why))")
             case .suppressed(let why):
@@ -5112,12 +5391,14 @@ class WindowManager {
                 // then the lowest hidden workspace); the gate above only
                 // decided that this activation may go anywhere
                 switch DockAffordance.decide(appWorkspaces: appWorkspaces,
+                                             keyWorkspace: keyID.flatMap { appWindowWorkspaces[$0] },
                                              visibleWorkspaces: visibleWorkspaces,
                                              visibleScratchpad: scratchpad.activeID) {
                 case .none:
-                    break
+                    adoptUserActivation(app, keyID: keyID, appWindowIDs: Set(appWindows.keys))
                 case .showScratchpad(let target):
-                    let member = appWindows.keys.first { scratchpad.scratchpad(of: $0) == target }
+                    let member = keyID.flatMap { scratchpad.scratchpad(of: $0) == target ? $0 : nil }
+                        ?? appWindows.keys.first { scratchpad.scratchpad(of: $0) == target }
                     hyprLog(.notice, .lifecycle, "dock-affordance: \(bid) lives in scratchpad — auto-showing layer (\(why))")
                     consumeActivationGesture()
                     scratchpad.show(target, focusing: member)
@@ -5125,10 +5406,16 @@ class WindowManager {
                 case .switchWorkspace(let targetWS):
                     let wsSorted = appWorkspaces.sorted()
                     let widList = appWindows.map { "\($0.key)→ws\(workspaceManager.workspaceFor($0.key) ?? -1)" }.joined(separator: ",")
-                    hyprLog(.notice, .lifecycle, "dock-affordance: \(bid) pid=\(pid) appWorkspaces=\(wsSorted) visible=\(visibleWorkspaces.sorted()) wids=[\(widList)] \(why) → switchWorkspace(\(targetWS))")
+                    // the switch lands on the key window, not its remembered
+                    // or first tile: that would front another window or app
+                    let pick = UserActivationFocus.switchPick(workspace: targetWS, keyWindowID: keyID,
+                                                              appWindows: appWindowWorkspaces)
+                    hyprLog(.notice, .lifecycle, "dock-affordance: \(bid) pid=\(pid) appWorkspaces=\(wsSorted) visible=\(visibleWorkspaces.sorted()) wids=[\(widList)] key=\(keyID.map(String.init) ?? "nil") \(why) → switchWorkspace(\(targetWS)) focusing \(pick.map(String.init) ?? "the usual pick")")
                     consumeActivationGesture()
                     yieldFullscreen(onWorkspace: targetWS, toApp: pid, appWindows: appWindows.keys)
-                    workspaceOrchestrator.switchWorkspace(targetWS)
+                    // a window the app makes key while the switch runs (a
+                    // pop-up it opens as it comes forward) keeps the keyboard
+                    workspaceOrchestrator.switchWorkspace(targetWS, preferredWindowID: pick, activatedPID: pid)
                     return
                 }
             }
@@ -5177,6 +5464,41 @@ class WindowManager {
         lastLeftMouseDownTime = 0
         lastLeftMouseDownHitManagedWindow = false
         hotkeyManager.consumeCommandGesture()
+    }
+
+    /// The user activated an app whose window is already on screen (Cmd-Tab
+    /// or a Dock click on the same workspace). macOS made one of its windows
+    /// key; HyprMac's focus and border go there too. Nothing else adopted
+    /// it, so the border, the dim and the next Hypr+arrow stayed on the tile
+    /// the user left (issue #123). An app slow to report its key window is
+    /// asked once more.
+    private func adoptUserActivation(_ app: NSRunningApplication, keyID: CGWindowID?,
+                                     appWindowIDs: Set<CGWindowID>, retry: Bool = true) {
+        let pid = app.processIdentifier
+        let onScreen = { (id: CGWindowID) -> Bool in
+            // the layer is quasimodal: only its members while it is up
+            if self.scratchpad.isVisible { return self.scratchpad.isSummoned(id) }
+            return self.workspaceManager.workspaceFor(id).map(self.workspaceManager.isWorkspaceVisible) ?? false
+        }
+        guard let target = UserActivationFocus.adopt(
+            keyWindowID: keyID, appWindowIDs: appWindowIDs,
+            focusedID: focusController.lastFocusedID, borderID: focusBorder.trackedWindowID,
+            isOnScreen: onScreen),
+            let window = stateCache.cachedWindows[target] else {
+            if retry, !appWindowIDs.isEmpty, keyID.map({ !appWindowIDs.contains($0) }) ?? true {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                    guard let self, self.isRunning,
+                          NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                    self.adoptUserActivation(app, keyID: self.accessibility.focusedWindowID(ofPID: pid),
+                                             appWindowIDs: Set(self.trackedWindows(ofApp: pid).keys),
+                                             retry: false)
+                }
+            }
+            return
+        }
+        hyprLog(.notice, .focus, "user activation: \(app.bundleIdentifier ?? "?") pid=\(pid) key window \(target) — focus \(focusController.lastFocusedID) → \(target)")
+        focusController.recordUserActivation(target, reason: "user-activation")
+        updateFocusBorder(for: window)
     }
 
     /// The app's windows still tracked: not hidden, minimized or closed.
@@ -5260,6 +5582,96 @@ class WindowManager {
         hyprLog(.notice, .lifecycle, "minimized return: \(target.windowID) came back on hidden ws\(target.workspace) with its app in front — switching there")
         scratchpad.hide(reason: .workspaceAction)
         workspaceOrchestrator.switchWorkspace(target.workspace, preferredWindowID: target.windowID)
+    }
+
+    /// Universal Control's notify key: where its keyboard and pointer are.
+    /// nil stops watching.
+    private func watchUniversalControlInput(_ name: String?) {
+        if universalControlToken != NOTIFY_TOKEN_INVALID {
+            notify_cancel(universalControlToken)
+            universalControlToken = NOTIFY_TOKEN_INVALID
+        }
+        guard let name else { return }
+        var token: Int32 = NOTIFY_TOKEN_INVALID
+        let rc = notify_register_dispatch(name, &token, .main) { [weak self] token in
+            self?.readUniversalControlInput(token)
+        }
+        guard rc == NOTIFY_STATUS_OK else {
+            hyprLog(.notice, .focus, "Universal Control: can't watch \(name) (notify \(rc)); the front app stands in")
+            return
+        }
+        universalControlToken = token
+        readUniversalControlInput(token)
+    }
+
+    private func readUniversalControlInput(_ token: Int32) {
+        guard token == universalControlToken else { return }
+        var state: UInt64 = 0
+        guard notify_get_state(token, &state) == NOTIFY_STATUS_OK, state != universalControl.inputState else { return }
+        hyprLog(.debug, .focus, "Universal Control input state \(universalControl.inputState) -> \(state)")
+        applyUniversalControl(universalControl.inputStateChanged(state, at: ProcessInfo.processInfo.systemUptime),
+                              to: NSWorkspace.shared.frontmostApplication)
+    }
+
+    /// The keyboard is on the other device. Reads the key again first: a
+    /// set without a post would leave the cached state behind.
+    private func universalControlHoldsKeyboard() -> Bool {
+        if universalControlToken != NOTIFY_TOKEN_INVALID { readUniversalControlInput(universalControlToken) }
+        return universalControl.holdsKeyboard
+    }
+
+    /// Universal Control took the front or gave it up. Before its notify key
+    /// has published anything this run, that is the signal.
+    private func noteUniversalControl(_ app: NSRunningApplication?) {
+        applyUniversalControl(universalControl.activated(bundleID: app?.bundleIdentifier,
+                                                         at: ProcessInfo.processInfo.systemUptime), to: app)
+    }
+
+    private func applyUniversalControl(_ change: UniversalControlHold.Change, to app: NSRunningApplication?) {
+        switch change {
+        case .none:
+            return
+        case .tookKeyboard:
+            hyprLog(.notice, .focus, "Universal Control has the keyboard (a click on the other device); "
+                    + "hover keeps the dim on the window under the pointer and leaves the front app")
+        case .handedBack(let back, let byClick, let deferred):
+            let after = back.map { String(format: "%.2fs after the pointer came back", $0) } ?? "pointer never came back first"
+            let handedAt = ProcessInfo.processInfo.systemUptime
+            hyprLog(.notice, .focus, "Universal Control handed the keyboard back, \(after); front "
+                    + "\(app?.bundleIdentifier ?? "?") pid=\(app?.processIdentifier ?? 0)"
+                    + (byClick ? ", by a click here" : ""))
+            // the press and the hand-back arrive in either order, so look again
+            // once both are in. a click lands on its own and is the user's pick
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                guard let self, self.isRunning, !self.universalControlHoldsKeyboard() else { return }
+                let next = UniversalControlHold.followUp(
+                    byClick: byClick, pressedSince: self.universalControl.pressed(since: handedAt - 0.5),
+                    buttonDown: self.mouseButtonDown, deferred: deferred,
+                    keyboardActionJustRan: self.suppressions.isSuppressed(.mouseFocus),
+                    hoverFrontedSince: self.lastHoverFrontAt >= handedAt)
+                switch next {
+                case .leaveToClick:
+                    hyprLog(.notice, .focus, "Universal Control: a click here took the keyboard; it lands as usual")
+                case .refocus:
+                    self.mouseTracker.refocusUnderCursor()
+                case .frontDeferred:
+                    hyprLog(.notice, .focus, "Universal Control: no click; fronting the window under the pointer "
+                            + "(hover picked \(deferred ?? 0))")
+                    self.mouseTracker.refocusUnderCursor(evenIfRecorded: true)
+                case .keepKeyboardPick, .hoverTookOver:
+                    break
+                }
+            }
+        }
+    }
+
+    /// A pointer move here. The first one while Universal Control holds the
+    /// keyboard is the pointer coming back from the other device.
+    private func noteUniversalControlPointer() {
+        guard universalControl.holdsKeyboard,
+              universalControl.pointerMoved(at: ProcessInfo.processInfo.systemUptime) else { return }
+        hyprLog(.notice, .focus, "Universal Control: pointer back on this Mac; the keyboard stays on the "
+                + "other device until a click here")
     }
 
     /// Clear `overlayActive` if the deactivating app is one of the overlay
@@ -5724,9 +6136,12 @@ private extension WindowManager {
             // fallback retile, which walks once and refreshes the cache for
             // the key. a walk per float was eight walks for eight windows
             self?.floatingController.floatInPlace(window, reason: reason)
-            // HyprMac tried, failed twice, and gave up: offer a rule once
+            // HyprMac tried, failed twice, and gave up: offer a rule once.
+            // a fixed size floats anyway, so no rule is needed
+            guard reason != AdmissionRecovery.fixedSizeCause else { return }
             self?.offerFailedTilePrompt(window.windowID)
         }
+        admissionRecovery.isResizable = { $0.isResizable }
         admissionRecovery.isTiled = { [weak self] id in
             guard let self, let workspace = self.workspaceManager.workspaceFor(id),
                   let screen = self.workspaceManager.homeScreenForWorkspace(workspace) else { return false }

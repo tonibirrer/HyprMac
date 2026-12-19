@@ -52,6 +52,11 @@ enum WhatsNewFeatures {
             action: openExperimental()
         ),
         WhatsNewFeature(
+            icon: "arrow.clockwise",
+            title: "Focus Next and Previous",
+            description: "Hypr+] and Hypr+[ move focus clockwise or back through the tiles on a workspace. A default key you delete now stays deleted, and Restore Default Keys in Settings → Keys brings it back."
+        ),
+        WhatsNewFeature(
             icon: "menubar.rectangle",
             title: "Menu Bar Numbers",
             description: "The Full style shows plain numbers, and an S in a square marks the scratchpad. Floating windows have no marks. Window rules moved to Hypr+I.",
@@ -60,7 +65,7 @@ enum WhatsNewFeatures {
         WhatsNewFeature(
             icon: "wrench.and.screwdriver",
             title: "Fixes",
-            description: "The color swatches open the color picker again, broken since 0.28.0. The Hypr corner brackets leave the old window at once. A launching app no longer freezes HyprMac.",
+            description: "The color swatches open the color picker again, broken since 0.28.0. The Hypr corner brackets leave the old window at once. A launching app no longer freezes HyprMac. Open and Save panels float where the app puts them, so the tiles stay put. Dialogs, alerts, palettes and About This Mac float in front of the tiles too.",
             credit: "Amin-El-Sayed"
         ),
     ]

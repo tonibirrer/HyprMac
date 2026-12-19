@@ -150,6 +150,8 @@ class MouseTrackingManager {
     var floatingWindowIDs: () -> Set<CGWindowID> = { [] }
     // floaters that are an app's pop-up (WindowStateCache.popupWindowIDs)
     var isPopupWindow: (CGWindowID) -> Bool = { _ in false }
+    // the modal pop-up of the window's app that holds it, if one is up
+    var modalHolder: (HyprWindow) -> HyprWindow? = { _ in nil }
     var isWindowVisible: (CGWindowID) -> Bool = { _ in false }
     var cachedWindow: (CGWindowID) -> HyprWindow? = { _ in nil }
     var tiledPositions: () -> [CGWindowID: CGRect] = { [:] }
@@ -161,6 +163,11 @@ class MouseTrackingManager {
     /// there (`WindowManager.syncFocusTrackerToCursor`).
     var isAccordionAt: (CGPoint) -> Bool = { _ in false }
     var onFocusForFFM: (HyprWindow) -> Void = { _ in }
+    // a normal-layer window on top under the pointer that hover does not
+    // manage. discovery may never have seen it: an app that posts no AX
+    // event when it opens a window. called on every such move; the
+    // receiver rate-limits
+    var onUnmanagedTopmost: (StackedWindow) -> Void = { _ in }
     // the floater whose stand-in panel is under a CG point. the hit test
     // skips our own windows, so without this hover reaches the tile below
     var standInFloaterAt: (CGPoint) -> CGWindowID? = { _ in nil }
@@ -230,9 +237,17 @@ class MouseTrackingManager {
         blockedThisMove = false
         let target = determineFocusTarget(at: cgPoint)
         if !blockedThisMove { clearBlocked() }
-        guard let target else { return }
+        guard let target, !isHeldByModal(target.window) else { return }
         recordFocus(target.windowID, target.reason)
         onFocusForFFM(target.window)
+    }
+
+    /// Its app's modal dialog has the keyboard: hover would only land on the
+    /// dialog, and hover never focuses a pop-up. Nothing is recorded either.
+    private func isHeldByModal(_ window: HyprWindow) -> Bool {
+        guard let holder = modalHolder(window) else { return false }
+        hyprLog(.debug, .mouse, "ffm-bail: \(window.windowID) held by modal \(holder.windowID)")
+        return true
     }
 
     /// `true` when FFM should react to the current mouse event.
@@ -383,6 +398,10 @@ class MouseTrackingManager {
             // an unmanaged normal-layer window is above the tiled window
             // here, such as a popover or autocomplete panel.
             noteBlocked("unmanaged window \(topmostID) on top")
+            if !floating.contains(topmostID),
+               let window = stackedWindows()?.first(where: { $0.windowID == topmostID }), window.layer == 0 {
+                onUnmanagedTopmost(window)
+            }
             hyprLog(.debug, .mouse, "ffm-bail: topmost \(topmostID) not in managed (managed.count=\(managed.count), cached=\(cachedWindow(topmostID) != nil), floating=\(floating.contains(topmostID)))")
             return nil
         case .none:
@@ -432,7 +451,10 @@ class MouseTrackingManager {
     /// it. The other callers run right after a keyboard action themselves
     /// (a window hidden, a scratchpad toggle) and must not be gated by it,
     /// or a send-to-scratchpad left focus on the window it had just parked.
-    func refocusUnderCursor(afterMouseUp: Bool = false) {
+    /// `evenIfRecorded` focuses the window under the pointer even when the
+    /// record already names it: hover recorded it while Universal Control
+    /// held the keyboard and its front switch waited (`UniversalControlHold`).
+    func refocusUnderCursor(afterMouseUp: Bool = false, evenIfRecorded: Bool = false) {
         mainThreadOnly()
         // the synthetic click in focusForFFM would close an open menu
         if let popup = openPopup(maxAge: 0) {
@@ -470,7 +492,7 @@ class MouseTrackingManager {
                 noteCacheAgreement(stackID: topmostID, rect: rect, cached: cached, at: cgPoint)
                 // already focused: a refocus would re-fire the synthetic
                 // click and flash the border on every click in the window
-                guard topmostID != lastID, let target = cachedWindow(topmostID) else { return }
+                guard topmostID != lastID || evenIfRecorded, let target = cachedWindow(topmostID) else { return }
                 refocus(target)
                 return
             }
@@ -490,7 +512,7 @@ class MouseTrackingManager {
         // tile and that tile still exists — no refocus needed. when the
         // previously-focused window is gone, tiledPositions won't contain
         // its ID, the guard falls through, and a fallback is picked below.
-        if lastID != 0, let lastRect = tiledPositions()[lastID], lastRect.contains(cgPoint) {
+        if !evenIfRecorded, lastID != 0, let lastRect = tiledPositions()[lastID], lastRect.contains(cgPoint) {
             return
         }
 
@@ -516,6 +538,7 @@ class MouseTrackingManager {
     }
 
     private func refocus(_ target: HyprWindow) {
+        if isHeldByModal(target) { return }
         recordFocus(target.windowID, "refocus-under-cursor")
         if isFocusFollowsMouseEnabled() {
             onFocusForFFM(target)

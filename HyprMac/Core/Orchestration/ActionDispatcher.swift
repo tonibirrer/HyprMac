@@ -167,7 +167,7 @@ final class ActionDispatcher {
     /// A floater started or stopped filling the display. A tile's change
     /// comes from the engine.
     var onFloaterMaximizeChanged: (_ screen: NSScreen, _ isOn: Bool) -> Void = { _, _ in }
-    var screenUnderCursor: () -> NSScreen = { NSScreen.main! }
+    var screenUnderCursor: () -> NSScreen? = { NSScreen.main }
     // closures used by applyChanges
     var applyForgottenIDCleanup: (CGWindowID) -> Void = { _ in }
     /// Drop any border / dim chrome still pointing at a window that just
@@ -192,6 +192,8 @@ final class ActionDispatcher {
     var focusWindow: (HyprWindow, String) -> Void = { window, _ in
         window.focusWithoutRaise()
     }
+    // the modal pop-up of a window's app that holds it (WindowManager.modalPopUp)
+    var modalHolder: (HyprWindow) -> HyprWindow? = { _ in nil }
     var toggleScratchpad: () -> Void = {}
     var moveToScratchpad: () -> Void = {}
     // a custom scratchpad's key
@@ -394,6 +396,8 @@ final class ActionDispatcher {
         // handleMouseMove only fires on actual mouse movement.
         if changes.focusedWindowGone {
             refocusUnderCursor()
+        } else if changes.focusedPopUpGone {
+            followFocusAfterPopUp()
         }
 
         finishDiscoveryPass(pinFollow: pinFollow,
@@ -528,7 +532,7 @@ final class ActionDispatcher {
             changes.newWindows.filter { !changes.newOnDisabledMonitor.contains($0.windowID) }
                 + pinnedReopens.filter { homeScratchpad(for: $0) == nil } + cursorReopens,
             reopenedIDs: reopenedIDs,
-            onScreen: cursorMoves.mapValues { _ in cursorScreen },
+            onScreen: cursorScreen.map { screen in cursorMoves.mapValues { _ in screen } } ?? [:],
             fullyForgottenIDs: changes.fullyForgottenIDs
         )
         // a move the capacity plan spilled elsewhere is no move
@@ -546,8 +550,7 @@ final class ActionDispatcher {
             !changes.newOnDisabledMonitor.contains($0.windowID)
                 && !(workspaceManager.workspaceFor($0.windowID).map(ScratchpadID.isScratchpad) ?? false)
         } + changes.returned.filter { changes.reopenedAfterClose.contains($0.windowID) }
-        guard !candidates.isEmpty else { return [:] }
-        let cursorScreen = screenUnderCursor()
+        guard !candidates.isEmpty, let cursorScreen = screenUnderCursor() else { return [:] }
         let cursorEnabled = !workspaceManager.isMonitorDisabled(cursorScreen)
         let target = workspaceManager.workspaceForScreen(cursorScreen)
         let batch = Set((changes.newWindows + changes.returned).map(\.windowID))
@@ -738,6 +741,8 @@ final class ActionDispatcher {
             closeWindow()
         case .cycleWorkspace(let delta):
             cycleOccupiedWorkspace(delta: delta)
+        case .cycleWindowFocus(let step):
+            cycleWindowFocus(step)
         case .toggleScratchpad:
             toggleScratchpad()
         case .moveToScratchpad:
@@ -794,6 +799,7 @@ final class ActionDispatcher {
         case .toggleMaximize: return "toggleMaximize"
         case .closeWindow:         return "closeWindow"
         case .cycleWorkspace:      return "cycleWorkspace"
+        case .cycleWindowFocus:    return "cycleWindowFocus"
         case .toggleScratchpad:    return "toggleScratchpad"
         case .moveToScratchpad:    return "moveToScratchpad"
         case .toggleCustomScratchpad: return "toggleCustomScratchpad"
@@ -859,8 +865,9 @@ final class ActionDispatcher {
         for window in windows where admittedIDs.contains(window.windowID) {
             // a window opening on a game-reserved screen joins the nearest
             // enabled screen's workspace
-            let screen = workspaceManager.admissionScreen(
-                for: chosen[window.windowID] ?? displayManager.screen(for: window) ?? screenUnderCursor())
+            guard let opened = chosen[window.windowID] ?? displayManager.screen(for: window) ?? screenUnderCursor()
+            else { continue }
+            let screen = workspaceManager.admissionScreen(for: opened)
             guard !workspaceManager.isMonitorDisabled(screen) else { continue }
             let screenWorkspace = workspaceManager.workspaceForScreen(screen)
             var workspace = screenWorkspace
@@ -955,7 +962,7 @@ final class ActionDispatcher {
                     let frameDesc = window.frame.map { "(\(Int($0.minX)),\(Int($0.minY)) \(Int($0.width))×\(Int($0.height)))" } ?? "nil"
                     let physicalName = physical?.localizedName ?? "nil"
                     let homeName = workspaceManager.homeScreenForWorkspace(workspace)?.localizedName ?? "nil"
-                    hyprLog(.notice, .orchestration, "assignNewWindow: '\(window.title ?? "?")' (\(window.windowID)) frame=\(frameDesc) physical=\(physicalName) cursor=\(cursor.localizedName) → ws\(workspace) home=\(homeName)")
+                    hyprLog(.notice, .orchestration, "assignNewWindow: '\(window.title ?? "?")' (\(window.windowID)) frame=\(frameDesc) physical=\(physicalName) cursor=\(cursor?.localizedName ?? "none") → ws\(workspace) home=\(homeName)")
                     // measurement only, see DeclaredSizeLimits
                     let declared = DeclaredSizeLimits.read(windowID)
                     hyprLog(.notice, .tiling, "declared limits: wid=\(windowID) bundle=\(window.bundleID ?? "none") \(declared?.logText ?? "none")")
@@ -994,10 +1001,33 @@ final class ActionDispatcher {
               scratchpadLayer() == nil, !isMenuTracking(),
               let focused = accessibility.getFocusedWindow(),
               newWindowIDs.contains(focused.windowID),
-              results.contains(where: { $0.publishedIDs.contains(focused.windowID) }),
-              stateCache.tiledPositions[focused.windowID] != nil,
               let window = stateCache.cachedWindows[focused.windowID] else { return }
-        focusController.recordFocus(window.windowID, reason: "new-window")
+        let tiled = results.contains(where: { $0.publishedIDs.contains(focused.windowID) })
+            && stateCache.tiledPositions[focused.windowID] != nil
+        // a dialog macOS made key: the record and border follow it. nothing
+        // is written, so a pop-up macOS left in the background stays there
+        let popUp = window.isPopUpWindow && stateCache.floatingWindowIDs.contains(window.windowID)
+        guard tiled || popUp else { return }
+        let reason = popUp ? "new-pop-up" : "new-window"
+        focusController.recordFocus(window.windowID, reason: reason)
+        updateFocusBorder(window)
+        // a user activation's switch left the cursor on another window of
+        // this app: hover would hand the keyboard back to it (#126)
+        workspaceOrchestrator.followNewKeyWindow(
+            window, frame: tiled ? stateCache.tiledPositions[window.windowID] : window.onScreenFrame(),
+            reason: reason)
+    }
+
+    /// The focused pop-up closed and macOS gave the keyboard to the window
+    /// it chose, usually the dialog's own app window. The record and border
+    /// follow that window; no focus is written.
+    private func followFocusAfterPopUp() {
+        guard scratchpadLayer() == nil, !isMenuTracking(),
+              let focused = accessibility.getFocusedWindow(),
+              let window = stateCache.cachedWindows[focused.windowID],
+              stateCache.knownWindowIDs.contains(window.windowID) else { return }
+        hyprLog(.notice, .focus, "pop-up closed: following macOS to \(window.windowID)")
+        focusController.recordFocus(window.windowID, reason: "pop-up-closed")
         updateFocusBorder(window)
     }
 
@@ -1043,8 +1073,8 @@ final class ActionDispatcher {
             }
             return
         }
-        let screen = screenUnderCursor()
-        guard !workspaceManager.isMonitorDisabled(screen) else { return }
+        // no screens (every display off or unplugged): nothing to focus
+        guard let screen = screenUnderCursor(), !workspaceManager.isMonitorDisabled(screen) else { return }
         let workspace = workspaceManager.workspaceForScreen(screen)
         let wsWindows = workspaceManager.windowIDs(onWorkspace: workspace)
             .subtracting(stateCache.hiddenWindowIDs)
@@ -1171,6 +1201,11 @@ final class ActionDispatcher {
     /// excluded from the candidate set. While the scratchpad is up only its
     /// tiled members are candidates; the workspace under the scrim is out.
     ///
+    /// The pick asks no app. Candidates are the cached windows plus the
+    /// visible trees' own objects; one window-list read drops the ones no
+    /// longer on screen and gives the live frame of any window without an
+    /// intended rect. It used to walk every app first, 41–67 ms a press.
+    ///
     /// On an accordion screen the geometric picker is meaningless
     /// (frames overlap almost entirely), so the target is the adjacent
     /// window in accordion order instead; the focus-change hook then
@@ -1192,10 +1227,31 @@ final class ActionDispatcher {
             return
         }
         let layer = scratchpadLayer()
-        // only consider windows on visible workspaces — hidden corner windows must be excluded
-        let windows = accessibility.getAllWindows().filter {
-            (layer?.members.contains($0.windowID) ?? workspaceManager.isWindowVisible($0.windowID))
-                && !stateCache.floatingWindowIDs.contains($0.windowID)
+        // the cache holds the last walk's visible windows; a window tiled
+        // since then is in its tree already
+        var known: [CGWindowID: HyprWindow] = [:]
+        for screen in displayManager.screens {
+            for w in tilingEngine.windows(inTreeForWorkspace: workspaceManager.workspaceForScreen(screen),
+                                          screen: screen) {
+                known[w.windowID] = w
+            }
+        }
+        if let layer {
+            for w in tilingEngine.windows(inTreeForWorkspace: layer.id.workspace, screen: layer.screen) {
+                known[w.windowID] = w
+            }
+        }
+        for (id, w) in stateCache.cachedWindows { known[id] = w }
+        // nil when the list is unavailable: then nothing is dropped for it
+        let listed = WindowStacking.onScreen().map { WindowManager.listedFrames($0) }
+        let held = tilingEngine.heldWindowIDsSource()
+        // only windows on visible workspaces: hidden-corner windows are out.
+        // the walk this replaced also left out held and hidden windows, as
+        // their apps did not answer or they were off screen
+        let windows = DirectionalGeometry.focusCandidates(Array(known.values), onScreen: listed) { id in
+            (layer?.members.contains(id) ?? workspaceManager.isWindowVisible(id))
+                && !stateCache.floatingWindowIDs.contains(id)
+                && !held.contains(id) && !stateCache.hiddenWindowIDs.contains(id)
         }
 
         // use BSP-computed intended rects so a crammed (oversized) source
@@ -1205,20 +1261,121 @@ final class ActionDispatcher {
         // *live* AX frame for tiled windows, not the layout-intended rect.
         let intended = tilingEngine.intendedTileRects()
         let frameFor: (HyprWindow) -> CGRect? = {
-            DirectionalGeometry.frame(for: $0.windowID, intended: intended, actual: $0.frame)
+            DirectionalGeometry.frame(for: $0, intended: intended, listed: listed)
         }
-        // diag: source rect (intended vs live) + physical screen. see directional-focus bug.
-        hyprLog(.debug, .orchestration, "focus \(direction): src '\(focused.title ?? "?")' (\(focused.windowID)) intended=\(intended[focused.windowID].map { "\($0)" } ?? "nil") live=\(focused.frame.map { "\($0)" } ?? "nil") screen=\(displayManager.screen(for: focused)?.localizedName ?? "?")")
+        // no titles or live frames here: the file log renders debug lines,
+        // and each is an AX read
+        hyprLog(.debug, .orchestration, "focus \(direction): src \(focused.windowID) rect=\(frameFor(focused).map { "\($0)" } ?? "nil") intended=\(intended[focused.windowID] != nil) of \(windows.count)")
         if let target = accessibility.windowInDirection(direction, from: focused, among: windows, frameFor: frameFor) {
-            hyprLog(.debug, .orchestration, "focus \(direction): -> '\(target.title ?? "?")' (\(target.windowID)) frameFor=\(frameFor(target).map { "\($0)" } ?? "nil") live=\(target.frame.map { "\($0)" } ?? "nil") screen=\(displayManager.screen(for: target)?.localizedName ?? "?")")
-            focusController.recordFocus(target.windowID, reason: "focusInDirection")
-            // the indicator first: after focusWindow the app is busy
-            // activating, and reading its frame then waited ~140 ms, so the
-            // glide started well after a swap's
-            updateFocusBorder(target)
-            focusWindow(target, "focusInDirection")
-            cursorManager.warpToCenter(of: target)
+            hyprLog(.debug, .orchestration, "focus \(direction): -> \(target.windowID) rect=\(frameFor(target).map { "\($0)" } ?? "nil")")
+            landKeyboardFocus(on: target, reason: "focusInDirection")
         }
+    }
+
+    /// Focus a tile a keyboard key picked: border, app focus and cursor warp,
+    /// the same for directional focus and the focus cycle.
+    private func landKeyboardFocus(on target: HyprWindow, reason: String) {
+        let holder = modalHolder(target)
+        guard let target = Self.keyboardFocusTarget(target, heldBy: holder,
+                                                    focusedID: focusController.lastFocusedID) else {
+            hyprLog(.notice, .focus, "\(reason): \(target.windowID) held by modal \(holder?.windowID ?? 0),"
+                    + " which has the focus — nothing to do")
+            return
+        }
+        if let holder, target === holder {
+            hyprLog(.notice, .focus, "\(reason): held by modal \(holder.windowID) — focusing the modal")
+        }
+        focusController.recordFocus(target.windowID, reason: reason)
+        // the indicator first: after focusWindow the app is busy
+        // activating, and reading its frame then waited ~140 ms, so the
+        // glide started well after a swap's
+        updateFocusBorder(target)
+        focusWindow(target, reason)
+        cursorManager.warpToCenter(of: target)
+    }
+
+    /// Where a keyboard focus move lands. A window its app's modal dialog
+    /// holds can't take the keyboard: macOS puts a click there on the
+    /// dialog, so the move lands on the dialog, or nowhere when the dialog
+    /// has the focus already. Any other window, another app's tile while a
+    /// dialog is up included, takes it as usual.
+    static func keyboardFocusTarget(_ target: HyprWindow, heldBy holder: HyprWindow?,
+                                    focusedID: CGWindowID) -> HyprWindow? {
+        guard let holder else { return target }
+        return holder.windowID == focusedID ? nil : holder
+    }
+
+    /// Move focus `step` tiles around the focused tree, clockwise for `+1`
+    /// and counterclockwise for `-1`, wrapping at the ends (`clockwiseOrder`).
+    /// The tree is the focused window's `(workspace, screen)`, or the
+    /// scratchpad layer's while it is up. Floating windows are not in the
+    /// cycle; from a focused floater next enters at the first tile and
+    /// previous at the last (`cycleTarget`).
+    private func cycleWindowFocus(_ step: Int) {
+        let focused = currentFocusedWindow()
+        let context: (workspace: Int, screen: NSScreen)
+        if let focused, let own = tilingContext(for: focused) {
+            context = own
+        } else if let layer = scratchpadLayer() {
+            context = (layer.id.workspace, layer.screen)
+        } else {
+            guard let screen = screenUnderCursor(), !workspaceManager.isMonitorDisabled(screen) else { return }
+            context = (workspaceManager.workspaceForScreen(screen), screen)
+        }
+        let tiles = swapCandidates(workspace: context.workspace, screen: context.screen)
+        // the tree's rects, not live frames: a maximized window keeps its tile's place
+        let intended = tilingEngine.intendedTileRects()
+        let order = Self.clockwiseOrder(tiles.map { ($0.windowID, Self.knownFrame($0, intended: intended)) })
+        guard let targetID = Self.cycleTarget(in: order, from: focused?.windowID, step: step),
+              let target = tiles.first(where: { $0.windowID == targetID }) else { return }
+        hyprLog(.debug, .orchestration,
+                "focus cycle \(step): \(focused?.windowID ?? 0) -> \(targetID) of \(tiles.count) on ws\(context.workspace)")
+        landKeyboardFocus(on: stateCache.cachedWindows[targetID] ?? target, reason: "cycleWindowFocus")
+    }
+
+    /// Tile ids clockwise around the center of the tiles' bounding box,
+    /// starting from the top-left tile (top edge first, then left edge, in
+    /// whole points). Equal angles go by window id. A tile with no known rect
+    /// goes last, by id. Pure; the rects are CG (y grows down), so a growing
+    /// angle turns clockwise on screen.
+    static func clockwiseOrder(_ tiles: [(id: CGWindowID, rect: CGRect?)]) -> [CGWindowID] {
+        let placed = tiles.compactMap { t in t.rect.map { (id: t.id, rect: $0) } }
+        let unplaced = tiles.filter { $0.rect == nil }.map(\.id).sorted()
+        guard let first = placed.first else { return unplaced }
+        let bounds = placed.dropFirst().reduce(first.rect) { $0.union($1.rect) }
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        func angle(_ r: CGRect) -> Double { atan2(Double(r.midY - center.y), Double(r.midX - center.x)) }
+        let start = placed.min { a, b in
+            (a.rect.minY.rounded(), a.rect.minX.rounded(), a.id) < (b.rect.minY.rounded(), b.rect.minX.rounded(), b.id)
+        }!
+        let startAngle = angle(start.rect)
+        // turn from the start tile, rounded so float noise can't split a tie
+        func turn(_ r: CGRect) -> Double {
+            var a = angle(r) - startAngle
+            while a < 0 { a += 2 * .pi }
+            while a >= 2 * .pi { a -= 2 * .pi }
+            return (a * 1e6).rounded()
+        }
+        let ordered = placed.sorted { a, b in
+            if a.id == start.id || b.id == start.id { return a.id == start.id && b.id != start.id }
+            let ta = turn(a.rect), tb = turn(b.rect)
+            return ta != tb ? ta < tb : a.id < b.id
+        }
+        return ordered.map(\.id) + unplaced
+    }
+
+    /// The tile `step` places after `current` in `order`, wrapping at the
+    /// ends. A `current` outside `order` (a floater, or nothing) enters the
+    /// cycle at its start: next lands on the first tile, previous on the
+    /// last. nil when there is no other tile to go to.
+    static func cycleTarget(in order: [CGWindowID], from current: CGWindowID?, step: Int) -> CGWindowID? {
+        guard !order.isEmpty, step != 0 else { return nil }
+        guard let current, let index = order.firstIndex(of: current) else {
+            return step > 0 ? order.first : order.last
+        }
+        guard order.count > 1 else { return nil }
+        let n = order.count
+        return order[((index + step) % n + n) % n]
     }
 
     /// Swap the focused tile with the nearest tiled window in
@@ -1381,9 +1538,10 @@ final class ActionDispatcher {
         return (workspaceManager.workspaceForScreen(screen), screen)
     }
 
-    /// The tiled windows a keyboard swap may pick on `(workspace, screen)`:
-    /// the tree's own objects, less floaters, hidden windows and the ones
-    /// held because their app did not answer.
+    /// The tiled windows a keyboard swap or the focus cycle may pick on
+    /// `(workspace, screen)`, in leaf order: the tree's own objects, less
+    /// floaters, hidden windows and the ones held because their app did not
+    /// answer.
     private func swapCandidates(workspace: Int, screen: NSScreen) -> [HyprWindow] {
         let held = tilingEngine.heldWindowIDsSource()
         let layer = scratchpadLayer()
@@ -1467,7 +1625,7 @@ final class ActionDispatcher {
     }
 
     private func canFill(_ window: HyprWindow, on screen: NSScreen) -> Bool {
-        window.isSizeSettable != false && !window.isFullscreen
+        window.isResizable != false && !window.isFullscreen
             && !workspaceManager.isMonitorDisabled(screen)
     }
 
@@ -1539,7 +1697,7 @@ final class ActionDispatcher {
     /// would. Workspaces on other monitors are skipped — the cycle stays on
     /// the current screen.
     private func cycleOccupiedWorkspace(delta: Int) {
-        let screen = screenUnderCursor()
+        guard let screen = screenUnderCursor() else { return }
         let current = workspaceManager.workspaceForScreen(screen)
         let screenSID = workspaceManager.screenID(for: screen)
 
@@ -1694,5 +1852,25 @@ enum DirectionalGeometry {
     static func frame(for windowID: CGWindowID, intended: [CGWindowID: CGRect],
                       actual: CGRect?) -> CGRect? {
         intended[windowID] ?? actual
+    }
+
+    /// The same rect with no app asked when the window server has it: the
+    /// intended rect, else the window list's frame (`listed`, one read for
+    /// every window), else the window's live AX frame.
+    static func frame(for window: HyprWindow, intended: [CGWindowID: CGRect],
+                      listed: [CGWindowID: CGRect]?) -> CGRect? {
+        if let rect = intended[window.windowID] { return rect }
+        if let server = listed?[window.windowID], server.width > 1, server.height > 1 { return server }
+        return window.frame
+    }
+
+    /// The windows a directional focus move may land on: those `isEligible`
+    /// passes that the window server still shows (`onScreen`; nil keeps
+    /// them all), by id so a tie picks the same window every time.
+    static func focusCandidates(_ windows: [HyprWindow], onScreen: [CGWindowID: CGRect]?,
+                                isEligible: (CGWindowID) -> Bool) -> [HyprWindow] {
+        windows.filter { w in
+            (onScreen.map { $0[w.windowID] != nil } ?? true) && isEligible(w.windowID)
+        }.sorted { $0.windowID < $1.windowID }
     }
 }

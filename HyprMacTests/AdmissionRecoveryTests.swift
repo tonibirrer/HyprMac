@@ -59,6 +59,26 @@ final class AdmissionRecoveryTests: XCTestCase {
         XCTAssertEqual(harness.scheduled.count, 1)
     }
 
+    /// a window that declares one fixed size often reads 0x0 at its first
+    /// pass and min = max by the retry. it floats then, with no second
+    /// refused pass and no "always float this app" prompt reason
+    func testAWindowThatTurnsOutFixedSizeFloatsWithoutTheRetry() {
+        recovery.isResizable = { $0.windowID == 26 ? false : true }
+        recovery.note(failedAdmission([26]))
+        harness.fire()
+        XCTAssertTrue(harness.attempts.isEmpty)
+        XCTAssertEqual(harness.floated.map(\.id), [26])
+        XCTAssertEqual(harness.floated.map(\.reason), [AdmissionRecovery.fixedSizeCause])
+        XCTAssertTrue(recovery.pendingWindowIDs.isEmpty)
+    }
+
+    func testAnUnansweredResizeQuestionStillRetries() {
+        recovery.isResizable = { _ in nil }
+        recovery.note(failedAdmission([26]))
+        harness.fire()
+        XCTAssertEqual(harness.attempts.map(\.newcomers), [[26]])
+    }
+
     func testPreflightRefusalFloatsWithoutAnotherSizingAttempt() throws {
         recovery.note(failedAdmission([], published: [11], failure: nil, restored: [], refused: [26]))
         harness.fire()
@@ -1443,6 +1463,17 @@ final class FloatToTileRejectionMessageTests: XCTestCase {
         XCTAssertEqual(FloatToTileRejectionMessage.text(
             for: .layoutRejected(.writeFailed(91, .cannotComplete))),
             "Could not apply the tiled layout")
+    }
+
+    // the try-anyway hint names the user's own bind, or says there is none
+    func testTheTryAnywayHintUsesTheLiveChord() {
+        let fixed = FixedSize(bundleID: nil, axis: .width, length: 445)
+        XCTAssertEqual(FloatToTileRejectionMessage.text(for: .keepsFixedSize(fixed), toggleChord: "Hypr+Shift+F"),
+                       "It keeps its width at 445. Hypr+Shift+F again to try anyway")
+        XCTAssertEqual(FloatToTileRejectionMessage.text(for: .keepsFixedSize(fixed), toggleChord: nil),
+                       "It keeps its width at 445. No key set for Toggle Floating")
+        let bind = Keybind(keyCode: 17, modifiers: [.hypr], action: .toggleFloating)
+        XCTAssertEqual(bind.chordText, "Hypr+T")
     }
 }
 

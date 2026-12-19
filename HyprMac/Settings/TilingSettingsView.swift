@@ -109,7 +109,7 @@ struct TilingSettingsView: View {
                 Button("Choose…") { pickAlwaysFloatApp() }
                     .buttonStyle(.settings)
             } detail: {
-                ShortcutHint("Or a rule for the focused window with", action: .showWindowRules)
+                ShortcutHint("Or a rule for the focused window", action: .showWindowRules)
             }
         }
     }

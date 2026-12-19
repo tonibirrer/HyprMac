@@ -537,6 +537,21 @@ class TilingEngine {
     /// Called before any layout pass so size constraints are fresh.
     func primeMinimumSizes(_ windows: [HyprWindow]) { minSizes.prime(windows) }
 
+    /// Each window's declared floor, which caps a hint borrowed from another
+    /// window of its app. Off until the window manager turns it on, so tests
+    /// with fake ids never read a real window.
+    var declaredMinimum: (CGWindowID) -> CGSize? {
+        get { minSizes.declaredMinimum }
+        set { minSizes.declaredMinimum = newValue }
+    }
+
+    /// Whether a window declares one fixed size, min equal to max. Its
+    /// sizes are its own and never move the app's hint. Off the same way.
+    var declaresFixedSize: (CGWindowID) -> Bool {
+        get { minSizes.declaresFixedSize }
+        set { minSizes.declaresFixedSize = newValue }
+    }
+
     /// Everything `MinSizeMemory` currently believes, with the evidence
     /// behind each entry, for the state dump.
     var knownMinimumSizes: [CGWindowID: MinSizeMemory.Entry] { minSizes.snapshot }
@@ -683,10 +698,11 @@ class TilingEngine {
     /// the best thing anyone knows about the window, and probing it again
     /// only repeats the resize the user just watched.
     ///
-    /// An explicit request — a float→tile, a move, the fit diagnostic —
-    /// sets aside an app hint too. A hint is another window's evidence, and
-    /// this window has never been asked; without this the hinted window has
-    /// no way back into a tree and only a restart clears it.
+    /// An explicit request — a float→tile, a move, the fit diagnostic, a
+    /// tiled drag (`dragMinimumSize`) — sets aside an app hint too. A hint
+    /// is another window's evidence, and this window has never been asked;
+    /// without this the hinted window has no way back into a tree and only a
+    /// restart clears it.
     ///
     /// Seeded hints and every other window's memory all still count, and the
     /// memory itself is untouched either way.
@@ -696,6 +712,27 @@ class TilingEngine {
             return .zero
         }
         return minSizes.minimumSize(for: window)
+    }
+
+    /// The bound a tiled drag honours. A drag is the user asking, so a hint
+    /// borrowed from another window of the app is set aside like any other
+    /// explicit request; the window's own evidence still counts. If the app
+    /// really refuses, the drop is restored as for any refusal.
+    private func dragMinimumSize(for window: HyprWindow?) -> CGSize {
+        guard let window, minSizes.entry(for: window.windowID)?.provenance != .appHint else {
+            return .zero
+        }
+        return minimumSize(for: window)
+    }
+
+    /// A drop the windows took. A borrowed hint it set aside comes down to
+    /// what each window accepted, so the next pass does not pull the tile
+    /// back out to another window's floor.
+    private func noteDragAccepted(_ frames: [CGWindowID: CGRect], windows: [HyprWindow]) {
+        for window in windows where minSizes.entry(for: window.windowID)?.provenance == .appHint {
+            guard let frame = frames[window.windowID] else { continue }
+            minSizes.lowerIfAccepted(window, actual: frame.size)
+        }
     }
 
     /// Whether a bypass reaching back to `before` covers this window's entry.
@@ -1010,7 +1047,7 @@ class TilingEngine {
             return .unknown(.superseded)
         }
         let transaction = TiledDragTransaction(ioFactory: frameSizingIOFactory,
-                                               minimumSize: minimumSize(for:))
+                                               minimumSize: dragMinimumSize(for:))
         return transaction.capture(
             draggedID: draggedID, tree: sourceTree, context: context,
             generation: generation,
@@ -1045,7 +1082,7 @@ class TilingEngine {
             floatingIDs: initialLocation.floatingIDs, sourceTree: sourceTree
         ) else { return .unknown(.superseded) }
         let transaction = TiledDragTransaction(ioFactory: frameSizingIOFactory,
-                                               minimumSize: minimumSize(for:))
+                                               minimumSize: dragMinimumSize(for:))
         return transaction.capture(
             pointer: pointer, tree: sourceTree, context: context,
             occludingWindows: occludingWindows, generation: generation,
@@ -1144,7 +1181,7 @@ class TilingEngine {
 
         guard currentContext() == snapshot.context else { return .superseded }
         let transaction = TiledDragTransaction(ioFactory: frameSizingIOFactory,
-                                               minimumSize: minimumSize(for:))
+                                               minimumSize: dragMinimumSize(for:))
         let outcome: TiledDragDropOutcome
         var crossTarget: CrossMonitorTarget?
         if case let .crossMonitor(pointer, swapRequested) = mode {
@@ -1203,6 +1240,7 @@ class TilingEngine {
         }
         trees[key] = candidate
         clearLayoutMarks(key)
+        noteDragAccepted(actualFrames, windows: candidate.allWindows)
         return .committed(candidate: candidate, actualFrames: actualFrames, progress: progress)
     }
 
@@ -1358,7 +1396,7 @@ class TilingEngine {
     /// and layouts the drop itself builds. nil when that drop would restore.
     func tiledDragPreviewFrame(_ snapshot: TiledDragSnapshot, plan: TiledDropPlan, swap: Bool,
                                target: TiledDragCrossTarget?) -> CGRect? {
-        TiledDragTransaction(ioFactory: frameSizingIOFactory, minimumSize: minimumSize(for:))
+        TiledDragTransaction(ioFactory: frameSizingIOFactory, minimumSize: dragMinimumSize(for:))
             .previewFrame(snapshot, plan: plan, swap: swap, target: target)
     }
 
@@ -1413,6 +1451,7 @@ class TilingEngine {
         trees[targetKey] = targetCandidate
         clearLayoutMarks(sourceKey)
         clearLayoutMarks(targetKey)
+        noteDragAccepted(actualFrames, windows: sourceCandidate.allWindows + targetCandidate.allWindows)
         for (id, workspace) in cross.moves {
             admit([id], toWorkspace: workspace)
         }
@@ -2767,7 +2806,8 @@ class TilingEngine {
         return result
     }
 
-    // measurement only: the declared limits never feed the memory or a fit
+    // measurement only: this read feeds nothing. the one use of a declared
+    // floor is capping a borrowed hint, see MinSizeMemory.declaredMinimum
     private func logDeclaredVersusEnforced(_ obs: FrameReadbackPoller.Observation) {
         let declared = DeclaredSizeLimits.read(obs.window.windowID)
         let verdict = DeclaredSizeLimits.verdict(declared: declared, enforced: obs.actual,

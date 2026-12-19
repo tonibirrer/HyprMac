@@ -942,6 +942,12 @@ struct SavedConfig: Codable {
     // is written as before. an older build drops it on save; UserConfig
     // rebuilds the names from the rules and keybinds (ScratchpadConfig.reconcile)
     var scratchpads: [ScratchpadDefinition]? = nil
+    // the defaults this config has been offered (Action.defaultKeyName). one
+    // missing from `keybinds` but named here was deleted, and stays deleted.
+    // nil in a file from before 0.30.0, from an older build, and in a
+    // read-only file that is never saved: then every missing default is
+    // added on load, as before
+    var offeredDefaultKeys: [String]? = nil
     // fork: per-app effects beside upstream's pins (see AppRule)
     var appRules: [AppRule]? = nil
 }
@@ -997,6 +1003,7 @@ extension SavedConfig {
         case focusBorderFlash
         case doubleTapHyprTogglesCapsLock
         case scratchpads
+        case offeredDefaultKeys
     }
 
     init(from decoder: Decoder) throws {
@@ -1092,6 +1099,7 @@ extension SavedConfig {
         self.focusBorderFlash = Self.tolerant(c, .focusBorderFlash)
         self.doubleTapHyprTogglesCapsLock = Self.tolerant(c, .doubleTapHyprTogglesCapsLock)
         self.scratchpads = Self.tolerantScratchpads(c)
+        self.offeredDefaultKeys = Self.tolerant(c, .offeredDefaultKeys)
     }
 
     // per element too. dropped: an id that is no custom scratchpad, and a

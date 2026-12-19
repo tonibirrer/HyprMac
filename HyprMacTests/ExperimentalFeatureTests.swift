@@ -100,6 +100,18 @@ final class ExperimentalFeatureTests: XCTestCase {
         XCTAssertFalse(stable.isOn(feature))
     }
 
+    // Open and Save panels always float now: no row, no search entry, and
+    // a value a 0.30 beta stored changes nothing
+    func testFloatFilePanelsIsNoLongerASwitch() throws {
+        XCTAssertFalse(ExperimentalFeature.all.contains { $0.id == "floatFilePanels" })
+        XCTAssertFalse(SettingsSearchIndex.entries.contains { $0.title == "Float Open and Save panels" })
+        let (store, defaults) = try settings("0.30.0", features: ExperimentalFeature.all)
+        defaults.set(false, forKey: "HyprMacExperimental.floatFilePanels")
+        for feature in ExperimentalFeature.all {
+            XCTAssertFalse(store.isOn(feature), "\(feature.id) keeps its own default")
+        }
+    }
+
     func testEveryRegisteredFlagIsWellFormed() {
         let all = ExperimentalFeature.all + [flag]
         XCTAssertEqual(Set(all.map(\.id)).count, all.count, "ids are unique")

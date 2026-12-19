@@ -26,6 +26,7 @@ enum Action: Equatable {
     case toggleMaximize
     case closeWindow
     case cycleWorkspace(Int)
+    case cycleWindowFocus(Int)
     case resizeDirection(Direction)
     case toggleScratchpad
     case moveToScratchpad
@@ -54,8 +55,8 @@ the monitor sharing the most extent with the source on the cross axis.
 Nothing that way beeps and flashes. Defaults are Hypr+Ctrl+arrow. It
 ignores key autorepeat, as do `swapDirection`, `moveToWorkspace`,
 `moveToWorkspaceAndFollow`, `toggleFloating` and `toggleSplit`: holding the
-chord does it once. `focusDirection` and `resizeDirection` still repeat. The
-case was repurposed from the old workspace-to-monitor move, which static
+chord does it once. `focusDirection`, `cycleWindowFocus` and
+`resizeDirection` still repeat. The case was repurposed from the old workspace-to-monitor move, which static
 anchoring made a permanent no-op; its wire key is unchanged (see below).
 
 Fork: with linked monitors every screen shows the same workspace, so
@@ -63,6 +64,37 @@ Fork: with linked monitors every screen shows the same workspace, so
 of that workspace instead (`TilingEngine.moveAcrossLinkedScreens`), and
 the split it leaves is kept until Retile All. A floater is carried to
 the neighboring screen at the same relative position.
+
+`focusDirection(Direction)` picks the nearest window that way on any visible
+screen, so it crosses monitors. It asks no app: the candidates are
+`stateCache.cachedWindows` plus the visible trees' own objects, less floaters,
+hidden windows and held windows (only the layer's members while the
+scratchpad is up). One window-list read drops the ones no longer on screen.
+Each is judged by its intended rect, so a maximized window keeps its tile's
+place, else by the window list's frame (`DirectionalGeometry.frame`). Only a
+window the list can't size is asked for its AX frame. It used to walk every
+app first, which cost 41–67 ms a press on the MacBook (Debug).
+
+`cycleWindowFocus(Int)` (issue #124) takes `+1` (Focus Next Window) or `-1`
+(Focus Previous Window). It walks the tiles of the focused window's tree, or
+of the tree on the screen under the cursor, clockwise for next and
+counterclockwise for previous, and wraps at the ends. The order is
+`ActionDispatcher.clockwiseOrder`: the angle of each tile's center around the
+center of the tiles' bounding box, starting from the top-left tile (top edge
+first, then left edge). Equal angles go by window id. The rects are the
+tree's intended rects (`knownFrame`), so a maximized window keeps its tile's
+place. The tree's leaf order is not used: a new window splits the focused
+tile, so leaf order can run counterclockwise on screen (top left, bottom left,
+right in the 2026-11-30 hub check). The candidates are
+`swapCandidates`: floaters, hidden windows and held windows are out, and while
+the scratchpad is up the layer's members are the cycle. From a focused floater
+next enters at the first tile and previous at the last
+(`ActionDispatcher.cycleTarget`). One tile or none is a no-op. It lands like
+`focusDirection` (`landKeyboardFocus`: border, app focus, cursor warp), and glides
+as a traversal. The defaults are Hypr+] for next and Hypr+[ for previous.
+An existing config gets them once, on free chords (see Default keybinds). The decoder keeps only the sign of a
+hand-edited step, so `0` or `3` reads as `+1`. Don't confuse it with
+`FloatingWindowController.cycleFocus`, which is `focusFloating`.
 
 ## Maximize, dedicated workspace and workspace 10
 
@@ -284,6 +316,11 @@ that kind of fact (`Models/ScratchpadDefinition.swift`):
 - **At runtime** an app's windows live in its scratchpad: open ones park
   there at launch and on Retile All, and a new one (a Dock launch too)
   brings the layer up. One layer is up at a time; showing another swaps.
+  A real click outside every member puts the layer away. A press from
+  before the show never does (`ScratchpadPress`, event timestamp against
+  the show on the `systemUptime` clock): while the main thread is stuck in
+  a slow AX walk, a Dock click's own mouse-down arrives after the show it
+  caused.
   When an app moves to another scratchpad its windows go there, parked.
   When an app leaves for no scratchpad, or the scratchpad is deleted, its
   windows are released onto the workspace under the cursor. An update
@@ -357,7 +394,10 @@ picking one removes the other.
 A first Hypr+T on a window that keeps a length no slot can hold (its own
 fixed-size record, or its app's hint at the length it stands at) is refused
 with the shake before anything moves; a second within 5 s tries for real, in
-case the app let go of it.
+case the app let go of it. The pill names the user's own Toggle Floating bind
+("Hypr+T again to try anyway"), or says no key is set. A floater whose size AX can't set is refused before
+anything moves every time ("This window can't be resized, so it stays
+floating"): no slot can take it, and trying only moved it and its neighbours.
 
 **The user wins.** A direct action on a window beats every rule for it, Never
 tile included, until the window closes: Hypr+T, tiling
@@ -528,7 +568,8 @@ This pattern generalizes — any future case rename should add an
 alias entry rather than break the wire format.
 
 A case added later is frozen at the key it first shipped with, such as
-`moveToNextEmptyWorkspace`, `moveToWorkspaceAndFollow` or `retileAll`.
+`moveToNextEmptyWorkspace`, `moveToWorkspaceAndFollow`, `retileAll` or
+`cycleWindowFocus`.
 
 The `hyprmac://action/<name>` link names (`ExternalCommand.actionNames`,
 `docs/external-control.md`) are a second frozen list. They use the Swift
@@ -591,8 +632,9 @@ every keybind to defaults, then pushed the reset back through
 iCloud on its next save.
 
 If every keybind is skipped, `keybinds` is empty and
-`UserConfig.mergeNewDefaults` repopulates the full default table,
-so the user gets working binds rather than none.
+`UserConfig.mergeDefaults` repopulates the full default table, even when
+`offeredDefaultKeys` lists them, so the user gets working binds rather than
+none.
 
 Remaining caveat: an older build that skips a newer action and then
 saves writes the shared file without that keybind. The newer
@@ -638,7 +680,8 @@ new build runs the v1 → v2 step again, and it changes only a Hypr+F that is
 still the old default.
 
 Custom scratchpads (0.30.0) needed no bump: they add an optional key and a
-keybind action, and change no old value.
+keybind action, and change no old value. Neither did `offeredDefaultKeys`
+(see Default keybinds): a file without it loads as before.
 
 A future bump raises `currentVersion`, adds a step in `ConfigMigration` gated
 on the old version, and updates `ConfigMigrationTests` and
@@ -716,11 +759,53 @@ the field on its next save.
 
 ## Default keybinds
 
-`Models/DefaultKeybinds.swift` holds the built-in keybind table.
-`UserConfig.mergeNewDefaults` injects new defaults into existing
-saved configs at load time, so users who upgrade pick up new
-keybinds without resetting their customizations. New default
-actions go in `DefaultKeybinds.swift`; the merge handles the rest.
+`Models/DefaultKeybinds.swift` holds the built-in keybind table. New
+default actions go there; the merge handles the rest.
+
+Each default is offered to a config once. `config.json` keeps
+`offeredDefaultKeys`, the defaults it has been offered, by
+`Action.defaultKeyName`: the frozen wire key plus any payload values, like
+`switchDesktop(1)` (the legacy key for `switchWorkspace`), `toggleMaximize` or
+`cycleWindowFocus(-1)`. At load, `UserConfig.mergeDefaults`:
+
+- skips every default on the list. Kept, moved to another chord or deleted,
+  it is the user's call now, so a deleted default never comes back on its own.
+- adds a default not on the list only when no bind has its action and its
+  chord is free. A taken chord is skipped with a `.notice` log.
+
+Every save writes this build's whole default list, added or skipped. A
+skipped default is not retried when its chord frees up later; Restore
+Default Keys adds it. Names from a newer build are not kept: an older build
+drops the binds of actions it doesn't know, so the newer build should offer
+those defaults again. An empty `keybinds` (every bind failed to decode)
+ignores the list and gets every default.
+
+The list is saved with the next save, like any setting. A file without it,
+from before 0.30.0 or written by an older build, loads the old way: every
+missing default goes in on a free chord. That first load seeds the list
+with every default, so nothing visible changes for someone who never
+deleted one, and Hypr+] and Hypr+[ (Focus Next and Previous Window, new in
+0.30.0) arrive once where their chords are free. A deleted default that an
+older build would have put back comes back once on that load, as it always
+did, and stays deleted after that.
+
+Read-only configs, such as the Nix module's, are never saved, so they never
+get the list. Every load adds every missing default on a free chord, as
+before. To drop a default there, bind its chord to something else, or write
+`offeredDefaultKeys` into the file yourself.
+
+An older build (0.29.x) sharing the file over iCloud ignores the key and
+drops it on its next save. The next load here is then the first-load case
+again: defaults deleted on this Mac come back once.
+
+Settings → Keys has two buttons under the list. **Restore Default Keys**
+(`UserConfig.restoreDefaultKeys`, planned by `restoreDefaultKeysPlan`) adds
+each default whose action has no bind, on its own chord when the chord is
+free. It keeps every other bind, asks first when it would add something, and
+says in words which defaults it left out: "Focus Next Window wasn't added:
+Hypr+] is used by Retile All Spaces." With nothing to add it says so and
+asks nothing. **Reset keybinds to defaults** replaces the whole list,
+launchers and commands included, after keeping a copy of the file.
 
 ## Screen-sharing toggles
 
@@ -747,6 +832,13 @@ follows. `testEveryDefaultUsesUniqueChord` keeps every default on its own
 chord. The Hypr+K overlay and Settings → Keys fold each complete family
 into one row (`KeybindOverlayGrouping.workspaceRun`); a family with a
 customized key is listed bind by bind.
+
+No screen shows a fixed chord for a bindable action. The Hypr+K overlay's
+header shows the bind for `showKeybinds` (`KeybindOverlayContent.openChord`),
+and the hints under Settings rows (`ShortcutHint`: pause, save and restore a
+layout, the scratchpad, window rules) show the user's own bind. With no bind
+they say so in words: "No key opens this list", "Save a layout: no key set.
+Add one in Keys."
 
 ## Shortcut conflicts
 
@@ -921,7 +1013,8 @@ Synced over iCloud when sync is on.
 | Key | Type | Range | Default | Changed in Settings |
 | --- | --- | --- | --- | --- |
 | `version` | integer | 2 | written as 2; missing reads as 1 | File only (see "Schema versioning") |
-| `keybinds` | array of keybinds | — | required; missing built-in binds are added at load | Keys |
+| `keybinds` | array of keybinds | — | required; built-in binds not yet offered are added at load | Keys |
+| `offeredDefaultKeys` | array of strings | `Action.defaultKeyName` values | missing: every absent default is added at load, then the list is seeded | Keys (written with the keybinds; see "Default keybinds") |
 | `gapSize` | number (px) | 0–32, step 2 | required; 8 | Tiling → Gaps → Between windows |
 | `outerPadding` | number (px) | 0–32, step 2 | required; 8 | Tiling → Gaps → Screen edges |
 | `enabled` | boolean | — | required; `true` | General → Status → Tiling, the menu bar, Hypr+P |

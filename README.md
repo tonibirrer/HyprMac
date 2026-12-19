@@ -150,6 +150,8 @@ either side.
 - Still want Caps Lock now and then? Tap the Hypr key twice quickly. New installs have
   **Double-tap Hypr to toggle Caps Lock** on; older setups turn it on in Settings → Keys. It does not work in password fields,
   where macOS hides keys from HyprMac. Pausing tiling also gives Caps Lock back.
+- While an app holds secure input (a password field, or an app that leaves it on), macOS hides every key from
+  HyprMac, so Hypr shortcuts pause. Press Hypr then and HyprMac shows a notice that names the app.
 - If Option or Command is your Hypr key, leave it on its default in the Modifier Keys pane too.
   Backslash and F13–F20 are not in that pane and need nothing.
 - If you pick the left Option or Command key, that key plus a key HyprMac uses goes to HyprMac.
@@ -262,12 +264,14 @@ table with a source for every claim.
 <summary><b>All default keybinds</b></summary>
 <br>
 
-Everything below is configurable in Settings → Keys. The full reference lives at
-[hyprmac.app/guides/keybinds](https://hyprmac.app/guides/keybinds/).
+Everything below is configurable in Settings → Keys. A default you delete stays
+deleted; Restore Default Keys in Settings → Keys brings missing ones back. The
+full reference lives at [hyprmac.app/guides/keybinds](https://hyprmac.app/guides/keybinds/).
 
 | Shortcut | Action |
 |----------|--------|
 | `Hypr + ←/→/↑/↓` | Focus window in direction |
+| `Hypr + ]` / `Hypr + [` | Focus the next or previous tile, clockwise from the top left, wrapping around. Floating windows are skipped |
 | `Hypr + Shift + ←/→/↑/↓` | Swap window in direction; at a monitor edge, swap with the nearest tile on the adjacent monitor (Experimental switch) |
 | `Hypr + Ctrl + ←/→/↑/↓` | Move window to the adjacent monitor in that direction |
 | `Hypr + Ctrl + Shift + ←/→/↑/↓` | Resize focused window in direction |
@@ -346,6 +350,19 @@ You always win: **Hypr + T** floats or tiles a window by hand whatever the rules
 included, and the rules leave that window alone until it closes. Only a window that can't take a
 tile shakes red. When HyprMac tries to tile a new window and can't, it floats it and asks once per
 app whether to always float windows like it.
+
+An app's Open and Save panels float where the app puts them, so the tiles don't move for a window
+that's gone in a few seconds. A tile rule that names the panel by title still tiles it, and
+**Hypr + T** tiles one by hand.
+
+Every other pop-up floats too, so none gets buried behind a tile: dialogs and alerts, modal or
+not, Open and Save panels an app runs modally (Word's), inspector and utility palettes, and the
+windows of apps that live in the menu bar, like About This Mac. They float where the app puts
+them, stay in front of the tiles, and hovering doesn't focus them. Only standard windows tile.
+**Hypr + T** tiles a plain dialog, but a modal dialog or a palette that sits above other windows
+shakes red and stays floating. While an app's modal dialog is up, macOS keeps that app's keyboard
+on the dialog, and HyprMac doesn't fight it: moving focus to another app works as usual, and
+moving it to another window of the same app lands on the dialog.
 
 </details>
 

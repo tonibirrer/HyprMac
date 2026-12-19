@@ -58,7 +58,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: pl.birrer.HyprMacExperiments
         # its own link scheme: the stock app in /Applications registers hyprmac://
         HYPRMAC_URL_SCHEME: hyprmac-experiments
-        MARKETING_VERSION: "0.30.0-beta.1"
+        MARKETING_VERSION: "0.30.0-beta.4"
         CURRENT_PROJECT_VERSION: "117"
         CODE_SIGN_IDENTITY: "HyprMac Dev Signing"
         CODE_SIGN_STYLE: Manual
@@ -90,7 +90,7 @@ targets:
         PRODUCT_MODULE_NAME: HyprMac
         PRODUCT_BUNDLE_IDENTIFIER: pl.birrer.HyprMacExperiments.debug
         HYPRMAC_URL_SCHEME: hyprmac-experiments-debug
-        MARKETING_VERSION: "0.30.0-beta.1"
+        MARKETING_VERSION: "0.30.0-beta.4"
         CURRENT_PROJECT_VERSION: "117.1"
         HYPRMAC_SOURCE_REVISION: unknown
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DEBUG HYPRMAC_DEBUG_VARIANT"
@@ -118,7 +118,7 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: HyprMac Practice
         INFOPLIST_KEY_NSPrincipalClass: NSApplication
-        MARKETING_VERSION: "0.30.0-beta.1"
+        MARKETING_VERSION: "0.30.0-beta.4"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_OBJC_BRIDGING_HEADER: ""
         SKIP_INSTALL: YES
